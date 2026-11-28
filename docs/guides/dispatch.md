@@ -45,6 +45,10 @@ root repository such as `~/.workstation`. The terms are in [pot](../reference/po
    id=$(pot dispatch --detach claude@flexion -p "migrate the tasks to schema v3")
    ```
 
+   To run one of the repository's kit recipes instead of a command, for a schedule or a workflow, name it:
+   `pot dispatch --recipe NAME`. pot runs the recipe's fixed words from the kits at the clone's base, and refuses
+   any arguments after it.
+
    pot prints the run's id on stdout, and on stderr how to follow it:
    `pot: run 1ac1 in the background · dispatch · flexion-assistant · pot runs 1ac1 · pot review 1ac1`.
 

@@ -16,6 +16,13 @@ v2.14.0's `sandbox` on).
   grants file, the bindings by path, presence and mode (never a file's contents), the instances, this workspace,
   pot's state and the launcher; each row with its `text` and whether it is `marked`. The same exit as the text: 1
   when a row is marked (`ok: false`), else 0. grove's host report reads it.
+- **`pot dispatch --recipe NAME`: a dispatch runs a kit recipe's fixed words** ([dispatch](docs/reference/pot.md#dispatch)).
+  A workflow or schedule names the recipe, never its argv. pot expands `recipes.NAME` (its `run`, in kit 1.2's attrs
+  form) from the repo kit's and submodule kits' recipes in the bundle built from the clone at the base, as the run's
+  kits are, never from the working tree. A command or arguments after it, a name no kit has (the message lists those
+  there) or two kits have, a run not in clone mode (`pot --clone --recipe NAME` works) and a verb are refused, with
+  exit 2, and leave no clone or run folder. The record shows the command the recipe ran. No contract changes: the
+  recipes are kit/1's and pot-kits/1's, and runs/1's `command.typed` holds the expanded words.
 
 ## v0.6.0 - 2026-11-28
 

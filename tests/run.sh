@@ -2727,6 +2727,33 @@ EOF
   ran "sibling: the dispatch's record" nb_ runs "$did" --json
   expect "one commit" test "$(jq -r '.clone.commits' <<<"$out")" = 1
 
+  # 0.7.0: pot dispatch --recipe NAME runs a kit recipe's fixed words in a clone, from the bundle at the base
+  ran "sibling: pot dispatch --recipe" nb_ dispatch --recipe check
+  expect "runs the recipe's command with its words, in the clone" holds "nk-chk POT=dispatch parent=- args=--all"
+  local rcp && rcp=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
+  ran "sibling: the recipe run's record" nb_ runs "$rcp" --json
+  expect "its argv is the recipe's command's program, with the recipe's words" \
+    test "$(jq -c '[(.argv[0] | endswith("/bin/nk-chk")), .argv[1:]]' <<<"$out")" = '[true,["--all"]]'
+  expect "and so is what it ran as typed" test "$(jq -c .command.typed <<<"$out")" = '["nk-chk","--all"]'
+  local nruns && nruns=$(find "$work/nstate/runs" -mindepth 1 -maxdepth 1 | wc -l)
+  refused "sibling: --recipe with arguments" nb_ dispatch --recipe check extra
+  expect "is usage" holds "pot: --recipe NAME runs the recipe's own words: give no command or arguments after it"
+  refused "sibling: an unknown recipe" nb_ dispatch --recipe nosuch
+  expect "names the recipes there" holds "pot (dispatch): no recipe nosuch in this repository's kits (check, wide)"
+  refused "sibling: --recipe in place" nb_ --recipe check
+  expect "is clone mode" holds "pot (work): --recipe is clone mode: pot dispatch --recipe NAME, or pot --clone --recipe NAME"
+  refused "sibling: --recipe on the host" nb_ host --recipe check
+  expect "is clone mode too" holds "pot (host): --recipe is clone mode: pot dispatch --recipe NAME"
+  refused "sibling: pot explain --recipe" nb_ explain --recipe check
+  expect "goes with a run" holds "pot: --recipe NAME goes with a run: pot dispatch --recipe NAME"
+  expect "a refused recipe leaves no run folder or clone" test "$(find "$work/nstate/runs" -mindepth 1 -maxdepth 1 | wc -l)" = "$nruns"
+  # the recipe comes from the bundle at the clone's base, never the working tree's
+  sed -i 's/recipes.check = { run = "nk-chk --all"/recipes.check = { run = "nk-chk --dirty"/' scions/nkp/kit.nix
+  expect "(the working tree's recipe changed)" grep -q 'run = "nk-chk --dirty"' scions/nkp/kit.nix
+  ran "sibling: --recipe with the working tree changed" nb_ dispatch --recipe check
+  expect "runs the base's words" holds "args=--all"
+  git_ -C scions/nkp checkout -q -- kit.nix
+
   # H8: a read-only kit command runs in a root repository; a write run there is refused
   git_ clone -q --recurse-submodules "$c" "$work/nrr"
   ran "sibling: a read-only wrapped command in a root repository" bash -c "cd '$work/nrr' && '$bw' --dev-bind / / --bind '$work/nlaunch' \"\$HOME/.config/pot\" -- '$work/nct/bin/nk-chk' rr"
