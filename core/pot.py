@@ -38,7 +38,7 @@ VERSION = "0.7.0"
 URL = "github:danielnaab/pot"
 INSIDE_POLICY = "/run/pot/policy.json"
 FLAG_ARGS = {"--package", "--read", "--write", "--net", "--env", "--access", "--mode", "--repo", "--from",
-             "--instance", "--account", "--backend", "--resume", "--manifest"}
+             "--instance", "--account", "--backend", "--resume", "--manifest", "--recipe"}
 FLAG_BOOL = {"--clone", "--detach"}
 USAGE = """usage: pot [VERB | CONTEXT] [FLAGS] [--] [CMD [ARGS...]]
 
@@ -54,6 +54,8 @@ USAGE = """usage: pot [VERB | CONTEXT] [FLAGS] [--] [CMD [ARGS...]]
                                 asking for no more) on one answer, then the rest one by one
   pot dispatch [--from REF] [--detach] CMD
                                 run CMD in a throwaway clone; its commits come back by pot review RUN --fetch
+  pot dispatch [--from REF] [--detach] --recipe NAME
+                                the same, running a kit recipe's fixed words (no CMD or ARGS)
   pot runs [RUN] [--json] [--follow] [--all]
                                 runs, from their logs (runs/1): running, exited, stopped, review
   pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [--flags] [--json]
@@ -1034,6 +1036,9 @@ def parse(argv, root):
         if a.partition("=")[0] in (FLAG_ARGS | FLAG_BOOL) - {"--resume", "--continue", "--account", "--instance"}:
             err(f"pot: {a} after {cmd[0]} belongs to {cmd[0]}; pot's flags go before the command")
             break
+    if flags.get("recipe") is not None and cmd:
+        # 0.7.0: the recipe's words are fixed; a workflow names the recipe, never its argv
+        raise Usage("--recipe NAME runs the recipe's own words: give no command or arguments after it")
     if flags.get("clone"):
         flags["mode"] = "clone"
     if flags.get("access") not in (None, "read", "write"):
@@ -1984,6 +1989,8 @@ def clone_mode_checks(host, root, ctx, flags, clone):
         if flags.get(f) and not clone:
             form = "--from REF" if f == "from" else "--detach"
             raise C.Refusal(f"pot ({name}): --{f} is clone mode: pot dispatch {form} CMD, or pot --clone {form} CMD", 2)
+    if flags.get("recipe") is not None and not clone:
+        raise C.Refusal(f"pot ({name}): --recipe is clone mode: pot dispatch --recipe NAME, or pot --clone --recipe NAME", 2)
     if clone and ctx.get("access") == "none":
         # 0.2.0: before the clone is made (compose refuses it too)
         raise C.Refusal(f"pot ({name}): access none: the run sees no workspace, so it has no clone to work in; "
@@ -2038,6 +2045,19 @@ def prepare_clone(host, root, rid, rundir, ctxname, flags):
     return info
 
 
+def recipe_cmd(host, ctxname, cinfo, name):
+    """pot dispatch --recipe NAME: the recipe's argv, from the clone's bundle (pot-kits/1), built as the run's own start
+    builds it (the same cache key, so the run builds nothing twice)."""
+    top = cinfo["path"]
+    rel = flake_dir(host, top)
+    b = None
+    if rel is not None:
+        out, bundle = repo_kit(host, {"top": top, "clone": True}, rel, ctxname)
+        if out is not None:
+            b = read_bundle(host, out, bundle, os.path.join(top, rel) if rel else top, ctxname)
+    return C.recipe_argv(b, name, ctxname)
+
+
 def clone_notes(report, cinfo):
     """The startup line's clone parts: the base, and each scion whose own submodules a clone leaves out
     (only the first level of submodules is cloned)."""
@@ -2076,6 +2096,8 @@ def run(host, root, context, flags, cmd):
     context = context or root.get("defaultContext") or "work"
     ctx = C.resolve_context(root, context)
     if ctx["mode"] == "none":
+        if flags.get("recipe") is not None:
+            raise C.Refusal(f"pot ({ctx['name']}): --recipe is clone mode: pot dispatch --recipe NAME", 2)
         return host_run(host, root, ctx, flags, cmd)
     if flags.get("resume"):
         raise C.Refusal("pot: --resume RUN goes with pot host (pot host --resume RUN CMD)", 2)
@@ -2096,6 +2118,10 @@ def run(host, root, context, flags, cmd):
         scope = scope_for(host, root, ctx, flags, detach)
         if clone:
             cinfo = prepare_clone(host, root, rid, rundir, ctx["name"], flags)
+        if flags.get("recipe") is not None:
+            # 0.7.0: the recipe's words, from the clone's bundle at the base (the kits this run gets), never the working
+            # tree's; a refusal here leaves no clone or run folder (finally, below)
+            cmd = argv0 = recipe_cmd(host, ctx["name"], cinfo, flags["recipe"])
         clones_map = {cinfo["source"]: cinfo["path"]} if cinfo else (sib or {}).get("clones")
         try:
             inp, policy, report, bprog, ws = gather(host, root, context, flags, argv0, rundir, rid, clones_map, scope)
@@ -4867,6 +4893,9 @@ def main(argv):
     if flags.get("help"):
         print(USAGE)
         return 0
+    if flags.get("recipe") is not None and verb is not None:
+        err("pot: --recipe NAME goes with a run: pot dispatch --recipe NAME")
+        return 2
     try:
         if root.get("inner") or inside_run():
             return inner(root, verb, flags, cmd, context)

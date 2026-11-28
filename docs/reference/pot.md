@@ -301,12 +301,29 @@ when you fetch them with [`pot review ID --fetch`](#pot-review), as `refs/remote
 
 ```
 pot dispatch [FLAGS] [--from REF] [--detach] [--] CMD [ARGS...]
+pot dispatch [FLAGS] [--from REF] [--detach] --recipe NAME
 pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode clone
 ```
 
 - **`dispatch`** is a built-in context, `{ mode = "clone"; access = "write"; }`, with its own state scope. `--clone`
   (or `--mode clone`) puts another in-place context with write access in clone mode, keeping that context's name
   and state, so `pot --clone claude` resumes `work`'s transcripts. Clone mode requires `same-path-clone`.
+- **`--recipe NAME`** (0.7.0) runs a kit [recipe](#schema) instead of a command: its fixed words (`recipes.NAME`, its
+  `run` in kit 1.2's attrs form), from the bundle built from the clone at the base, as the run's kits are, never
+  from your working tree. So a workflow names the recipe, never its argv (`pot dispatch --recipe meeting-triage`).
+  The recipes are the repo kit's and each submodule kit's in the bundle's `kit.json`; a producer's own recipes are
+  only in `kits.just`. The record and `pot runs` show the command the recipe ran (`command.typed`, `argv`). Refused
+  with exit 2:
+  - a command or arguments after it: `pot: --recipe NAME runs the recipe's own words: give no command or arguments
+    after it`;
+  - a name no kit has: `pot (dispatch): no recipe nosuch in this repository's kits (check, wide)` (`it has none`
+    when there are none), or one that two kits have: `pot (dispatch): two kits have a recipe X (self and
+    scions.mk)`;
+  - outside clone mode: `pot (work): --recipe is clone mode: pot dispatch --recipe NAME, or pot --clone --recipe
+    NAME`; with `host`: `pot (host): --recipe is clone mode: pot dispatch --recipe NAME`;
+  - with a verb (`pot explain --recipe NAME`): `pot: --recipe NAME goes with a run: pot dispatch --recipe NAME`.
+
+  A refused recipe leaves no clone or run folder.
 - **The base** is `--from REF`, default `HEAD`, resolved in your repository: `pot (dispatch): --from X: not a commit
   in DIR` otherwise. The clone's branch is the base's branch (`--from main`, `--from origin/x` gives `x`, `HEAD` on a
   branch gives that branch); a tag, a commit or a detached `HEAD` gives a branch `pot-<id>`. The clone keeps only
@@ -475,7 +492,7 @@ kit = {
 | `protect` | limits | Workspace paths, read-only inside. A path relative to the repository's top, or `**/NAME`. |
 | `requests.*` | reach | Requests, inert until [granted](#grants). |
 | `commands.<name>` | | A program the kit ships: `program` (a store path, or `{ host = "~/…"; }`), `args` (strings or store paths), `access`, `requests`, and in kit 1.1 `dirs`: `{ "~/run/path" = { from; mode; real; copy; label; }; }`. Mode `links` (the default): a read-only folder of the host folder's links (one level deep), plus the real entries `real` names (`true`: all). Mode `mirror`: the host folder's files read-only, `copy` ones writable copies, what the run adds copied out at exit to `<label>-out/`; `{workspace}` is each workspace as a key. Kit 1.0's `fixedDirs`, `realDirs`, `skillDirs` and `memory` are read as `dirs`. In kit 1.2, `hook`: the git hook the command serves (`pre-commit`, `commit-msg`, `prepare-commit-msg`, `pre-push`, `post-checkout`, `post-merge`): see [Hook commands](#hook-commands). |
-| `recipes.<name>` | | A just recipe: `"<command> <args>"`, or in kit 1.2 `{ run = "<command> <args>"; description = "…"; }`. The name is letters, digits, `_` and `-`, starting with a letter; the first word is a command of the same kit, and the rest are literal words (letters, digits and `. _ / = : , @ + % -`, one space apart). pot generates the bundle's `kits.just` from them ([pot-kits/1](../../contracts/pot-kits-1.md)), which the producer writes beside the submodules. |
+| `recipes.<name>` | | A just recipe: `"<command> <args>"`, or in kit 1.2 `{ run = "<command> <args>"; description = "…"; }`. The name is letters, digits, `_` and `-`, starting with a letter; the first word is a command of the same kit, and the rest are literal words (letters, digits and `. _ / = : , @ + % -`, one space apart). pot generates the bundle's `kits.just` from them ([pot-kits/1](../../contracts/pot-kits-1.md)), which the producer writes beside the submodules. `pot dispatch --recipe NAME` runs one in a clone ([dispatch](#dispatch)). |
 
 - **Requests are literal.** A kit may compute them from its consumer's Nix arguments, never from a workspace
   file at run time. They are part of the digest. With tuteur, a provider's `tuteur.nix` function that names
@@ -1179,6 +1196,7 @@ and the exit line names each one's permanent form. `--flag=value` works too.
 | `--repo PATH` | | Adds a repository to the workspace, with its repo kit and protections. Refused in clone mode. |
 | `--from REF` | | Clone mode: the base commit, default `HEAD`. Without clone mode: `pot (work): --from is clone mode: pot dispatch --from REF CMD, or pot --clone --from REF CMD` (exit 2). |
 | `--detach` | | Clone mode: run in the background, and print the run's id ([dispatch](#dispatch)). Refused inside a run. Without clone mode, refused as `--from` is. |
+| `--recipe NAME` | `recipes` | Clone mode, in place of `CMD`: runs a kit recipe's fixed words, from the bundle at the base (0.7.0, [dispatch](#dispatch)). A command or arguments beside it, a verb, or a run not in clone mode is refused (exit 2). |
 | `--instance NAME` | | Chooses an agent kit instance, as `CMD@NAME` does. Its old name, `--account`, is refused: `pot: --account is gone (v2.17.0): --instance NAME, or CMD@NAME` (exit 2). |
 | `--backend NAME` | | Chooses a backend that the root offers ([Which backend](#which-backend)). |
 | `--resume RUN`, `--resume last` | | Only with `host`: passes the transcript of run `RUN` (`last`: the newest run that left one) into a new host conversation as quoted data, never as history ([Resume on the host](#resume-on-the-host)). Elsewhere: `pot: --resume RUN goes with pot host (pot host --resume RUN CMD)`. |

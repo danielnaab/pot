@@ -78,6 +78,9 @@ submodules. See [tuteur](https://github.com/danielnaab/tuteur). A flake of your 
 - `git commit` in the repository runs your hook command.
 - On macOS, the command runs under Seatbelt, on the host and as a sibling alike. A row that needs reach the run
   lacks is refused, naming your recipe (`run it on the host (just check-kb)`), so keep the recipe's name meaningful.
+- `pot dispatch --recipe NAME` runs a recipe in a throwaway clone, from the bundle at the clone's base, with no
+  arguments added (0.7.0): a scheduled workflow names the recipe, never its argv
+  ([dispatch](../reference/pot.md#dispatch)).
 - A sibling's standard input and output are the caller's terminal or pipes; a file redirected into it arrives
   through a pipe. Its `/tmp` is its own: don't hand it the caller's temporary files.
 

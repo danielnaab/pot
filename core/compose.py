@@ -2207,6 +2207,22 @@ def validate_bundle(b, where="pot-kits"):
         check_protect(p, f"{where}: protect")
 
 
+def recipe_argv(b, name, ctxname):
+    """pot dispatch --recipe NAME (0.7.0): the recipe's fixed words, as argv, from a checked pot-kits bundle's kits (the
+    repo kit's and each submodule kit's kit/1 `recipes`; the producer's own recipes are in kits.just alone). B is None
+    when the repository has no bundle. A name no kit has, or two kits have, is refused (exit 2)."""
+    kits = ([("self", b["self"])] if (b or {}).get("self") else []) + sorted(((b or {}).get("scions") or {}).items())
+    have = sorted({n for _, k in kits for n in (k.get("recipes") or {})})
+    found = [(w if w == "self" else f"scions.{w}", k["recipes"][name]) for w, k in kits if name in (k.get("recipes") or {})]
+    if not found:
+        there = ", ".join(have) if have else "it has none"
+        raise Refusal(f"pot ({ctxname}): no recipe {name} in this repository's kits ({there})", 2)
+    if len(found) > 1:
+        raise Refusal(f"pot ({ctxname}): two kits have a recipe {name} ({' and '.join(w for w, _ in found)})", 2)
+    body = found[0][1]
+    return (body if isinstance(body, str) else body["run"]).split(" ")
+
+
 def validate_root(root):
     """The root's manifest, checked when it builds: its kits, repo kits and contexts."""
     for n, k in (root.get("kits") or {}).items():
