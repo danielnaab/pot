@@ -1,6 +1,7 @@
 # GitHub CI for pot: the checks AGENTS.md's Verify section names, each as its own job, so branch protection can
 # require them by name. Public repository: no secrets; the job token reads only.
-# Not here: `tests/run.sh rollback` (a release check that fetches graft v2.21.0; docs/development.md#release-checks).
+# Not here: `tests/run.sh rollback` (a release check that fetches graft v2.21.0; docs/development.md#release-checks),
+# and the container backend's engine legs (see the tests job).
 name: ci
 on:
   pull_request:
@@ -68,36 +69,10 @@ jobs:
       # runner, nothing of pot's.
       - name: Allow unprivileged user namespaces (bubblewrap)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      # contracts kits pot pi dispatch sibling; the container legs are skipped (POT_TEST_PODMAN and
-      # POT_TEST_DOCKER unset): see tests-container
-      - run: tests/run.sh
-
-  # The container backend under the runner's own engines: the engine tests of backends/container/tests/run.rs and
-  # tests/run.sh's sibling legs. Informational, not proposed as a required check: it depends on the runner image's
-  # podman and docker.
-  tests-container:
-    name: tests-container
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      TMPDIR: /tmp
-      POT_TEST_PODMAN: /usr/bin/podman
-      POT_TEST_DOCKER: /usr/bin/docker
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
-        with:
-          # the Nix the workstations run (2.34): tests that pin Nix behaviours, e.g. tuteur's, differ on 2.35
-          install_url: https://releases.nixos.org/nix/nix-2.34.6/install
-      - name: Allow unprivileged user namespaces (bubblewrap, rootless podman)
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: The engines
-        run: |
-          "$POT_TEST_PODMAN" version
-          "$POT_TEST_DOCKER" version
-      - name: Engine tests (cargo test)
-        run: nix develop --command cargo test --workspace
-      - name: Sibling legs (tests/run.sh sibling)
-        run: tests/run.sh sibling
+      # contracts kits pot pi dispatch sibling. The runner starts steps with SIGPIPE ignored, so a `grep | head`
+      # in the test prints "write error: Broken pipe" into the output it checks: restore the default.
+      # Not run: the container backend's legs (POT_TEST_PODMAN and POT_TEST_DOCKER unset, so tests/run.sh's
+      # sibling legs and backends/container/tests/run.rs's engine tests skip). Tried on ubuntu-24.04: its rootless
+      # podman 4.9.3 refuses the tests' runroot ("longer than 50 characters"), and the docker legs fail on Nix
+      # store paths the daemon's containers can't see. Run them locally (docs/development.md).
+      - run: env --default-signal=PIPE tests/run.sh
