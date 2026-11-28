@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/danielnaab/pot/contracts/doctor-1.schema.json",
+  "title": "doctor/1: pot doctor --json",
+  "description": "pot doctor --json: the facts pot doctor's text reports, as one document. The prose is contracts/doctor-1.md. This schema is what this release emits: every object is closed (additionalProperties: false) but state.states, a count per run state. A new field, or a changed meaning, is doctor/2. A row's text is for people; a reader acts on the other fields.",
+  "type": "object",
+  "required": ["version", "pot", "root", "machine", "active", "ok", "backends", "runsUnder", "resources", "grants",
+               "bindings", "instances", "workspace", "state", "launcher"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": 1 },
+    "pot": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "description": "pot's VERSION, the root's pot" },
+    "root": {
+      "type": "object",
+      "required": ["name", "manifest"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": ["string", "null"], "description": "the root's name: home-manager for programs.pot's root" },
+        "manifest": { "type": "string", "description": "the root's manifest, an absolute path (a store path for a built root)" }
+      }
+    },
+    "machine": { "type": "string", "description": "this host's short hostname, as the grants file's machines names it" },
+    "active": { "type": "boolean", "description": "pot is on for this host: its launcher names this pot" },
+    "ok": { "type": "boolean", "description": "no row is marked; pot doctor exits 0 when true, 1 when false" },
+    "backends": {
+      "type": "array",
+      "description": "every backend the root offers, the one pot CMD runs under first",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind", "engine", "works", "proves", "lacks", "resourceLimits", "selected", "error", "text", "marked"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "type": ["string", "null"] },
+          "engine": { "type": ["string", "null"], "description": "a container backend's engine: podman, docker" },
+          "works": { "type": "boolean", "description": "its probe proves guarantees: runs start under it" },
+          "proves": { "type": "array", "items": { "type": "string" } },
+          "lacks": { "type": "array", "items": { "type": "string" } },
+          "resourceLimits": { "type": "boolean", "description": "runs without a terminal get the root's limits under it" },
+          "selected": { "type": "boolean", "description": "the root selects it (its defaultBackend, a context's backend): a broken one is marked" },
+          "error": { "type": ["string", "null"], "description": "why no run starts under it, when it does not work" },
+          "text": { "type": "string" },
+          "marked": { "type": "boolean" }
+        }
+      }
+    },
+    "runsUnder": {
+      "description": "the backend pot CMD runs under in the default context, and why; null when the root selects none it offers",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["backend", "why", "context"],
+          "additionalProperties": false,
+          "properties": {
+            "backend": { "type": "string" },
+            "why": { "type": "string" },
+            "context": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "resources": {
+      "type": "object",
+      "required": ["scope", "limits", "text", "marked"],
+      "additionalProperties": false,
+      "properties": {
+        "scope": { "type": "boolean", "description": "user systemd's scope works here" },
+        "limits": { "type": ["string", "null"], "description": "what runs without a terminal get (MemoryMax=… TasksMax=…), or null: none" },
+        "text": { "type": "string" },
+        "marked": { "type": "boolean" }
+      }
+    },
+    "grants": {
+      "type": "object",
+      "required": ["path", "present", "parses", "kits", "machineKits", "tracked", "text", "marked"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string" },
+        "present": { "type": "boolean" },
+        "parses": { "type": ["boolean", "null"], "description": "null when the file is missing" },
+        "kits": { "type": ["integer", "null"], "minimum": 0 },
+        "machineKits": { "type": ["integer", "null"], "minimum": 0, "description": "kits in the file's machines entry for this machine" },
+        "tracked": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["repo", "committed"],
+              "additionalProperties": false,
+              "properties": {
+                "repo": { "type": "string" },
+                "committed": { "type": "boolean" }
+              }
+            }
+          ]
+        },
+        "text": { "type": "string" },
+        "marked": { "type": "boolean" }
+      }
+    },
+    "bindings": {
+      "type": "array",
+      "description": "the root's bindings, by path: a file's path, mode and presence, never its contents",
+      "items": {
+        "type": "object",
+        "required": ["capability", "selector", "via", "file", "present", "mode", "fix", "text", "marked"],
+        "additionalProperties": false,
+        "properties": {
+          "capability": { "type": "string" },
+          "selector": { "type": "string" },
+          "via": { "type": ["string", "null"] },
+          "file": { "type": ["string", "null"], "description": "the binding's file, an absolute path; null when it has none" },
+          "present": { "type": ["boolean", "null"] },
+          "mode": { "type": ["string", "null"], "pattern": "^[0-7]{4}$" },
+          "fix": { "type": ["string", "null"] },
+          "text": { "type": "string" },
+          "marked": { "type": "boolean" }
+        }
+      }
+    },
+    "instances": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kit", "instances", "default", "selects"],
+        "additionalProperties": false,
+        "properties": {
+          "kit": { "type": "string" },
+          "instances": { "type": "array", "items": { "type": "string" } },
+          "default": { "type": ["string", "null"] },
+          "selects": { "type": ["string", "null"], "description": "the instance this shell's variables select; null for none or a tie" }
+        }
+      }
+    },
+    "workspace": {
+      "description": "the repository around the current directory; null outside one",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["path", "name", "id", "repoKit", "scions", "text", "marked"],
+          "additionalProperties": false,
+          "properties": {
+            "path": { "type": "string" },
+            "name": { "type": ["string", "null"] },
+            "id": { "type": ["string", "null"] },
+            "repoKit": { "type": ["string", "null"], "description": "the repo kit's flake directory (. for the top), or null: none" },
+            "scions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["name", "tag"],
+                "additionalProperties": false,
+                "properties": {
+                  "name": { "type": "string" },
+                  "tag": { "type": ["string", "null"], "description": "its release tag, or null: unverified" }
+                }
+              }
+            },
+            "text": { "type": "string" },
+            "marked": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "state": {
+      "type": "object",
+      "required": ["path", "runs", "states", "clones", "clonesSize", "maxSize", "keepDays", "overMaxSize", "text", "marked"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string" },
+        "runs": { "type": "integer", "minimum": 0 },
+        "states": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+        "clones": { "type": "integer", "minimum": 0 },
+        "clonesSize": { "type": "integer", "minimum": 0, "description": "bytes" },
+        "maxSize": { "type": "string" },
+        "keepDays": { "type": "integer" },
+        "overMaxSize": { "type": "boolean" },
+        "text": { "type": "string" },
+        "marked": { "type": "boolean" }
+      }
+    },
+    "launcher": {
+      "type": "object",
+      "required": ["path", "present", "target", "thisPot", "text", "marked"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string" },
+        "present": { "type": "boolean" },
+        "target": { "type": ["string", "null"], "description": "what the launcher resolves to" },
+        "thisPot": { "type": "boolean" },
+        "text": { "type": "string" },
+        "marked": { "type": "boolean" }
+      }
+    }
+  }
+}

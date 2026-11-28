@@ -5,6 +5,18 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## v0.7.0 - 2026-11-28
+
+### Added
+
+- **`pot doctor --json`: what `pot doctor` checks, as one JSON document** ([doctor/1](contracts/doctor-1.md), a new
+  contract, with a schema and fixtures; [pot doctor](docs/reference/pot.md#pot-doctor)). The same facts as the text:
+  pot's version, the root's name and manifest, whether pot is on for this host (`active`: its launcher names this
+  pot), each backend with what it proves and lacks and which one `pot CMD` runs under, the resource scope, the
+  grants file, the bindings by path, presence and mode (never a file's contents), the instances, this workspace,
+  pot's state and the launcher; each row with its `text` and whether it is `marked`. The same exit as the text: 1
+  when a row is marked (`ok: false`), else 0. grove's host report reads it.
+
 ## v0.6.0 - 2026-11-28
 
 ### Added
