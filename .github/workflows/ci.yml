@@ -1,0 +1,86 @@
+# GitHub CI for pot: the checks AGENTS.md's Verify section names, each as its own job, so branch protection can
+# require them by name. Public repository: no secrets; the job token reads only.
+# Not here: `tests/run.sh rollback` (a release check that fetches graft v2.21.0; docs/development.md#release-checks).
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flake-check:
+    name: flake-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      # shellcheck, the unit tests, the golden grant test, pot-container's build, tests, clippy, rustfmt and
+      # cargo-deny, and the roots, kits and home-manager module build
+      - run: nix flake check --print-build-logs
+
+  docs:
+    name: docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      # the docs check, knowledge-base-kit from dev/flake.nix's input; from the checkout as a git flake
+      - run: nix flake check ./dev --print-build-logs
+
+  tests:
+    name: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      # Ubuntu 24.04's AppArmor denies unprivileged user namespaces to programs without a profile, which
+      # bubblewrap from the Nix store is; without them tests/run.sh skips every run. This changes the throwaway
+      # runner, nothing of pot's.
+      - name: Allow unprivileged user namespaces (bubblewrap)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # contracts kits pot pi dispatch sibling; the container legs are skipped (POT_TEST_PODMAN and
+      # POT_TEST_DOCKER unset): see tests-container
+      - run: tests/run.sh
+
+  # The container backend under the runner's own engines: the engine tests of backends/container/tests/run.rs and
+  # tests/run.sh's sibling legs. Informational, not proposed as a required check: it depends on the runner image's
+  # podman and docker.
+  tests-container:
+    name: tests-container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      POT_TEST_PODMAN: /usr/bin/podman
+      POT_TEST_DOCKER: /usr/bin/docker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: Allow unprivileged user namespaces (bubblewrap, rootless podman)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The engines
+        run: |
+          "$POT_TEST_PODMAN" version
+          "$POT_TEST_DOCKER" version
+      - name: Engine tests (cargo test)
+        run: nix develop --command cargo test --workspace
+      - name: Sibling legs (tests/run.sh sibling)
+        run: tests/run.sh sibling
