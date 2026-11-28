@@ -211,6 +211,17 @@ print(json.dumps(rec))' "$src/core" "$f")
   for f in "$lx"/invalid/*.json; do
     refuse "contracts: launch.json/1 refuses invalid/$(basename "$f")" quiet valid "$ls" "$f"
   done
+  # doctor/1: pot doctor --json (the live output is validated in sec_dispatch, beside the text's checks)
+  local ds=contracts/doctor-1.schema.json dx=$src/contracts/fixtures/doctor-1
+  expect "contracts: doctor/1's schema is a 2020-12 schema" quiet jsv --check-metaschema "$src/$ds"
+  expect "contracts: doctor/1's fixtures validate" valid "$ds" "$dx"/*.json
+  expect "contracts: doctor/1's fixtures hold a host pot is on for, one it is off for, a marked binding and a workspace" quiet \
+    jq -se 'any(.[]; .active and .ok) and any(.[]; (.active | not) and (.ok | not)) and any(.[].bindings[]; .marked)
+      and any(.[]; .workspace != null)' "$dx"/*.json
+  expect "contracts: doctor/1 has invalid fixtures" test -n "$(find "$dx/invalid" -name '*.json')"
+  for f in "$dx"/invalid/*.json; do
+    refuse "contracts: doctor/1 refuses invalid/$(basename "$f")" quiet valid "$ds" "$f"
+  done
 }
 # runs_valid STATE CMD...: every line of every run log under STATE, and CMD's `runs --json --all`, validate against
 # runs/1's schemas (contracts/runs-1*.schema.json): what pot really wrote, in each section that runs it
@@ -2126,6 +2137,22 @@ EOF
   chmod 644 "$work/dtoken"
   refused "dispatch: pot doctor, a key file others can read" d_ doctor
   expect "is marked" holds "credential api.example: file $work/dtoken (present, 0644: others can read it; chmod 600 it)"
+  # doctor/1: pot doctor --json, the same facts and the same exit, against the schema; never a file's contents
+  local dout=$out dtext && dtext=$(exit_of d_ doctor)
+  refused "dispatch: pot doctor --json, a key file others can read" stdout_of d_ doctor --json
+  expect "doctor/1: validates" valid contracts/doctor-1.schema.json
+  expect "doctor/1: exits as the text" test "$(exit_of d_ doctor --json)" = "$dtext"
+  expect "doctor/1: ok is the exit" test "$(jq -r 'if .ok then 0 else 1 end' <<<"$out")" = "$dtext"
+  expect "doctor/1: pot's version, the CHANGELOG's latest" test "$(jq -r .pot <<<"$out")" = "${ver:-none}"
+  # shellcheck disable=SC2016 # jq's own $f
+  expect "doctor/1: the loose key file, by path and mode, marked" \
+    jq -e --arg f "$work/dtoken" '.bindings[] | select(.file == $f) | .mode == "0644" and .present and .marked' <<<"$out"
+  expect "doctor/1: the missing one, with its fix" \
+    jq -e '.bindings[] | select(.selector == "api.missing.example") | (.present | not) and .marked and .fix == "make-token, saved with mode 600"' <<<"$out"
+  expect "doctor/1: this workspace" jq -e '.workspace.id == "repo:fake.example/dc"' <<<"$out"
+  expect "doctor/1: the backend" jq -e '.backends[0].name == "bubblewrap" and .backends[0].works and .runsUnder.backend == "bubblewrap"' <<<"$out"
+  refuse "doctor/1: never a file's contents" holds "SECRET-VALUE"
+  out=$dout
   chmod 600 "$work/dtoken"
   expect "this workspace" holds "workspace  dc: repo:fake.example/dc"
   expect "pot's state" grep -qE '^state      .*: [0-9]+ runs' <<<"$out"

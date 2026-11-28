@@ -9,8 +9,8 @@ steps, see [Run commands in pot](../guides/run-in-a-sandbox.md). For a move from
 [Decisions](../decisions.md#roots-grant-reach-kits-only-ask). The formats that pot shares with other programs and
 with producers of kits are [pot's contracts](../../contracts/README.md): [kit](../../contracts/kit-1.md),
 [pot-lib](../../contracts/pot-lib-1.md), [pot-kits](../../contracts/pot-kits-1.md),
-[grants](../../contracts/grants-1.md), [run-env](../../contracts/run-env-1.md) and
-[runs](../../contracts/runs-1.md), and the `Pot-Run:` [trailer](../../contracts/trailer-1.md).
+[grants](../../contracts/grants-1.md), [run-env](../../contracts/run-env-1.md),
+[runs](../../contracts/runs-1.md) and [doctor](../../contracts/doctor-1.md), and the `Pot-Run:` [trailer](../../contracts/trailer-1.md).
 
 Before 0.1.0, pot shipped inside graft, so a version such as v2.17.0 on this page is graft's release that changed
 pot; [CHANGELOG.md](../../CHANGELOG.md) starts at 0.1.0 and points at graft's for the earlier history.
@@ -1683,11 +1683,15 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
 ### pot doctor
 
 ```
-pot doctor
+pot doctor [--json]
 ```
 
 On the host only. It checks what a run depends on, and reads no secret: binding files by path, mode and presence,
-never their contents. It exits 1 when a line starts `!`, else 0. There is no `--json` yet.
+never their contents. It exits 1 when a line starts `!`, else 0. `--json` prints the same facts as one JSON
+document ([doctor/1](../../contracts/doctor-1.md)), with the same exit: pot's version, the root's name and manifest,
+whether pot is on for this host (`active`: the launcher names this pot), each backend, the grants file, the
+bindings by path, the instances, this workspace, pot's state and the launcher, each row with its `text` and whether
+it is `marked`.
 
 ```
 pot doctor · root home-manager · platform-vm · pot 0.1.0

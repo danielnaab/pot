@@ -1,0 +1,179 @@
+{
+  "version": 1,
+  "pot": "0.7.0",
+  "root": {
+    "name": "home-manager",
+    "manifest": "/nix/store/0c5x1d8l8qd2v6b0v7r8m4kq9l3n2y1a-pot-root-home-manager.json"
+  },
+  "machine": "platform-vm",
+  "backends": [
+    {
+      "name": "bubblewrap",
+      "kind": "bubblewrap",
+      "engine": null,
+      "works": true,
+      "proves": [
+        "closure-store",
+        "own-netns",
+        "own-pidns",
+        "no-tiocsti",
+        "protected-as-mounts",
+        "local-listen",
+        "in-place",
+        "same-path-clone",
+        "private-proxy",
+        "root-files"
+      ],
+      "lacks": [
+        "separate-kernel",
+        "nest"
+      ],
+      "resourceLimits": true,
+      "selected": true,
+      "error": null,
+      "text": "bubblewrap: user namespaces work; proves closure-store own-netns own-pidns no-tiocsti protected-as-mounts local-listen in-place same-path-clone private-proxy root-files; resource-limits: for runs without a terminal; lacks separate-kernel nest",
+      "marked": false
+    },
+    {
+      "name": "container",
+      "kind": "container",
+      "engine": "podman",
+      "works": false,
+      "proves": [],
+      "lacks": [
+        "closure-store",
+        "own-netns",
+        "own-pidns",
+        "no-tiocsti",
+        "protected-as-mounts",
+        "local-listen",
+        "resource-limits",
+        "separate-kernel",
+        "in-place",
+        "same-path-clone",
+        "nest",
+        "private-proxy",
+        "root-files"
+      ],
+      "resourceLimits": false,
+      "selected": false,
+      "error": "podman: not found",
+      "text": "container (podman): podman: not found; no run starts under it (only --backend container selects it)",
+      "marked": false
+    }
+  ],
+  "runsUnder": {
+    "backend": "bubblewrap",
+    "why": "the root's default",
+    "context": "work"
+  },
+  "resources": {
+    "scope": true,
+    "limits": "MemoryMax=50% TasksMax=2048",
+    "text": "user systemd: runs without a terminal get MemoryMax=50% TasksMax=2048",
+    "marked": false
+  },
+  "grants": {
+    "path": "/home/u/.workstation/pot/grants.json",
+    "present": true,
+    "parses": true,
+    "kits": 4,
+    "machineKits": 0,
+    "tracked": {
+      "repo": "/home/u/.workstation",
+      "committed": true
+    },
+    "text": "~/.workstation/pot/grants.json: parses, 4 kits, no entry for platform-vm in the grants file's machines; tracked in ~/.workstation, committed",
+    "marked": false
+  },
+  "bindings": [
+    {
+      "capability": "credential",
+      "selector": "api.anthropic.com kit=claude-code@personal",
+      "via": "file",
+      "file": "/home/u/.config/pot/claude-token-personal",
+      "present": true,
+      "mode": "0600",
+      "fix": null,
+      "text": "credential api.anthropic.com kit=claude-code@personal: file ~/.config/pot/claude-token-personal (present, 0600)",
+      "marked": false
+    },
+    {
+      "capability": "nix",
+      "selector": "*",
+      "via": "daemon-untrusted",
+      "file": null,
+      "present": null,
+      "mode": null,
+      "fix": null,
+      "text": "nix *: daemon-untrusted (nix on PATH)",
+      "marked": false
+    },
+    {
+      "capability": "status.relay",
+      "selector": "*",
+      "via": null,
+      "file": null,
+      "present": null,
+      "mode": null,
+      "fix": null,
+      "text": "status.relay *: workmux on PATH; this shell is not in tmux",
+      "marked": false
+    }
+  ],
+  "instances": [
+    {
+      "kit": "claude-code",
+      "instances": [
+        "flexion",
+        "personal"
+      ],
+      "default": "personal",
+      "selects": "personal"
+    }
+  ],
+  "workspace": {
+    "path": "/home/u/src/flexion-assistant",
+    "name": "flexion-assistant",
+    "id": "repo:platform-vm:2222/daniel/flexion-assistant",
+    "repoKit": "nix/agent-tools",
+    "scions": [
+      {
+        "name": "notebook-kit",
+        "tag": "v0.4.0"
+      },
+      {
+        "name": "meeting-kit",
+        "tag": null
+      }
+    ],
+    "text": "flexion-assistant: repo:platform-vm:2222/daniel/flexion-assistant · repo kit nix/agent-tools (pot-kits) · notebook-kit v0.4.0, meeting-kit (unverified)",
+    "marked": false
+  },
+  "state": {
+    "path": "/home/u/.local/state/pot",
+    "runs": 12,
+    "states": {
+      "exited": 10,
+      "review": 1,
+      "stopped": 1
+    },
+    "clones": 1,
+    "clonesSize": 48234496,
+    "maxSize": "20G",
+    "keepDays": 14,
+    "overMaxSize": false,
+    "text": "~/.local/state/pot: 12 runs (1 stopped, 1 review), 1 clone (46 MB of 20G, keepDays 14)",
+    "marked": false
+  },
+  "launcher": {
+    "path": "/home/u/.config/pot/launcher",
+    "present": true,
+    "target": "/nix/store/1q8vxkz1i9b5m3c0yq2f7w4h6d8n0p2r-pot-launcher",
+    "thisPot": true,
+    "text": "~/.config/pot/launcher -> this pot",
+    "marked": false
+  },
+  "active": true,
+  "ok": true
+}

@@ -60,7 +60,7 @@ USAGE = """usage: pot [VERB | CONTEXT] [FLAGS] [--] [CMD [ARGS...]]
                                 what needs a person; one run's commits, fetched into refs/remotes/pot-RUN/*
   pot host --resume RUN CMD     a new host conversation, with run RUN's transcript as data
   pot trailer MSGFILE [SOURCE]  git's prepare-commit-msg hook: adds Pot-Run: $POT_RUN (pot host and runs set it)
-  pot doctor                    the backend, bindings (by path), instances, this workspace, pot's state
+  pot doctor [--json]           the backend, bindings (by path), instances, this workspace, pot's state
   pot run --command NAME --manifest PATH -- ARGS
                                 the wrappers' entry: a kit command, under its own policy (a wrapper runs it)
   pot init [DIR]                write a minimal root (pot.lib.mkRoot), for someone without one
@@ -946,7 +946,7 @@ def parse(argv, root):
             flags["help"] = True
             j += 1
             continue
-        if (verb == "explain" and a in ("--json", "--backend-command")) or (verb == "why" and a == "--json"):
+        if (verb == "explain" and a in ("--json", "--backend-command")) or (verb in ("why", "doctor") and a == "--json"):
             flags[a[2:]] = True
             j += 1
             continue
@@ -4400,18 +4400,24 @@ def discard(host, rec, ev, rd):
     return 0
 
 
-def doctor(host, root, rootjson):
+def doctor(host, root, rootjson, as_json=False):
     """pot doctor (architecture §4): on the host; files by path, mode and presence, never their contents.
-    Exit 1 when a line starts with !."""
+    Exit 1 when a line starts with !. AS_JSON (pot doctor --json, contract doctor/1): the same facts as one JSON
+    document, each row's object with its text and whether it is marked; the same exit."""
     import shutil
     lines = []
 
-    def row(label, text, bad=False):
+    def row(label, text, bad=False, into=None):
         first, *rest = text.split("\n")
         # a marked row: "! " then the label, one space, the text (a 9-letter label, resources, kept its space: L1)
         lines.append((f"! {label:<8} {first}" if label else f"{'':<9}! {first}") if bad else f"{label:<11}{first}")
         lines.extend(" " * 11 + r for r in rest)
+        if into is not None:
+            into.update(text=text, marked=bool(bad))
+        return into
     sp = lambda p: C.canon_path(C.expand(p, host.home), host.home) if p else p   # noqa: E731
+    d = {"version": 1, "pot": VERSION, "root": {"name": root.get("name"), "manifest": os.path.abspath(rootjson)},
+         "machine": host.machine}
     lines.append(f"pot doctor · root {root.get('name', '?')} · {host.machine} · pot {VERSION}")
     # the backends (pot phase 2: each the root offers): the one pot CMD runs under first, then the others; a row per
     # backend, its probe's result, and last which one pot CMD runs under, and why
@@ -4433,6 +4439,7 @@ def doctor(host, root, rootjson):
             selected.add(C.resolve_context(root, cn).get("backend"))
         except C.Refusal:
             pass
+    d["backends"] = []
     for i, bname in enumerate([first] + sorted(n for n in backends if n != first)):
         label = "backend" if i == 0 else ""
         bad = bname in selected
@@ -4449,38 +4456,54 @@ def doctor(host, root, rootjson):
             held0, g0 = held, g
         container = b.get("kind") == "container"
         name = f"{bname} ({b.get('engine') or 'its engine'})" if container else bname
+        bj = {"name": bname, "kind": b.get("kind"), "engine": b.get("engine"), "works": bool(g), "proves": [], "lacks": [],
+              "resourceLimits": held, "selected": bname in selected, "error": None}
+        d["backends"].append(bj)
         if g:
             g = [x for x in g if x != "resource-limits"]
             lacks = [x for x in C.GUARANTEES if x not in g and not (x == "resource-limits" and held)]
+            bj.update(proves=g, lacks=lacks)
             works = "the engine works" if container else "sandbox-exec works" if sys.platform == "darwin" else "user namespaces work"
             row(label, f"{name}: {works}; proves {' '.join(g)}"
-                + ("; resource-limits: for runs without a terminal" if held else "") + f"; lacks {' '.join(lacks)}")
-        elif container:
+                + ("; resource-limits: for runs without a terminal" if held else "") + f"; lacks {' '.join(lacks)}", into=bj)
+            continue
+        bj["lacks"] = list(C.GUARANTEES)
+        if container:
             # its error when the engine is missing or can't run a run
-            row(label, f"{name}: {(p.get('error') or 'its probe proves nothing').strip()}; no run starts under it"
-                + ("" if bad else f" (only --backend {bname} selects it)"), bad)
+            bj["error"] = (p.get('error') or 'its probe proves nothing').strip()
+            row(label, f"{name}: {bj['error']}; no run starts under it"
+                + ("" if bad else f" (only --backend {bname} selects it)"), bad, bj)
         elif not shutil.which("true"):
             # F9: the probe runs true from PATH; without one it says nothing about user namespaces
-            row(label, f"{bname}: its probe runs true, and PATH has none (PATH={os.environ.get('PATH', '')}); user namespaces were not tested", bad)
+            bj["error"] = "its probe runs true, and PATH has none"
+            row(label, f"{bname}: its probe runs true, and PATH has none (PATH={os.environ.get('PATH', '')}); user namespaces were not tested", bad, bj)
         elif sys.platform == "darwin":
-            row(label, f"{bname}: /usr/bin/sandbox-exec does not start a sandbox here, so no run starts (pot host CMD runs unsandboxed)", bad)
+            bj["error"] = "/usr/bin/sandbox-exec does not start a sandbox here"
+            row(label, f"{bname}: /usr/bin/sandbox-exec does not start a sandbox here, so no run starts (pot host CMD runs unsandboxed)", bad, bj)
         else:
-            row(label, f"{bname}: cannot create a user namespace here, so no run starts (pot host CMD runs unsandboxed)", bad)
+            bj["error"] = "cannot create a user namespace here"
+            row(label, f"{bname}: cannot create a user namespace here, so no run starts (pot host CMD runs unsandboxed)", bad, bj)
+    d["runsUnder"] = None
     if chosen:
+        d["runsUnder"] = {"backend": chosen["name"], "why": chosen["why"], "context": chosen["context"]}
         row("", f"pot CMD runs under {chosen['name']}: {chosen['why']} (context {chosen['context']})")
     # the resources row is the first backend's (the one pot CMD runs under)
     held, g, bname = held0, g0, first
+    rs = d["resources"] = {"scope": bool(sc.get("argv")), "limits": None}
     if sc.get("argv") and (held or not g):
-        row("resources", f"user systemd: runs without a terminal get {sc['limits']}")
+        rs["limits"] = sc["limits"]
+        row("resources", f"user systemd: runs without a terminal get {sc['limits']}", into=rs)
     elif sc.get("argv"):
         # C1: plain, not a fault: the backend's runs are outside the scope, so pot claims no limits for them
-        row("resources", f"none: {C.cant_uphold(bname)}, so no run has limits (user systemd works)")
+        row("resources", f"none: {C.cant_uphold(bname)}, so no run has limits (user systemd works)", into=rs)
     elif sys.platform == "darwin":
-        row("resources", "Seatbelt has no resource limits: a context that requires resource-limits stops (125)")
+        row("resources", "Seatbelt has no resource limits: a context that requires resource-limits stops (125)", into=rs)
     else:
-        row("resources", "no user systemd (systemd-run --user failed): runs without a terminal start without limits", True)
+        row("resources", "no user systemd (systemd-run --user failed): runs without a terminal start without limits", True, rs)
     # the grants file
     gp = host.grants_path
+    gj = d["grants"] = {"path": gp, "present": os.path.exists(gp), "parses": None, "kits": None, "machineKits": None,
+                        "tracked": None}
     try:
         if not os.path.exists(gp):
             raise FileNotFoundError(gp)
@@ -4489,55 +4512,65 @@ def doctor(host, root, rootjson):
         mach = (grants.get("machines") or {}).get(host.machine) or {}
         top = grants_repo(host)
         tracked = ""
+        gj.update(parses=True, kits=n, machineKits=len(mach))
         if top:
             dirty = run_git(host, top, "diff", "--quiet", "HEAD", "--", gp).returncode != 0
+            gj["tracked"] = {"repo": top, "committed": not dirty}
             tracked = f"; tracked in {C.canon_path(top, host.home)}, " + ("with uncommitted changes" if dirty else "committed")
         row("grants", f"{C.canon_path(gp, host.home)}: parses, {n} kit{'s' if n != 1 else ''}, "
             + (f"{len(mach)} in the grants file's machines entry for {host.machine}" if mach
-               else f"no entry for {host.machine} in the grants file's machines") + tracked)
+               else f"no entry for {host.machine} in the grants file's machines") + tracked, into=gj)
     except FileNotFoundError:
-        row("grants", f"{C.canon_path(gp, host.home)}: missing: pot grant writes it")
+        row("grants", f"{C.canon_path(gp, host.home)}: missing: pot grant writes it", into=gj)
     except C.Refusal as e:
+        gj["parses"] = False
         shown = C.canon_path(gp, host.home)
-        row("grants", e.message if shown in e.message or gp in e.message else f"{shown}: {e.message}", True)
+        row("grants", e.message if shown in e.message or gp in e.message else f"{shown}: {e.message}", True, gj)
     # bindings, by path
     blines = []
     for cap, sels in sorted((root.get("bindings") or {}).items()):
         for sel, cfg in sorted(sels.items()):
             cfg = cfg if isinstance(cfg, dict) else {}
             name = f"{cap} {sel}"
+            bj = {"capability": cap, "selector": sel, "via": cfg.get("via"), "file": None, "present": None, "mode": None,
+                  "fix": None}
             f = (cfg.get("from") or {}).get("file") if isinstance(cfg.get("from"), dict) else None
             if f:
                 p = C.expand(f, host.home)
+                bj.update(via=cfg.get("via", "file"), file=p, present=os.path.exists(p))
                 if os.path.exists(p):
                     mode = oct(os.stat(p).st_mode & 0o777)[2:].zfill(4)
                     how = "file" if cfg.get("via", "file") == "file" else f"{cfg['via']} from file"
                     loose = os.stat(p).st_mode & 0o077
+                    bj.update(mode=mode, fix=f"chmod 600 {p}" if loose else None)
                     blines.append((bool(loose), f"{name}: {how} {sp(f)} (present, {mode}"
-                                   + (": others can read it; chmod 600 it)" if loose else ")")))
+                                   + (": others can read it; chmod 600 it)" if loose else ")"), bj))
                 else:
                     # X5: the binding's own fix (its refresh), else the general one
                     fix = f"{cfg['refresh']}, saved with mode 600" if cfg.get("refresh") else "create it, with mode 600"
-                    blines.append((True, f"{name}: file {sp(f)} is missing: {fix}"))
+                    bj["fix"] = fix
+                    blines.append((True, f"{name}: file {sp(f)} is missing: {fix}", bj))
             elif cap == "credential":
-                blines.append((False, f"{name}: {cfg.get('via', '?')}" + (f" ({cfg['refresh']})" if cfg.get("refresh") else "")))
+                bj["fix"] = cfg.get("refresh")
+                blines.append((False, f"{name}: {cfg.get('via', '?')}" + (f" ({cfg['refresh']})" if cfg.get("refresh") else ""), bj))
             elif cap == "git.fetch":
                 ok = bool(os.environ.get("SSH_AUTH_SOCK")) or not (cfg.get("key") or {}).get("agent")
-                blines.append((not ok, f"{name}: ssh agent ({'SSH_AUTH_SOCK set' if os.environ.get('SSH_AUTH_SOCK') else 'SSH_AUTH_SOCK unset: fetches fail'})"))
+                blines.append((not ok, f"{name}: ssh agent ({'SSH_AUTH_SOCK set' if os.environ.get('SSH_AUTH_SOCK') else 'SSH_AUTH_SOCK unset: fetches fail'})", bj))
             elif cap == "nix":
                 nx = shutil.which("nix")
-                blines.append((not nx, f"{name}: {cfg.get('via')} " + (f"(nix on PATH)" if nx else "(no nix on PATH: runs with nix fail)")))
+                blines.append((not nx, f"{name}: {cfg.get('via')} " + (f"(nix on PATH)" if nx else "(no nix on PATH: runs with nix fail)"), bj))
             elif cap == "status.relay":
                 wm = shutil.which("workmux")
                 pane = os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None
                 blines.append((False, f"{name}: " + ("workmux on PATH" if wm else "no workmux on PATH (the relay does nothing)")
-                               + (f"; this shell is in tmux (pane {pane})" if pane else "; this shell is not in tmux")))
+                               + (f"; this shell is in tmux (pane {pane})" if pane else "; this shell is not in tmux"), bj))
             else:
-                blines.append((False, f"{name}: {cfg.get('via', 'bound')}"))
+                blines.append((False, f"{name}: {cfg.get('via', 'bound')}", bj))
     if not blines:
         row("bindings", "none")
-    for i, (bad, t) in enumerate(blines):
-        row("bindings" if i == 0 else "", t, bad)
+    d["bindings"] = [bj for _, _, bj in blines]
+    for i, (bad, t, bj) in enumerate(blines):
+        row("bindings" if i == 0 else "", t, bad, bj)
     # instances
     bases = {}
     for n in sorted(root.get("kits") or {}):
@@ -4546,31 +4579,40 @@ def doctor(host, root, rootjson):
             bases.setdefault(b, []).append(inst)
     if not bases:
         row("instances", "none (no kit of this root has instances)")
+    d["instances"] = []
     for i, (b, insts) in enumerate(sorted(bases.items())):
-        d = (root.get("defaultInstance") or {}).get(b)
-        row("instances" if i == 0 else "", f"{b}: " + ", ".join(f"{x} (default)" if x == d else x for x in insts))
+        dflt = (root.get("defaultInstance") or {}).get(b)
+        ij = {"kit": b, "instances": insts, "default": dflt, "selects": None}
+        d["instances"].append(ij)
+        row("instances" if i == 0 else "", f"{b}: " + ", ".join(f"{x} (default)" if x == dflt else x for x in insts))
         cmd = next((c for x in insts for c in ((root["kits"][f"{b}@{x}"].get("commands")) or {})), None)
         if cmd:
             m = C.select_matches(root, cmd, os.environ, lambda a, c: os.path.realpath(C.expand(a, host.home)) == os.path.realpath(C.expand(c, host.home)))
             if m:
                 best = max(n for _, n in m)
                 top = [x for x, n in m if n == best]
-                pick = top[0] if len(top) == 1 else (d if d in top else None)
+                pick = top[0] if len(top) == 1 else (dflt if dflt in top else None)
+                ij["selects"] = pick
                 row("", f"this shell's variables select {b}@{pick}" if pick else f"this shell's variables match {', '.join(top)} equally")
             else:
-                row("", f"this shell's variables select {b}@{d} (the default: no instance matches)" if d else "no instance matches this shell")
+                ij["selects"] = dflt
+                row("", f"this shell's variables select {b}@{dflt} (the default: no instance matches)" if dflt else "no instance matches this shell")
     # this workspace
+    d["workspace"] = None
     r = repo_of(host, os.path.realpath(os.getcwd()))
     if r:
+        wj = d["workspace"] = {"path": r["top"], "name": None, "id": None, "repoKit": None, "scions": []}
         try:
             ctx = C.resolve_context(root, root.get("defaultContext") or "work")
             cache = {}
             w = workspace_facts(host, [r["top"]], ctx, cache)[0]
             kit = (f"repo kit {w['flakeDir'] or '.'} (pot-kits)" if w.get("repoKit") is not None else "no repo kit")
             sc_ = ", ".join(f"{s['name']} {s['tag'] or '(unverified)'}" for s in w["scions"] if s.get("manifest")) or "no submodule kits"
-            row("workspace", f"{C.repo_short_name(w)}: {w['id']} · {kit} · {sc_}")
+            wj.update(name=C.repo_short_name(w), id=w["id"], repoKit=(w["flakeDir"] or ".") if w.get("repoKit") is not None else None,
+                      scions=[{"name": s["name"], "tag": s["tag"]} for s in w["scions"] if s.get("manifest")])
+            row("workspace", f"{C.repo_short_name(w)}: {w['id']} · {kit} · {sc_}", into=wj)
         except C.Refusal as e:
-            row("workspace", f"{C.canon_path(r['top'], host.home)}: {e.message}", True)
+            row("workspace", f"{C.canon_path(r['top'], host.home)}: {e.message}", True, wj)
     # pot's state
     recs = all_records(host) if os.path.isdir(os.path.join(host.state, "runs")) else []
     counts = {}
@@ -4581,24 +4623,37 @@ def doctor(host, root, rootjson):
     cc = root.get("clones") or {}
     cap = CL.parse_size(cc.get("maxSize", "20G"))
     states = ", ".join(f"{counts[k]} {k}" for k in ("running", "stopped", "review") if counts.get(k))
+    stj = d["state"] = {"path": host.state, "runs": len(recs), "states": counts, "clones": len(clones), "clonesSize": size,
+                        "maxSize": cc.get("maxSize", "20G"), "keepDays": cc.get("keepDays", 14), "overMaxSize": size > cap}
     row("state", f"{C.canon_path(host.state, host.home)}: {len(recs)} run{'s' if len(recs) != 1 else ''}" + (f" ({states})" if states else "")
-        + f", {len(clones)} clone{'s' if len(clones) != 1 else ''} ({CL.human(size)} of {cc.get('maxSize', '20G')}, keepDays {cc.get('keepDays', 14)})")
+        + f", {len(clones)} clone{'s' if len(clones) != 1 else ''} ({CL.human(size)} of {cc.get('maxSize', '20G')}, keepDays {cc.get('keepDays', 14)})", into=stj)
     if size > cap:
         rv = sorted([rec for rec, _, _ in clones if rec["state"] == "review"], key=lambda x: x["started"] or "")[:3]
-        row("", "over clones.maxSize; the oldest still in review: " + ", ".join(f"pot review {x['id']} --discard" for x in rv), True)
+        over = "over clones.maxSize; the oldest still in review: " + ", ".join(f"pot review {x['id']} --discard" for x in rv)
+        row("", over, True)
+        stj.update(text=stj["text"] + "\n" + over, marked=True)
     # the launcher
     lp = os.path.join(host.home, ".config", "pot", "launcher")
+    lj = d["launcher"] = {"path": lp, "present": False, "target": None, "thisPot": False}
     try:
         tgt = os.path.realpath(lp)
         with open(tgt, errors="replace") as f:
             mine = rootjson in f.read()
+        lj.update(present=True, target=tgt, thisPot=mine)
         how = "home-manager switch" if root.get("name") == "home-manager" else f"point {sp(lp)} at this root's bin/pot"
-        row("launcher", f"{sp(lp)} -> " + ("this pot" if mine else f"{tgt}, not this pot ({how})"), not mine)
+        row("launcher", f"{sp(lp)} -> " + ("this pot" if mine else f"{tgt}, not this pot ({how})"), not mine, lj)
     except OSError:
-        row("launcher", f"{sp(lp)} is missing: a kit command's wrapper here runs its program without pot, and says so")
+        row("launcher", f"{sp(lp)} is missing: a kit command's wrapper here runs its program without pot, and says so", into=lj)
+    rc = 1 if any(l.lstrip().startswith("! ") for l in lines) else 0
+    if as_json:
+        # pot is on for this host when its launcher names this pot (a kit command's wrapper then runs through it)
+        d["active"] = lj["thisPot"]
+        d["ok"] = rc == 0
+        print(json.dumps(d))
+        return rc
     for l in lines:
         print(visible(l))
-    return 1 if any(l.lstrip().startswith("! ") for l in lines) else 0
+    return rc
 
 
 def short_names(ident):
@@ -4825,7 +4880,7 @@ def main(argv):
         if verb == "runs":
             return runs_cmd(host, root, flags, cmd)
         if verb == "doctor":
-            return doctor(host, root, argv[0])
+            return doctor(host, root, argv[0], bool(flags.get("json")))
         if verb == "explain":
             return explain(host, root, context, flags, cmd)
         if verb == "why":

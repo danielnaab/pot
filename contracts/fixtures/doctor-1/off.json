@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "pot": "0.7.0",
+  "root": {
+    "name": "my-root",
+    "manifest": "/home/u/src/my-root/result/root.json"
+  },
+  "machine": "testhost",
+  "backends": [
+    {
+      "name": "bubblewrap",
+      "kind": "bubblewrap",
+      "engine": null,
+      "works": true,
+      "proves": [
+        "closure-store",
+        "own-netns"
+      ],
+      "lacks": [
+        "own-pidns",
+        "no-tiocsti",
+        "protected-as-mounts",
+        "local-listen",
+        "resource-limits",
+        "separate-kernel",
+        "in-place",
+        "same-path-clone",
+        "nest",
+        "private-proxy",
+        "root-files"
+      ],
+      "resourceLimits": false,
+      "selected": true,
+      "error": null,
+      "text": "bubblewrap: user namespaces work; proves closure-store own-netns; lacks own-pidns no-tiocsti protected-as-mounts local-listen resource-limits separate-kernel in-place same-path-clone nest private-proxy root-files",
+      "marked": false
+    },
+    {
+      "name": "container",
+      "kind": "container",
+      "engine": "podman",
+      "works": false,
+      "proves": [],
+      "lacks": [
+        "closure-store",
+        "own-netns",
+        "own-pidns",
+        "no-tiocsti",
+        "protected-as-mounts",
+        "local-listen",
+        "resource-limits",
+        "separate-kernel",
+        "in-place",
+        "same-path-clone",
+        "nest",
+        "private-proxy",
+        "root-files"
+      ],
+      "resourceLimits": false,
+      "selected": false,
+      "error": "podman: not found",
+      "text": "container (podman): podman: not found; no run starts under it (only --backend container selects it)",
+      "marked": false
+    }
+  ],
+  "runsUnder": {
+    "backend": "bubblewrap",
+    "why": "the root's default",
+    "context": "work"
+  },
+  "resources": {
+    "scope": true,
+    "limits": null,
+    "text": "none: the bubblewrap backend can't keep its run in pot's scope here, so no run has limits (user systemd works)",
+    "marked": false
+  },
+  "grants": {
+    "path": "/home/u/grants/grants.json",
+    "present": false,
+    "parses": null,
+    "kits": null,
+    "machineKits": null,
+    "tracked": null,
+    "text": "~/grants/grants.json: missing: pot grant writes it",
+    "marked": false
+  },
+  "bindings": [
+    {
+      "capability": "credential",
+      "selector": "api.example",
+      "via": "file",
+      "file": "/home/u/token",
+      "present": true,
+      "mode": "0600",
+      "fix": null,
+      "text": "credential api.example: file ~/token (present, 0600)",
+      "marked": false
+    },
+    {
+      "capability": "credential",
+      "selector": "api.missing.example",
+      "via": "file",
+      "file": "/home/u/gone",
+      "present": false,
+      "mode": null,
+      "fix": "make-token, saved with mode 600",
+      "text": "credential api.missing.example: file ~/gone is missing: make-token, saved with mode 600",
+      "marked": true
+    }
+  ],
+  "instances": [],
+  "workspace": null,
+  "state": {
+    "path": "/home/u/state",
+    "runs": 0,
+    "states": {},
+    "clones": 0,
+    "clonesSize": 0,
+    "maxSize": "20G",
+    "keepDays": 14,
+    "overMaxSize": false,
+    "text": "~/state: 0 runs, 0 clones (0 B of 20G, keepDays 14)",
+    "marked": false
+  },
+  "launcher": {
+    "path": "/home/u/.config/pot/launcher",
+    "present": false,
+    "target": null,
+    "thisPot": false,
+    "text": "~/.config/pot/launcher is missing: a kit command's wrapper here runs its program without pot, and says so",
+    "marked": false
+  },
+  "active": false,
+  "ok": false
+}

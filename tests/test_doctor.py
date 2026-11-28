@@ -1,0 +1,152 @@
+"""pot doctor --json (doctor/1): the same facts as pot doctor's text, as one JSON document. A scratch home, root,
+grants file and state folder made here; a backend whose probe is a script. Binding files by path, mode and
+presence, never their contents. Run with the other unit tests (pot-unit)."""
+import contextlib
+import io
+import json
+import os
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+import pot
+from test_v2210 import GIT, Env, git
+
+
+def write(path, text, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
+@unittest.skipUnless(GIT, "needs git")
+class DoctorJson(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        self.home = os.path.join(t, "home")
+        os.makedirs(self.home)
+        probe = os.path.join(t, "probe")
+        write(probe, "#!/bin/sh\necho '{\"guarantees\": [\"closure-store\", \"own-netns\"]}'\n", 0o755)
+        broken = os.path.join(t, "broken")
+        write(broken, "#!/bin/sh\necho 'podman: not found' >&2\nexit 1\n", 0o755)
+        self.secret = "SECRET-VALUE-doctor"
+        write(os.path.join(self.home, "token"), self.secret + "\n", 0o600)
+        self.root = {
+            "version": 1, "name": "scratch", "grantsFile": "~/grants/grants.json", "stateDir": "~/state", "git": GIT,
+            "backends": {"bubblewrap": {"program": probe}, "container": {"kind": "container", "engine": "podman", "program": broken}},
+            "defaultBackend": "bubblewrap", "defaultContext": "work", "contexts": {}, "kits": {},
+            "bindings": {"credential": {"api.example": {"via": "file", "from": {"file": "~/token"}},
+                                        "api.missing.example": {"via": "file", "from": {"file": "~/gone"}, "refresh": "make-token"}}},
+        }
+        self.manifest = os.path.join(t, "root.json")
+        write(self.manifest, json.dumps(self.root), 0o644)
+        self.host = types.SimpleNamespace(home=self.home, machine="testhost", root=self.root, git=GIT,
+                                          state=os.path.join(self.home, "state"),
+                                          grants_path=os.path.join(self.home, "grants", "grants.json"))
+        self.cwd = os.getcwd()
+        os.chdir(self.home)     # no repository: no workspace row
+        Env(self, HOME=self.home)
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        self.tmp.cleanup()
+
+    def doctor(self, as_json):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(pot, "scope_for", return_value={"argv": ["systemd-run"], "limits": "MemoryMax=1G TasksMax=512"}):
+            rc = pot.doctor(self.host, self.root, self.manifest, as_json=as_json)
+        return rc, out.getvalue()
+
+    def test_shape(self):
+        rc, out = self.doctor(True)
+        d = json.loads(out)
+        self.assertEqual(d["version"], 1)
+        self.assertEqual(d["pot"], pot.VERSION)
+        self.assertEqual(d["root"], {"name": "scratch", "manifest": self.manifest})
+        self.assertEqual(d["machine"], "testhost")
+        # a missing binding file is marked: not ok, exit 1, as the text
+        self.assertFalse(d["ok"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(rc, self.doctor(False)[0])
+        # the backends: the one pot CMD runs under first; the container's engine is missing, and only --backend selects it
+        bw, ct = d["backends"]
+        self.assertEqual((bw["name"], bw["works"], bw["proves"], bw["selected"], bw["marked"]),
+                         ("bubblewrap", True, ["closure-store", "own-netns"], True, False))
+        self.assertIn("resource-limits", bw["lacks"])
+        self.assertEqual((ct["name"], ct["kind"], ct["engine"], ct["works"], ct["proves"], ct["selected"], ct["marked"]),
+                         ("container", "container", "podman", False, [], False, False))
+        self.assertIn("podman: not found", ct["error"])
+        self.assertEqual(d["runsUnder"], {"backend": "bubblewrap", "why": "the root's default", "context": "work"})
+        # no grants file
+        self.assertEqual({k: d["grants"][k] for k in ("path", "present", "parses", "kits", "marked")},
+                         {"path": self.host.grants_path, "present": False, "parses": None, "kits": None, "marked": False})
+        # bindings by path, mode and presence
+        b = {x["selector"]: x for x in d["bindings"]}
+        self.assertEqual({k: b["api.example"][k] for k in ("capability", "via", "file", "present", "mode", "marked")},
+                         {"capability": "credential", "via": "file", "file": os.path.join(self.home, "token"),
+                          "present": True, "mode": "0600", "marked": False})
+        self.assertEqual({k: b["api.missing.example"][k] for k in ("present", "mode", "fix", "marked")},
+                         {"present": False, "mode": None, "fix": "make-token, saved with mode 600", "marked": True})
+        self.assertEqual(d["instances"], [])
+        self.assertIsNone(d["workspace"])
+        self.assertEqual({k: d["state"][k] for k in ("path", "runs", "clones", "maxSize", "keepDays", "overMaxSize")},
+                         {"path": self.host.state, "runs": 0, "clones": 0, "maxSize": "20G", "keepDays": 14, "overMaxSize": False})
+        # no launcher: pot is not on for this host
+        self.assertEqual({k: d["launcher"][k] for k in ("path", "present", "thisPot")},
+                         {"path": os.path.join(self.home, ".config", "pot", "launcher"), "present": False, "thisPot": False})
+        self.assertFalse(d["active"])
+
+    def test_never_contents(self):
+        _, out = self.doctor(True)
+        self.assertNotIn(self.secret, out)
+
+    def test_loose_key_file_and_launcher(self):
+        os.chmod(os.path.join(self.home, "token"), 0o644)
+        write(os.path.join(self.home, "missing-made"), "x")
+        os.rename(os.path.join(self.home, "missing-made"), os.path.join(self.home, "gone"))
+        # the launcher names this root: pot is on
+        write(os.path.join(self.home, ".config", "pot", "launcher"), f"#!/bin/sh\nexec pot-core {self.manifest} \"$@\"\n", 0o755)
+        rc, out = self.doctor(True)
+        d = json.loads(out)
+        b = {x["selector"]: x for x in d["bindings"]}
+        self.assertEqual((b["api.example"]["mode"], b["api.example"]["marked"]), ("0644", True))
+        self.assertEqual((b["api.missing.example"]["present"], b["api.missing.example"]["marked"]), (True, False))
+        self.assertTrue(d["launcher"]["present"] and d["launcher"]["thisPot"] and d["active"])
+        self.assertEqual((d["ok"], rc), (False, 1))
+        os.chmod(os.path.join(self.home, "token"), 0o600)
+        rc, out = self.doctor(True)
+        self.assertEqual((json.loads(out)["ok"], rc), (True, 0))
+
+    def test_grants_and_workspace(self):
+        write(self.host.grants_path, json.dumps({"version": 1, "canonical": 1, "grants": {}, "machines": {}}), 0o644)
+        repo = os.path.join(self.home, "src", "r")
+        os.makedirs(repo)
+        git(repo, "init", "-q")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "init")
+        os.chdir(repo)
+        with mock.patch.object(pot, "workspace_facts", return_value=[
+                {"top": repo, "id": "repo:example/r", "name": "r", "repoKit": None, "flakeDir": None, "scions": []}]):
+            _, out = self.doctor(True)
+        d = json.loads(out)
+        self.assertEqual({k: d["grants"][k] for k in ("present", "parses", "kits", "machineKits", "tracked")},
+                         {"present": True, "parses": True, "kits": 0, "machineKits": 0, "tracked": None})
+        w = d["workspace"]
+        self.assertEqual({k: w[k] for k in ("path", "id", "repoKit", "scions", "marked")},
+                         {"path": repo, "id": "repo:example/r", "repoKit": None, "scions": [], "marked": False})
+        # a grants file that does not parse is marked, with the error as its text
+        write(self.host.grants_path, "{", 0o644)
+        os.chdir(self.home)
+        rc, out = self.doctor(True)
+        g = json.loads(out)["grants"]
+        self.assertEqual((g["present"], g["parses"], g["marked"], rc), (True, False, True, 1))
+        self.assertIn("does not parse", g["text"])
+
+    def test_flag(self):
+        self.assertEqual(pot.parse(["doctor", "--json"], self.root)[2].get("json"), True)
+
+
+if __name__ == "__main__":
+    unittest.main()

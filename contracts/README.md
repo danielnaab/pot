@@ -3,7 +3,7 @@ status: working
 ---
 # pot's contracts
 
-pot meets other parties through nine contracts. A contract gets a version when its producer and its reader are
+pot meets other parties through ten contracts. A contract gets a version when its producer and its reader are
 pinned by different parties: a provider's tag and a repository's producer, a repository's `inputs.pot` and a root's
 pot, or the pots of two machines that share one grants file. A file that one build both writes and reads stays
 internal, so the root manifest has no version. A run's `policy.json` and `launch.json` have one
@@ -20,7 +20,7 @@ what graft v2.21.0's pot does ([CHANGELOG](../CHANGELOG.md)).
 **What a contract is.** Prose, a JSON Schema (2020-12) and golden fixtures, all owned by the producer: the prose
 says what the values mean, the schema what this release emits, and the fixtures are what readers test against.
 The producer tests that what it really emits validates; a reader tests against the fixtures, never against the
-producer's live output. `runs/1`, `trailer/1`, `policy.json/1` and `launch.json/1` have all three; the others are prose until their next change.
+producer's live output. `runs/1`, `trailer/1`, `policy.json/1`, `launch.json/1` and `doctor/1` have all three; the others are prose until their next change.
 
 | Contract | Version | Producer | Reader | Owner |
 |---|---|---|---|---|
@@ -33,6 +33,7 @@ producer's live output. `runs/1`, `trailer/1`, `policy.json/1` and `launch.json/
 | [`policy.json`](policy-1.md) | 1 | pot, for each run | pot's backends (bubblewrap, Seatbelt, a backend built apart), the run's own pot, pot-kits/1's wrappers | pot |
 | [`launch.json`](launch-1.md) | 1 | pot, for each run (a backend's `prepare` adds its keys) | pot's backends (bubblewrap, Seatbelt, a backend built apart), pot | pot |
 | [`trailer`](trailer-1.md) | 1 | `pot trailer` | tuteur's `ci signers`, later grove, any program that reads commits | pot |
+| [`doctor`](doctor-1.md) | 1 (since 0.7.0) | `pot doctor --json` | grove's host report, any program that asks a host about its pot | pot |
 
 ## How the arrows point
 
@@ -43,6 +44,7 @@ its own library wrote, and git facts.
 providers ──▶ a producer (tuteur's mkFlake) ──pot-lib/1 (the repository's inputs.pot)──▶ pot.lib.pot.kitsFor ──writes pot-kits/1──▶ pot
 tuteur check, inside a run ──run-env/1 (pot why URL --json)──▶ pot
 tuteur ci signers ──trailer/1 (git log)──▶ the commits pot trailer marked
+grove here --report ──doctor/1 (pot doctor --json)──▶ pot, on each host
 pot ──▶ git facts: .gitmodules and gitlinks at HEAD, the tags at a submodule's URL
 ```
 
