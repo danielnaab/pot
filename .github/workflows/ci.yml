@@ -27,8 +27,8 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
         with:
-          # the Nix the workstations run (2.34): tests that pin Nix behaviours, e.g. tuteur's, differ on 2.35
-          install_url: https://releases.nixos.org/nix/nix-2.34.6/install
+          # Nix, pinned, so a new version reaches CI on purpose
+          install_url: https://releases.nixos.org/nix/nix-2.35.6/install
       # shellcheck, the unit tests, the golden grant test, pot-container's build, tests, clippy, rustfmt and
       # cargo-deny, and the roots, kits and home-manager module build
       - run: nix flake check --print-build-logs
@@ -43,8 +43,8 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
         with:
-          # the Nix the workstations run (2.34): tests that pin Nix behaviours, e.g. tuteur's, differ on 2.35
-          install_url: https://releases.nixos.org/nix/nix-2.34.6/install
+          # Nix, pinned, so a new version reaches CI on purpose
+          install_url: https://releases.nixos.org/nix/nix-2.35.6/install
       # the docs check, knowledge-base-kit from dev/flake.nix's input; from the checkout as a git flake
       - run: nix flake check ./dev --print-build-logs
 
@@ -62,8 +62,8 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
         with:
-          # the Nix the workstations run (2.34): tests that pin Nix behaviours, e.g. tuteur's, differ on 2.35
-          install_url: https://releases.nixos.org/nix/nix-2.34.6/install
+          # Nix, pinned, so a new version reaches CI on purpose
+          install_url: https://releases.nixos.org/nix/nix-2.35.6/install
       # Ubuntu 24.04's AppArmor denies unprivileged user namespaces to programs without a profile, which
       # bubblewrap from the Nix store is; without them tests/run.sh skips every run. This changes the throwaway
       # runner, nothing of pot's.
