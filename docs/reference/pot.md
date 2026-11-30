@@ -213,7 +213,7 @@ held at the start, each with its signature as host git reports it (`%G?`, and th
 
 ```
 pot: host run 7f3a · 2 commits on HEAD
-  a1b2c3d4e G agent@platform-vm  pot: the after look of pot host
+  a1b2c3d4e G agent@oak  pot: the after look of pot host
   9f8e7d6c5 N -  wip
 ```
 
