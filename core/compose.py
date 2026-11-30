@@ -1988,8 +1988,11 @@ def label(x, report=None):
 
 
 def release_move_text(m):
-    """One accepted pin move (0.6.0): "release move to tuteur v0.3.0, signed by daniel@person"."""
+    """One accepted pin move (0.6.0): "release move to tuteur v0.3.0, signed by daniel@person"; an edge move
+    (0.8.0): "edge move to pot main@0123456789ab, signed by agent@host"."""
     name = m["url"].rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1].removesuffix(".git") or m["url"]
+    if "branch" in m:
+        return f"edge move to {name} {m['branch']}@{m['commit'][:12]}, signed by {m['signer']}"
     return f"release move to {name} {m['tag']}, signed by {m['signer']}"
 
 
@@ -2223,6 +2226,17 @@ def recipe_argv(b, name, ctxname):
     return (body if isinstance(body, str) else body["run"]).split(" ")
 
 
+BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]*")
+
+
+def branch_name(b):
+    """Whether B is a branch name pot fetches (0.8.0's edge): plain characters, no "..", "//" or a part that starts
+    with ".", no ".lock", "/" or "." at its end, never a leading "-" (an option) or a full ref."""
+    return (isinstance(b, str) and BRANCH.fullmatch(b) is not None and ".." not in b and "//" not in b
+            and not b.endswith((".lock", "/", ".")) and not b.startswith("refs/")
+            and all(p and not p.startswith(".") for p in b.split("/")))
+
+
 def validate_root(root):
     """The root's manifest, checked when it builds: its kits, repo kits and contexts."""
     for n, k in (root.get("kits") or {}).items():
@@ -2245,6 +2259,18 @@ def validate_root(root):
     for b in root.get("bindings") or {}:
         if b not in CAPABILITIES:
             raise KitError(f"the root's bindings: {b} is not a capability ({', '.join(CAPABILITIES)})")
+    edge = root.get("edge")
+    if edge is not None and not isinstance(edge, dict):
+        raise KitError("the root's edge: must be { \"CONSUMER\" = [ { url; branch; } ]; }")
+    for n, ps in (edge or {}).items():
+        if n.startswith("repo:") or not ps or not isinstance(ps, list):
+            raise KitError(f"the root's edge: {n!r}: a repo kit's identity without repo: "
+                           "(host[:port]/path), and a list of { url; branch; }")
+        for p in ps:
+            if not isinstance(p, dict) or set(p) != {"url", "branch"} or not isinstance(p["url"], str) or not p["url"]:
+                raise KitError(f"the root's edge: {n}: each provider is {{ url; branch; }}")
+            if not branch_name(p["branch"]):
+                raise KitError(f"the root's edge: {n}: {p['branch']!r} is not a branch name")
 
 
 if __name__ == "__main__":

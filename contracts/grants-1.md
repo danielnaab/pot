@@ -86,6 +86,10 @@ machine-independent.
   ([Release moves](../docs/reference/pot.md#release-moves)). Nothing of it is written: the file's shape and what pot
   writes are unchanged, and a pot without the rule (or a root without `releaseSigners`) asks, which is stricter and
   never in conflict.
+- **Edge moves (0.8.0)** are the reader's comparison too. With the root's `edgeSigners` and `edge`, a repo kit
+  the root lists also keeps its grant when its source changed only by moving pins to commits on a provider's branch
+  that the root pairs with it, each commit signed by an edge signer ([Edge moves](../docs/reference/pot.md#edge-moves)).
+  Nothing of it is written, and a pot without the rule asks, which is stricter and never in conflict.
 - **Which tree is "now"** is also the reader's, and the writer's, computation, not the file's shape. Since 0.4.0
   pot takes the tree the next commit holds: the index with the flake directory's changed and deleted tracked files
   added (as `git commit -a` adds them), or, in a commit's hook, the index git gives the hook. Before 0.4.0 it was

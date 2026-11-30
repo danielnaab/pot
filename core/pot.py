@@ -471,13 +471,14 @@ def narrowed(host, w, grants):
     if not defining and rec is not None and not kit_changed:
         w["sourceAccepts"] = [{"tree": old}]
         return
-    rel = releases_of(host)
-    if rel is not None:
-        moves, why = release_moves(host, w, old, g, env, rel)
+    rel, pairs = releases_of(host), edge_pairs(host, w)
+    if rel is not None or pairs is not None:
+        moves, why = release_moves(host, w, old, g, env, rel, pairs)
         if moves:
             w["sourceAccepts"], w["releaseMoves"] = [{"tree": old}], moves
         else:
             w["sourceWhy"]["release"] = why
+            w["sourceWhy"]["edge"] = pairs is not None
 
 
 def releases_of(host):
@@ -492,15 +493,55 @@ def releases_of(host):
     return host._releases
 
 
+def edges_of(host):
+    """The root's edge signers (0.8.0), as a releases.Edges, or None when it names none."""
+    signers, keygen = host.root.get("edgeSigners"), host.root.get("sshKeygen")
+    if not signers or not keygen:
+        return None
+    if getattr(host, "_edges", None) is None:
+        import releases as RL
+        host._edges = RL.Edges(host.git, host.state, keygen, signers)
+    return host._edges
+
+
+def edge_key(url):
+    """A provider URL as edge compares it: normalise_origin's host[:port]/path (so https and ssh forms of one
+    repository on one host agree), or, for a URL with no host (file://), the URL without a trailing "/" or ".git"."""
+    if not isinstance(url, str):
+        return None
+    return C.normalise_origin(url) or url.strip().rstrip("/").removesuffix(".git")
+
+
+def edge_pairs(host, w):
+    """0.8.0: the providers this repo kit may follow (the root's edge, by its identity without "repo:"), as
+    [{"url", "branch"}], or None when the root names no edge signers or does not list it. Only the root opts a
+    repository in."""
+    if not host.root.get("edgeSigners") or not host.root.get("sshKeygen"):
+        return None
+    ident = w.get("id") or ""
+    pairs = (host.root.get("edge") or {}).get(ident[len("repo:"):]) if ident.startswith("repo:") else None
+    return list(pairs) if pairs else None
+
+
+def edge_branches(pairs, url):
+    """The branches PAIRS let a pin at URL follow."""
+    k = edge_key(url)
+    return [p["branch"] for p in pairs or [] if k is not None and edge_key(p.get("url")) == k]
+
+
 def scion_of(w, path, commit):
     return next((s for s in w.get("scions") or [] if s["path"].rstrip("/") == path and s["commit"] == commit), None)
 
 
-def release_moves(host, w, old, g, env, rel):
+def release_moves(host, w, old, g, env, rel, pairs=None):
     """Ruling 1, rule 3 (0.6.0): the repo kit's flake directory moved from the granted tree OLD only by moving
     pins to signed release tags: flake.lock's added and changed nodes are each a release tag at its URL signed by a
     release signer, or locked as that release's own flake.lock locks it; flake.nix differs in release tag literals
-    alone; a gitlink moved to a signed release tag at its submodule's URL. Nothing else changed. Returns (moves,
+    alone; a gitlink moved to a signed release tag at its submodule's URL. Nothing else changed.
+    0.8.0, edge moves (PAIRS, the root's edge for this repo kit): a flake.lock node whose original.ref is a branch
+    the root pairs with its URL, or a gitlink at a paired URL, may instead move to a commit on that branch whose
+    commit object an edge signer signed; transitive nodes as that commit's own flake.lock locks them. flake.nix may
+    change only when a release moved. REL or PAIRS may be None (that kind of move is not offered). Returns (moves,
     None), or (None, why)."""
     import releases as RL
     d = subprocess.run(g + ["diff-tree", "-r", "-z", "--no-renames", old, w["source"]], capture_output=True, env=env)
@@ -517,8 +558,20 @@ def release_moves(host, w, old, g, env, rel):
         r = subprocess.run(g + ["cat-file", "blob", oid], capture_output=True, env=env)
         return r.stdout if r.returncode == 0 else None
 
+    edges = edges_of(host) if pairs else None
+    whose = "signed release's or edge commit's" if edges else "signed release's"
+
+    def edge(url, rev, branches, lock_path=None):
+        """The first paired branch REV is a signed edge commit on, or {"why"} (the last branch's)."""
+        got = {"why": f"{url} is not a provider the root pairs with this repository"}
+        for br in branches:
+            got = edges.signed(url, rev, br, lock_path)
+            if "why" not in got:
+                break
+        return got
+
     rel_dir = w.get("flakeDir") or ""
-    moves = []
+    moves, flake_nix = [], False
     for om, nm, oo, no, st, path in changes:
         if st != "M":
             return None, f"{path} was {'added' if st == 'A' else 'deleted' if st == 'D' else 'changed'}"
@@ -527,41 +580,57 @@ def release_moves(host, w, old, g, env, rel):
             s = scion_of(w, full, no)
             if s is None:
                 return None, f"{path}: the gitlink is not the committed submodule"
-            got = rel.signed(s["url"], no, s.get("tag"))
+            branches = edge_branches(pairs, s["url"]) if edges else []
+            got = rel.signed(s["url"], no, s.get("tag")) if rel is not None else None
+            if (got is None or "why" in got) and branches:
+                got = edge(s["url"], no, branches)     # its why, when both fail: the root paired this URL
+            if got is None:
+                return None, f"{path}: the gitlink moved, and is no {whose}"
             if "why" in got:
                 return None, got["why"]
-            moves.append({"submodule": full, "url": s["url"], "commit": no, "tag": got["tag"], "signer": got["signer"]})
+            moves.append({"submodule": full, "url": s["url"], "commit": no,
+                          **({"tag": got["tag"]} if "tag" in got else {"branch": got["branch"]}), "signer": got["signer"]})
         elif path == "flake.nix":
             a, b = blob(oo), blob(no)
-            if a is None or b is None or not RL.flake_nix_same(a, b):
+            if a is None or b is None or rel is None or not RL.flake_nix_same(a, b):
                 return None, "flake.nix changed beyond release tags"
+            flake_nix = True
         elif path == "flake.lock":
             a, b = blob(oo), blob(no)
             nodes = RL.lock_changes(a, b) if a is not None and b is not None else None
             if nodes is None:
                 return None, "flake.lock changed beyond its inputs"
-            # a pin to a release tag (original.ref vX.Y.Z) is checked at its URL; any other added or changed node
-            # (a transitive input) only as locked by a signed release's own flake.lock; a branch or commit pin asks
+            # a pin to a release tag (original.ref vX.Y.Z) is checked at its URL, a pin to a branch the root pairs
+            # with its URL (original.ref that branch) on that branch; any other added or changed node (a transitive
+            # input) only as locked by a signed release's or edge commit's own flake.lock; any other pin asks
             known, rest = set(), []
             for name, node in nodes:
                 ref = (node.get("original") or {}).get("ref")
                 url = RL.lock_url(node)
-                if not (url and isinstance(ref, str) and RL.RELEASE.fullmatch(ref)):
+                lock_path = "/".join(x for x in [str((node.get("locked") or {}).get("dir") or "").strip("/"), "flake.lock"] if x)
+                if url and isinstance(ref, str) and RL.RELEASE.fullmatch(ref) and rel is not None:
+                    got = rel.signed(url, node["locked"]["rev"], ref, lock_path)
+                    if "why" in got:
+                        return None, f"flake.lock input {name}: {got['why']}"
+                    moves.append({"input": name, "url": url, "commit": node["locked"]["rev"], "tag": got["tag"], "signer": got["signer"]})
+                elif url and isinstance(ref, str) and edges and ref in edge_branches(pairs, url):
+                    got = edges.signed(url, node["locked"]["rev"], ref, lock_path)
+                    if "why" in got:
+                        return None, f"flake.lock input {name}: {got['why']}"
+                    moves.append({"input": name, "url": url, "commit": node["locked"]["rev"], "branch": ref, "signer": got["signer"]})
+                else:
                     rest.append(name)
                     continue
-                got = rel.signed(url, node["locked"]["rev"], ref,
-                                 "/".join(x for x in [str(node["locked"].get("dir") or "").strip("/"), "flake.lock"] if x))
-                if "why" in got:
-                    return None, f"flake.lock input {name}: {got['why']}"
-                moves.append({"input": name, "url": url, "commit": node["locked"]["rev"], "tag": got["tag"], "signer": got["signer"]})
                 known |= RL.locked_nodes(got["lock"]) if got.get("lock") else set()
             for name in rest:
                 if json.dumps(dict(nodes)[name].get("locked"), sort_keys=True) not in known:
-                    return None, f"flake.lock input {name} moved, and is no signed release's"
+                    return None, f"flake.lock input {name} moved, and is no {whose}"
         else:
             return None, f"{path} changed"
     if not any("input" in m or "submodule" in m for m in moves):
         return None, "no pin moved"
+    if flake_nix and not any("tag" in m for m in moves):
+        return None, "flake.nix changed, and no release moved (an edge move keeps it byte for byte)"
     return moves, None
 
 
@@ -1538,6 +1607,9 @@ def startup_line(policy, report, ws, root):
     if ws:
         parts.append(" ".join(C.repo_short_name(w) for w in ws))
     parts += report["notes"]
+    # 0.8.0: an edge move runs code no release signed, so each start says so (a release move is in pot explain)
+    parts += [f"{C.release_move_text(m)} ({k['name']})" for k in report.get("kits") or []
+              for m in k.get("accepted") or [] if "branch" in m]
     for e in dict.fromkeys(report["unsetEnv"]):
         parts.append(f"env {e} unset")
     usual = set(root.get("usualGuarantees") or [])
@@ -4714,7 +4786,8 @@ def source_diff(host, w, s):
     if why.get("kitChanged"):
         s["diffstat"] = s["diffstat"] + ["the kit as built changed"]
     if why.get("release"):
-        s["diffstat"] = s["diffstat"] + [f"not a signed release move: {visible(why['release'])}"]
+        kind = "release or edge move" if why.get("edge") else "release move"
+        s["diffstat"] = s["diffstat"] + [f"not a signed {kind}: {visible(why['release'])}"]
 
 
 def all_kit_status(host, root, context, flags):

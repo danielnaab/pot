@@ -207,13 +207,45 @@ Costs accepted:
 Reopen when a release flow signs tags with a key that is not a person's (a lander's `release@` key under a signed
 plan), or when grants gain delegation.
 
+## A listed repository follows a provider's branch at signed commits
+
+Since 0.8.0, a root may also name **edge signers** (`programs.pot.edgeSigners`, an `allowed_signers` file) and
+**edge**, which repositories may follow which providers' branches. A listed repository's repo kit then keeps its
+grant when its source changed only by moving pins to commits on a paired branch whose commit objects an edge signer
+signed ([Edge moves](reference/pot.md#edge-moves)). Its requests are still compared.
+
+Why:
+
+- **Where the ecosystem is developed, a release per change is ceremony.** A workspace that takes its providers' `main`
+  as soon as it lands asked for a `pot grant` at each pin move, or waited for a release. A merge to a provider's
+  `main` is already reviewed and signed (the lander fast-forwards signed commits); the re-grant added nothing.
+- **Principle 3 holds.** The root opts a repository in, names the providers and branch it may follow, and names the
+  keys; a repository can't list itself. The branch is fetched from the URL into pot's state and the signature
+  verified there with `ssh-keygen -Y verify -n git`.
+- **A separate signer list.** Edge signers can include keys that are not a person's (an agent host's, a routine's)
+  without making those keys release signers for every consumer that follows tags.
+
+Costs accepted:
+
+- **Unreleased code runs with the grant.** Each start names each edge move on its startup line, so it is never
+  silent. Production roots list no repository.
+- **Strict shape.** `flake.nix` stays byte for byte (the switch from a tag to a branch asks once); an input with no
+  `ref` asks (the provider picks its default branch); an unsigned commit, such as a forge's merge commit, asks.
+- **Submodule kits stay release-only.** A submodule kit's grant is keyed to `{ commit; tag; }` and its kit is verified
+  by a release tag; a gitlink on a branch leaves it unverified. Following a branch is the consumer's choice for its
+  repo kit, not a new trust in a provider's own kit.
+- **Once on the branch is enough.** A commit the cached branch holds is not fetched again, so a later force-push
+  that drops it does not take its acceptance back; removing the key from `edgeSigners` does.
+
+Reopen when a provider's kit itself needs to follow a branch, or when the experiment ends.
+
 ## Sources
 
 - [pot](reference/pot.md), [siblings, not nesting](reference/pot-siblings.md)
 - [pot's contracts](../contracts/README.md)
 - [core/pot.py](../core/pot.py): finding the flake, the bundle and the missing-bundle warning, grants, runs;
-  `release_moves`, `scion_accepts`
-- [core/releases.py](../core/releases.py): fetching and verifying release tags
+  `release_moves`, `scion_accepts`, `edge_pairs`
+- [core/releases.py](../core/releases.py): fetching and verifying release tags, and edge commits (`Edges`)
 - [lib/kits-for.nix](../lib/kits-for.nix): `kitsFor`, which any producer calls
 - graft's [decisions](https://github.com/danielnaab/graft/blob/v2/docs/decisions.md): "Enforce the boundary in a
   sandbox, not in rules", "Roots grant reach; kits only ask" and "One repository, one-way arrows between graft and

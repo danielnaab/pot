@@ -106,6 +106,7 @@ pot.lib.mkRoot {
   clones ? { keepDays = 14; maxSize = "20G"; };
   container ? null; defaultBackend ? null;
   releaseSigners ? null;
+  edgeSigners ? null; edge ? { };
 }
 ```
 
@@ -139,6 +140,8 @@ and no default root baked into a wrapper.
 | `tools` | Packages on every run's `PATH`, after the standard set. |
 | `caBundle` | A CA bundle for every run, such as a corporate proxy's. |
 | `releaseSigners` | 0.6.0: an `allowed_signers` file (a path, copied into the store), such as `pkgs.writeText "release_signers" ''daniel@person namespaces="git" sk-ssh-ed25519@openssh.com AAAA…''`. A kit whose source changed only by moving pins to release tags that one of these signers signed keeps its grant ([Release moves](#release-moves)). Only the root names release signers; a repository never does. Default `null`: every changed source asks, as before. |
+| `edgeSigners` | 0.8.0: an `allowed_signers` file (a path, copied into the store), as `releaseSigners`, whose keys sign commits: with `edge`, a repo kit whose source changed only by moving pins to commits on a provider's branch that one of these signers signed keeps its grant ([Edge moves](#edge-moves)). It is apart from `releaseSigners`: neither file's keys count for the other. Default `null`: no edge moves. |
+| `edge."<identity>"` | 0.8.0: which repositories may follow which providers' branches: a list of `{ url; branch; }` per repo kit [identity](#identity) without `repo:` (`"platform-vm:2222/daniel/potting-shed" = [ { url = "https://github.com/danielnaab/pot"; branch = "main"; } ];`). `url` is compared with an input's or submodule's URL as a normalised origin (`host[:port]/path`), so `https://` and `ssh://` forms of one repository on one host agree; a URL with no host (`file://`) is compared as written, without a trailing `/` or `.git`. Only the root opts a repository in; a repository never does. Default `{ }`. |
 | `kits.<name>` | Root kits: agent kits and standing reach ([Kits](#kits)). A name is `NAME`, or `NAME@INSTANCE` for an instance of an agent kit (`claude-code@personal`). |
 | `repoKits."<pattern>"` | A repo kit for a repository with no `pot-kits` bundle of its own. The pattern is a [normalised origin](#identity), with `*` and `?` (`"platform-vm:2222/daniel/graft"`), or a URL, which is normalised. |
 | `contexts.<name>` | Changes to the contexts, and new ones ([Contexts](#contexts)). |
@@ -854,7 +857,8 @@ is `sha256-` and the base64 of the SHA-256 of the sorted, unique canonical lines
   holds. pot records the kit as built at each run whose tree equals its grant's, so a machine whose repository
   moved past the granted tree before its first v2.17.0 run asks once more, then not again for such changes. A pot from before v2.17.0 asks on any change to the tree; the file's shape is the same for both
   ([grants/1](../../contracts/grants-1.md#compatibility)).
-- **Release moves** (0.6.0, with the root's `releaseSigners`): see below. Never written to the file.
+- **Release moves** (0.6.0, with the root's `releaseSigners`) and **edge moves** (0.8.0, with `edgeSigners` and
+  `edge`): see below. Never written to the file.
 - **Hidden, not secret.** No run can see or write the grants file: it is unmounted and unwritable. It is not
   confidential: its committed contents are readable through the root's git history wherever the root's `.git` is
   readable, `inspect` included. Grants hold no secrets.
@@ -893,6 +897,39 @@ person granted. The requests are still compared: a kit that asks for more asks, 
   signed release's`.
 - **`pot grant`** shows a kit held by release moves as granted; granting it again records the new source as
   before.
+
+### Edge moves
+
+With the root's `edgeSigners` and `edge` (0.8.0), a repository the root lists follows its providers' branches: its
+repo kit's powerful grant also holds when its source changed only by moving pins to commits on a paired branch whose
+commit objects an edge signer signed. It is the release move's rule with a branch and a signed commit in place of a
+release tag; a change may mix the two. pot computes it at each start and writes nothing to the grants file. The
+requests are still compared: a kit that asks for more asks.
+
+- **The pairing is the root's.** `edge."<identity>"` names the providers (`{ url; branch; }`) that the repo kit with
+  that identity may follow. A repository not listed, or a provider or branch not listed for it, asks as before.
+- **A repo kit** whose flake directory's tree, since its grant's tree, changed in these ways and no other:
+  - `flake.lock`: each added or changed node is a release move (above), or an input whose `original.ref` is a branch
+    the root pairs with its URL (`github` and `git` inputs), locked at a commit on that branch that an edge signer
+    signed; or a transitive input locked exactly as one of those commits' (or releases') own `flake.lock` locks it.
+    An input with no `ref` follows the provider's default branch, which the provider chooses: it asks.
+  - `flake.nix`: unchanged, byte for byte, unless a release moved too (then it may differ in release tag
+    literals). So the one-time switch of an input from a tag to a branch (`?ref=v0.3.0` to `?ref=main`) asks once.
+  - a gitlink in the flake directory moved to the committed submodule's commit: a signed release tag, or a commit on
+    a branch the root pairs with the submodule's URL that an edge signer signed. `.gitmodules`' `branch` is not read.
+- **A submodule kit** is still verified by release tags alone: a gitlink on a branch leaves its kit unverified (its
+  grant does not apply, with the start note), whether or not the repo kit's move was accepted.
+- **The branch** is fetched from the URL (`git fetch` of the whole branch) into `cache/edges/` in pot's state, never
+  into a workspace. A commit the cached branch already holds needs no fetch, so a start after the first needs no
+  network. The commit must be reachable from the branch, and its commit object must carry an SSH signature (its
+  `gpgsig` header) that `ssh-keygen -Y verify -n git` accepts against `edgeSigners` for one of its principals. A
+  fetch that fails, an unsigned commit (a forge's merge commit is one), a GPG signature or another key asks: it fails
+  closed. The signers file is read at each check.
+- **Shown:** `pot explain` prints `accepted   edge move to pot main@0123456789ab, signed by agent@host (KIT)` for
+  each move, every startup line names it (`· edge move to pot main@0123456789ab, signed by agent@host (KIT) ·`), and
+  the run record's `start` event gives it in the kit's `accepted` with `branch` in place of `tag`
+  ([runs/1](../../contracts/runs-1.md)). When a listed repo kit's changed source asks, the diffstat ends with
+  `not a signed release or edge move: WHY`.
 
 ### What pot checks at start
 
@@ -1793,6 +1830,8 @@ The notes:
   ([dispatch](#dispatch));
 - an unverified submodule kit with requests: `meeting-kit: gitlink is not a release tag at its URL; its kit is
   unverified and its grant does not apply` ([What pot checks at start](#what-pot-checks-at-start));
+- each accepted [edge move](#edge-moves): `edge move to pot main@0123456789ab, signed by agent@host (potting-shed)`
+  (release moves are in `pot explain` alone);
 - in clone mode, each submodule with submodules of its own: `nix/agent-tools/.scions/notebook-kit: its own submodules
   are not cloned`;
 - a run that would get the resource scope where user systemd is missing: `no resource limits (no user systemd: pot
@@ -2199,6 +2238,7 @@ The message says why. `pot` never runs the command with a weaker policy, a weake
 | `state/<hash>/<name>` | A `state` request's directory, one per kit, workspace (or `none`) and context; or per kit for `shared`. |
 | `cache/kits/` | The built `pot-kits`, or that the flake has none, by the flake directory's tree hash. |
 | `cache/releases/` | 0.6.0: the release tags fetched to check [release moves](#release-moves), one bare repository per URL. Safe to delete: the next check fetches again. |
+| `cache/edges/` | 0.8.0: the branches fetched to check [edge moves](#edge-moves), one bare repository per URL. Safe to delete: the next check fetches again. |
 | `cache/sources/` | For each repo kit, the hash of the kit as built for each granted tree: what lets a grant hold across a change outside the kit's defining files ([The grants file](#the-grants-file)). |
 | `cache/scions.json` | Verified submodule releases, by URL and commit. |
 | `cache/probe-<hash>` | The backend's probed guarantees, per backend build. |

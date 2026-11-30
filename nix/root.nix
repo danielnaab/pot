@@ -30,6 +30,10 @@
 #                                   # Darwin) unless "container"
 #     releaseSigners ? null;        # 0.6.0: an allowed_signers file (a path): a changed source that only moves pins
 #                                   # to release tags these signers signed keeps its grant (never the repository's)
+#     edgeSigners ? null;           # 0.8.0: an allowed_signers file (a path): with edge, a changed source that only
+#                                   # moves pins to commits on a paired branch that these signers signed keeps its grant
+#     edge ? { };                   # 0.8.0: which repo kit may follow which provider's branch, by the repo kit's
+#                                   # identity without repo: ({ "host/o/consumer" = [ { url; branch = "main"; } ]; })
 #   }
 #
 # The result is the root's `pot` (passthru.root: the manifest; passthru.backend: the bubblewrap
@@ -61,6 +65,8 @@ let potSrc0 = potSrc; in
 , container ? null
 , defaultBackend ? null
 , releaseSigners ? null
+, edgeSigners ? null
+, edge ? { }
 }:
 
 let
@@ -263,7 +269,9 @@ let
     inspectTools = map toString inspectTools;
     caBundle = if caBundle == null then null else "${caBundle}";
     releaseSigners = if releaseSigners == null then null else "${releaseSigners}";
-    sshKeygen = if releaseSigners == null then null else "${pkgs.openssh}/bin/ssh-keygen";
+    edgeSigners = if edgeSigners == null then null else "${edgeSigners}";
+    inherit edge;
+    sshKeygen = if releaseSigners == null && edgeSigners == null then null else "${pkgs.openssh}/bin/ssh-keygen";
     system = pkgs.stdenv.hostPlatform.system;
     git = "${pkgs.gitMinimal}/bin/git";
     nixpkgs = builtins.unsafeDiscardStringContext (toString pkgs.path);

@@ -1,4 +1,5 @@
-"""0.6.0: pin moves to signed release tags (the root's releaseSigners).
+"""0.6.0: pin moves to signed release tags (the root's releaseSigners); 0.8.0: edge moves, pin moves to signed
+commits on a provider's branch (the root's edgeSigners and edge).
 
 A changed source whose only changes move pins to release tags that a signer the root names signed needs no new
 grant: the decision was made at the tag. This module holds the pieces that need no host facts beyond git and
@@ -13,6 +14,8 @@ import os
 import re
 import subprocess
 import tempfile
+
+from compose import branch_name
 
 RELEASE = re.compile(r"v?[0-9]+\.[0-9]+\.[0-9]+")
 TAG_LITERAL = re.compile(rb"(?<![0-9A-Za-z.])v[0-9]+\.[0-9]+\.[0-9]+(?![0-9A-Za-z])")
@@ -194,6 +197,87 @@ class Releases:
             if who is None:
                 return {"why": f"{found} at {url} is not signed by a release signer"}
             out = {"tag": found, "signer": who, "lock": None}
+            if lock_path:
+                b = self._g(repo, "cat-file", "blob", f"{rev}:{lock_path}")
+                out["lock"] = b.stdout if b.returncode == 0 else None
+            return out
+
+
+REV = re.compile(r"[0-9a-f]{40}")
+
+
+def split_commit(obj):
+    """A commit object's (payload, signature): the object without its gpgsig header, as git signs it, and the SSH
+    signature; None when it carries none (unsigned, or a GPG signature)."""
+    head, sep, body = obj.partition(b"\n\n")
+    kept, sig, inside = [], None, False
+    for line in head.split(b"\n"):
+        if inside and line.startswith(b" "):
+            sig.append(line[1:])
+            continue
+        inside = False
+        if line.startswith(b"gpgsig "):
+            if sig is not None:
+                return None
+            sig, inside = [line[len(b"gpgsig "):]], True
+            continue
+        kept.append(line)
+    if sig is None or not sig[0].startswith(SIG_START):
+        return None
+    return b"\n".join(kept) + sep + body, b"\n".join(sig) + b"\n"
+
+
+class Edges(Releases):
+    """0.8.0: providers' branches fetched from their URLs into pot's state (one bare repository per URL, under a
+    lock, apart from the release tags), and commit signatures checked against the root's edgeSigners."""
+
+    def __init__(self, git, state, keygen, signers, timeout=FETCH_TIMEOUT):
+        super().__init__(git, state, keygen, signers, timeout)
+        self.dir = os.path.join(state, "cache", "edges")
+
+    def _on(self, repo, rev, branch):
+        return self._g(repo, "merge-base", "--is-ancestor", rev, f"refs/heads/{branch}").returncode == 0
+
+    def _fetch_branch(self, repo, url, branch):
+        try:
+            r = self._g(repo, "fetch", "-q", "--no-tags", "--no-write-fetch-head", url,
+                        f"+refs/heads/{branch}:refs/heads/{branch}", timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        return r.returncode == 0
+
+    def signed(self, url, rev, branch, lock_path=None):
+        """REV as a commit on BRANCH at URL whose commit object an edge signer signed: {"branch", "signer", "lock"}
+        (REV's LOCK_PATH, when asked and present), or {"why": "..."}. A commit the cached branch already holds needs
+        no fetch; else the branch is fetched (its whole history), and a fetch that fails is a "why"."""
+        key = (url, rev, branch, lock_path)
+        if key not in self.memo:
+            self.memo[key] = self._edge(url, rev, branch, lock_path)
+        return self.memo[key]
+
+    def _edge(self, url, rev, branch, lock_path):
+        if not branch_name(branch):
+            return {"why": f"{branch!r} is not a branch name"}
+        if not isinstance(rev, str) or not REV.fullmatch(rev):
+            return {"why": f"{rev!r} is not a commit"}
+        repo = self._repo(url)
+        with open(repo + ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            if not self._on(repo, rev, branch):
+                if not self._fetch_branch(repo, url, branch):
+                    return {"why": f"{branch} at {url} did not answer"}
+                if not self._on(repo, rev, branch):
+                    return {"why": f"{rev[:12]} is not on {branch} at {url}"}
+            obj = self._g(repo, "cat-file", "commit", rev)
+            if obj.returncode != 0:
+                return {"why": f"{rev[:12]} is not on {branch} at {url}"}
+            signed = split_commit(obj.stdout)
+            if signed is None:
+                return {"why": f"{rev[:12]} on {branch} at {url} has no SSH signature"}
+            who = verify_signature(self.keygen, self.signers, signed[0], signed[1], self.dir)
+            if who is None:
+                return {"why": f"{rev[:12]} on {branch} at {url} is not signed by an edge signer"}
+            out = {"branch": branch, "signer": who, "lock": None}
             if lock_path:
                 b = self._g(repo, "cat-file", "blob", f"{rev}:{lock_path}")
                 out["lock"] = b.stdout if b.returncode == 0 else None

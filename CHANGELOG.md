@@ -5,6 +5,21 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **Edge moves: a listed repository follows a provider's branch at signed commits** ([Edge moves](docs/reference/pot.md#edge-moves)).
+  Two new root options, `edgeSigners` (an `allowed_signers` file) and `edge` (per repo kit identity, the
+  `{ url; branch; }` providers it may follow), fail closed when absent. A repo kit the root lists keeps its grant
+  when its source changed only by moving pins (`flake.lock` inputs whose `original.ref` is the paired branch,
+  gitlinks at a paired URL) to commits reachable from the provider's branch, fetched into `cache/edges/`, whose
+  commit objects an edge signer signed; transitive inputs only as that commit's own `flake.lock` locks them, and
+  `flake.nix` byte for byte. A change may mix release and edge moves; the requests are still compared. `pot
+  explain`, every startup line and the run record's `start` event (`accepted`, with `branch` in place of `tag`:
+  [runs/1](contracts/runs-1.md)) name each edge move: `edge move to pot main@0123456789ab, signed by agent@host`.
+  Submodule kits stay verified by release tags alone ([decision](docs/decisions.md#a-listed-repository-follows-a-providers-branch-at-signed-commits)).
+
 ## v0.7.1 - 2026-11-29
 
 ### Fixed
