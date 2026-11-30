@@ -34,7 +34,7 @@ import fg as F  # noqa: E402
 
 # pot's version, set here alone (CHANGELOG.md names it; pot doctor prints it; pot init pins it), and the flake
 # reference pot init's root takes pot from (POT_INIT_URL replaces the whole reference, tag included)
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 URL = "github:danielnaab/pot"
 INSIDE_POLICY = "/run/pot/policy.json"
 FLAG_ARGS = {"--package", "--read", "--write", "--net", "--env", "--access", "--mode", "--repo", "--from",
@@ -1250,7 +1250,14 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
         if "/" not in p and shutil.which(p):
             resolve[p] = os.path.realpath(shutil.which(p))
     env_names = set(flags.get("env") or [])
-    for m in list((root.get("kits") or {}).values()) + [w["repoKit"]["manifest"] for w in ws if w.get("repoKit")]:
+    # every kit that can request a variable here: the root's, and each workspace's repo kit, root repo kits and
+    # submodule kits (0.7.1: the submodule kits' were left out, so their variables were reported unset at start)
+    manifests = list((root.get("kits") or {}).values())
+    for w in ws:
+        manifests += [w["repoKit"]["manifest"]] if w.get("repoKit") else []
+        manifests += [m for m, _ in w.get("rootRepoKits") or []]
+        manifests += [s["manifest"] for s in w.get("scions") or [] if s.get("manifest")]
+    for m in manifests:
         for rq in [m.get("requests") or {}] + [c.get("requests") or {} for c in (m.get("commands") or {}).values()]:
             for e in rq.get("env") or []:
                 env_names.add(e if isinstance(e, str) else e.get("name", ""))

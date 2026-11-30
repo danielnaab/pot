@@ -5,6 +5,16 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## v0.7.1 - 2026-11-29
+
+### Fixed
+
+- **The startup line no longer reports a submodule kit's variable as unset when it is set.** pot asked the host
+  which variables were set only for the root's kits and the repo kit, so a variable that a submodule kit's command
+  requests (meeting-kit's `MEETING_KIT_DRY_RUN`, say) showed as `env NAME unset` even when exported. Only the note
+  was wrong: the value reached the run under every backend (bubblewrap, and the container backend under podman and
+  docker), as `tests/run.sh sibling` now checks. Root repo kits' variables are counted too.
+
 ## v0.7.0 - 2026-11-28
 
 ### Added
