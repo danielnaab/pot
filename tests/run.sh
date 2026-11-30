@@ -2364,7 +2364,7 @@ let
     if [ -e hookfail ]; then echo "nk-hook: failing"; exit 3; fi
     echo "nk-hook POT=$POT index=''${GIT_INDEX_FILE:-unset} staged=$(git diff --cached --name-only | tr '\n' ' ')"
   '';
-  wide = pkgs.writeShellScriptBin "nk-wide" "echo nk-wide ran";
+  wide = pkgs.writeShellScriptBin "nk-wide" "echo nk-wide ran tok=\${WIDE_TOK:-none}";
   net = pkgs.writeShellScriptBin "nk-net" ''
     for p in "$@"; do curl -s --noproxy "" --proxy "$HTTP_PROXY" -o /dev/null -w "nk-net $p %{http_code}\n" "http://nothing.invalid:$p/"; done
     cat /run/pot/denials
@@ -2727,6 +2727,14 @@ EOF
   ran "sibling: the dispatch's record" nb_ runs "$did" --json
   expect "one commit" test "$(jq -r '.clone.commits' <<<"$out")" = 1
 
+  # 0.7.1: a submodule kit's env request reaches the run, and the startup line does not call it unset
+  ran "sibling: a dispatch of a submodule kit's command that requests a variable" nb_ dispatch --recipe wide
+  expect "the variable reaches the command" holds "nk-wide ran tok=w"
+  refuse "the startup line does not call it unset" holds "env WIDE_TOK unset"
+  ran "sibling: the same with the variable unset" env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u WIDE_TOK AGTOK=secret-agtok STAND=standing "$work/nr/bin/pot" dispatch --recipe wide
+  expect "the command sees none" holds "nk-wide ran tok=none"
+  expect "and the startup line says so" holds "env WIDE_TOK unset"
+
   # 0.7.0: pot dispatch --recipe NAME runs a kit recipe's fixed words in a clone, from the bundle at the base
   ran "sibling: pot dispatch --recipe" nb_ dispatch --recipe check
   expect "runs the recipe's command with its words, in the clone" holds "nk-chk POT=dispatch parent=- args=--all"
@@ -2919,6 +2927,10 @@ sibling_container() {
   ran "sibling ($e): a sibling with network" cb_ agent -c 'nk-net 1 2'
   expect "reaches its own host (the port is closed: 502)" has "nk-net 1 502"
   expect "and is refused, by its own proxy, a host only the caller reaches" has "nk-net 2 403"
+  # 0.7.1: a submodule kit's env request, by name through the engine, into a dispatched container run
+  ran "sibling ($e): a dispatch of a submodule kit's command that requests a variable" cb_ dispatch --recipe wide
+  expect "the variable reaches the command" holds "nk-wide ran tok=w"
+  refuse "the startup line does not call it unset" holds "env WIDE_TOK unset"
   refused "sibling ($e): a command that needs reach the caller lacks" cb_ agent -c 'nk-wide'
   expect "is refused at start" holds "pot (work): nk-wide needs WIDE_TOK, which this run (agent) lacks: run it on the host (just wide)"
   # shellcheck disable=SC2016 # the run's own $?
