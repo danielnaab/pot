@@ -1,6 +1,6 @@
-# pot-action (draft, pot phase 2 plan step 8): run one pot command on a GitHub-hosted runner, with no Nix.
-# Intended home: danielnaab/pot-action (not created). The caller names the command and the variables; the policy is
-# the repository's exported root, never the workflow's. See README.md for what is unverified.
+# pot-action (pot phase 2 plan step 8): run one pot command on a GitHub-hosted runner, with no Nix. Its home is
+# danielnaab/pot-action; pot keeps this copy in step with it. The caller names the command and the variables; the
+# policy is the repository's exported root, never the workflow's. See README.md for what is unverified.
 name: pot
 description: Run a command in pot's sandbox (the container backend under docker) on a runner without Nix
 inputs:
@@ -12,9 +12,13 @@ inputs:
     required: false
     default: ""
   root:
-    description: The exported root, a folder in the checkout built where Nix is (docs/reference/release.md#a-root-for-a-host-without-nix)
+    description: The exported root, a folder built where Nix is (a root's passthru.export; docs/reference/release.md#a-root-for-a-host-without-nix)
     required: false
     default: .pot/root
+  image:
+    description: The root's closure image, a file (passthru.export.passthru.image streamed to a tar), fetched before this step
+    required: false
+    default: .pot/image.tar
   engine:
     description: docker (the default; ubuntu-24.04's rootless podman 4.9.3 refuses pot's runroot) or podman
     required: false
@@ -44,17 +48,17 @@ runs:
         url=${POT_URL:-https://github.com/danielnaab/pot/releases/download/v$POT_VERSION/pot-$POT_VERSION-$(uname -m)-linux.tar.gz}
         home=$("$GITHUB_ACTION_PATH/install.sh" "$POT_VERSION" "$POT_SHA256" "$url" "$RUNNER_TEMP/pot")
         echo "home=$home" >> "$GITHUB_OUTPUT"
-    - name: Fetch the root's closure image
+    - name: Load the root's closure image
       shell: bash
       env:
-        POT_ROOT: ${{ inputs.root }}
+        POT_IMAGE: ${{ inputs.image }}
         POT_ENGINE: ${{ inputs.engine }}
       run: |
         set -euo pipefail
-        # ROOT/image: the image by digest (REGISTRY/NAME@sha256:…), as the exported root pins it
-        ref=$(cat "$POT_ROOT/image")
-        case "$ref" in *@sha256:*) ;; *) echo "pot-action: $POT_ROOT/image is not pinned by digest" >&2; exit 1;; esac
-        "$POT_ENGINE" pull --quiet "$ref"
+        # a file artifact, never pulled from a registry; pot checks the loaded image's layers and configuration (and
+        # under podman its ID) against the root's pin before every run
+        [ -f "$POT_IMAGE" ] || { echo "pot-action: image '$POT_IMAGE' is not a file" >&2; exit 1; }
+        "$POT_ENGINE" load --quiet --input "$POT_IMAGE"
     - name: Run pot
       shell: bash
       env:

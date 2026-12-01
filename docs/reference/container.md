@@ -79,6 +79,45 @@ container the host's look runs the clone's git in) beside the look's programs ([
 | `pins` | Write access: each workspace's pins, as pot's core resolved them ([Write access](#write-access)); read strictly (an unknown key is refused) |
 | `repoKitPaths` | Write access: the look's `repo_kit_change` (read by `pins.py`) |
 
+## The closure image
+
+pot phase 2, step 7 ([pot without Nix](release.md)): on a host without Nix, `store = "image"` in the config starts the
+run from the root's closure image instead of binding the host's store. The config then names (unknown keys still
+refused):
+
+- `imageId` (`sha256:` and 64 hex digits, the image's config digest) and `imageLayers` (its `RootFS.Layers`), as the
+  root pinned them; `imagePaths`, the file listing the image's store paths;
+- `image`: docker's name for it (`pot-root-NAME:TAG`, as `docker load` gave it), refused when it is still the empty
+  image's; `imageStore`: podman's store the image was loaded into (`podman load`'s, by default
+  `~/.local/share/containers/storage`), required under podman;
+- `hostStore`: a folder holding copies of the store files a run binds from the host (`/bin/sh`, `/usr/bin/env`, the CA
+  bundle, a kit's fixed files, pot's launcher), each at its path below `/nix/store` (an exported root's `store/`);
+- `runPython`: the python the run's shims run, in the image; `python` (which runs the proxy, the broker and the look)
+  is the host's. By default `runPython` is `python`, as before.
+
+What changes:
+
+- **The root.** podman runs the image by its ID (`podman … --storage-opt additionalimagestore=IMAGESTORE run …
+  --pull never ID`): the run's store, runroot and tmpdir stay the run's own, with the store the image was loaded into
+  beside them, read-only. docker runs it by `image` with `--pull never`, as it runs the empty image. No store path is
+  bound: they are in the image. A bind whose source is a store path takes the host's copy under `hostStore`, so
+  `prepare` refuses one the export does not hold (`a bind's source does not exist`).
+- **Checked before the engine.** `run` inspects the image through the run's own engine options and refuses, before
+  the engine starts, an image that is missing (never pulled: `load it first`) or not the pinned one
+  (`lifecycle::closure_image_gaps`): other layers, a configuration (`Entrypoint`, `Cmd`, `Env` and the rest, as for
+  the empty image), or under podman another ID. docker's containerd image store reports the manifest's digest as the
+  ID, so under docker the layers and the empty configuration are what is compared.
+- **closure-store is not proved.** The run sees the root's whole closure, not only its own kits' (narrower than the
+  `/nix/store` bind it replaces, wider than bubblewrap's per-run closure, decided 2026-12-01: one image per root in
+  v1). `probe` does not list it, `prepare` refuses a policy that proves it, and the exported root's startup line
+  names it (`container lacks closure-store`).
+- **What the run runs is checked against the image's list**, not the host's files: the entry's shell and `stat`,
+  `socat` (under `netClosure`, which defaults to the image's list), `runPython` and `shim` (`render::ImageHost`: a
+  store path exists when its store path is in the list, and is its own real path, since the image is pinned). What
+  runs on the host (`python`, `proxy`, `broker`, `pins`, `git`, the engine) is checked on the host as before.
+- **Refused:** the `nix` binding (the host has no store to bind), and clone mode, whose look runs git from
+  `gitClosure` binds (an exported root names none).
+
 ## Probe
 
 The engine must run as the caller and filter system calls; the checks are the phase 2 spike's:
@@ -747,8 +786,7 @@ write runs only.
 ## What's next
 
 1. The conformance review with executed evidence per guarantee, siblings and clones included (plan step 4).
-2. Closure delivery as an image built from a root's closure (plan step 5), for hosts without `/nix/store`: designed in
-   [pot without Nix](release.md#the-closure-image), not built.
+2. Clone mode under the closure image ([The closure image](#the-closure-image)).
 3. pot choosing the backend from a root, probing it for every run.
 
 ## Sources

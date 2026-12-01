@@ -16,11 +16,25 @@ v2.14.0's `sandbox` on).
 - **`packages.pot-release`: pot for a host without Nix** ([pot without Nix](docs/reference/release.md), draft;
   Linux). A reproducible `pot-VERSION-SYSTEM.tar.gz` and its `.sha256`: `bin/pot-container`, statically linked
   (musl), and the core in `lib/pot/`. `checks.pot-release` checks its files, that the backend has no loader, that no
-  file names a store path, and that the core imports under Python 3.11 from the tarball alone. Not yet runnable on
-  its own: a root for a host without Nix, its closure image and resolved kits are designed there, not built.
+  file names a store path, and that the core imports under Python 3.11 from the tarball alone. It holds `bin/pot`:
+  `bin/pot --root ROOT ARGS` runs pot with an exported root, the host's programs given by absolute path
+  (`POT_ENGINE_PROGRAM`, `POT_GIT_PROGRAM`), never from `PATH`.
+- **A root's closure image and its export, for a host without Nix** (pot phase 2, plan step 7; [pot without
+  Nix](docs/reference/release.md)). `passthru.closureImage`: every store path a run can bind, as a layered image with
+  no configuration and nothing outside `/nix/store` but its list, pinned by ID and layers (`checks.pot-closure-image`).
+  `passthru.export` / `exportWith { repoKits; grants; machine; }`: a folder with the manifest, the backend's config,
+  the image's pin and lists, copies of the store files the host reads or binds, the repository's resolved kits and a
+  grants file. Under it pot builds no kit: a repository's kits are the export's, used only for the tree they were
+  built from, else refused; its machine name (default `ci`) is every runner's, so the export's grants apply there.
+- **The container backend's image mode** (`store = "image"`, [The closure image](docs/reference/container.md#the-closure-image)):
+  a run starts from the root's image (podman by ID from the store it was loaded into, docker by name, `--pull
+  never`), refused unless its layers, empty configuration and (podman) ID are the pinned ones; no store path is
+  bound. It never claims `closure-store` (the run sees the root's whole closure), and an exported root's startup line
+  says `container lacks closure-store`. The `nix` binding and clone mode are refused under it. `runPython`, the
+  shims' python, is apart from `python`, which runs the proxy, broker and look on the host.
 - **A draft GitHub action, `examples/pot-action/`** (plan step 8): installs the release tarball against a pinned
-  sha256, pulls the root's image by digest and runs one pot command with the caller's variables, which reach pot's
-  process only. It stops before pot until the release has a `bin/pot`; never run on GitHub.
+  sha256, loads the root's closure image from a file and runs one pot command through `bin/pot --root ROOT` with the
+  caller's variables, which reach pot's process only. Never run on GitHub.
 
 ### Fixed
 

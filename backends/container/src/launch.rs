@@ -171,6 +171,51 @@ pub struct Config {
     /// the clone's git in (`git` among them); with the look's programs and core's `clonelook.py` and `bwrap.py` beside
     /// `pins`.
     pub git_closure: Option<String>,
+    /// pot phase 2, step 7 (release.md): where a run's store paths come from: `bind` (the host's store, bound path by
+    /// path; the default) or `image` (the root's closure image, for a host without Nix: the run starts from it).
+    pub store: Option<String>,
+    /// With `store = "image"`: the image's ID (`sha256:…`, its config's digest) and layers (`RootFS.Layers`), as the
+    /// root pinned them; the file listing its store paths; podman's store the image was loaded into (an additional
+    /// image store of the run's own); and the folder holding copies of the store files a run binds from the host
+    /// (`/bin/sh`, `/usr/bin/env`, the CA bundle, fixed files, pot's launcher), at their paths below `/nix/store`.
+    pub image_id: Option<String>,
+    pub image_layers: Option<Vec<String>>,
+    pub image_paths: Option<String>,
+    pub image_store: Option<String>,
+    pub host_store: Option<String>,
+    /// The python the run's shims run (`python` runs the proxy, broker and look on the host); by default `python`.
+    pub run_python: Option<String>,
+}
+
+/// The closure image a run starts from (`store = "image"`).
+#[derive(Debug, Clone)]
+pub struct ImageMode {
+    /// `sha256:` and 64 hex digits.
+    pub id: String,
+    pub layers: Vec<String>,
+    /// The image's store paths (`/pot/store-paths`, as the root listed them).
+    pub paths: std::collections::BTreeSet<String>,
+    pub image_store: Option<String>,
+    pub host_store: Option<String>,
+}
+
+impl ImageMode {
+    /// The ID's 64 hex digits: podman runs the image by them.
+    pub fn hex(&self) -> &str {
+        self.id.trim_start_matches("sha256:")
+    }
+
+    /// P's store path (`/nix/store/NAME`) is in the image.
+    pub fn holds(&self, p: &str) -> bool {
+        store_path(p).is_some_and(|s| self.paths.contains(s))
+    }
+}
+
+/// P's store path, `/nix/store/NAME`, when P is one or under one.
+pub fn store_path(p: &str) -> Option<&str> {
+    let rest = p.strip_prefix("/nix/store/")?;
+    let name = rest.split('/').next().filter(|n| !n.is_empty())?;
+    Some(&p[.."/nix/store/".len() + name.len()])
 }
 
 /// The config's programs for the status.relay and git.fetch bindings, all present.
@@ -179,6 +224,8 @@ pub struct BrokerTools {
     pub python: String,
     pub broker: String,
     pub shim: String,
+    /// The python the shims run in the run (`runPython`, by default `python`).
+    pub run_python: String,
     /// The lines of `shimClosure`.
     pub closure: Vec<String>,
 }
@@ -228,7 +275,7 @@ impl Config {
         let (Some(python), Some(proxy), Some(socat)) = (&self.python, &self.proxy, &self.socat) else {
             return Ok(None);
         };
-        let closure = closure_lines(self.net_closure.as_deref(), "net")?;
+        let closure = self.run_closure(self.net_closure.as_deref(), "net")?;
         Ok(Some(NetTools {
             python: python.clone(),
             proxy: proxy.clone(),
@@ -247,7 +294,8 @@ impl Config {
             python: python.clone(),
             broker: broker.clone(),
             shim: shim.clone(),
-            closure: closure_lines(self.shim_closure.as_deref(), "shim")?,
+            run_python: self.run_python.clone().unwrap_or_else(|| python.clone()),
+            closure: self.run_closure(self.shim_closure.as_deref(), "shim")?,
         }))
     }
 
@@ -284,6 +332,56 @@ impl Config {
             closure,
             look,
         })
+    }
+
+    /// A closure file's lines; under the closure image, with no file, the image's store paths (the run sees them all).
+    fn run_closure(&self, file: Option<&str>, what: &str) -> Result<Vec<String>, String> {
+        match (file, self.store.as_deref(), self.image_paths.as_deref()) {
+            (None, Some("image"), Some(img)) => closure_lines(Some(img), "image"),
+            _ => closure_lines(file, what),
+        }
+    }
+
+    /// The closure image, with `store = "image"`; `None` with `store` unset or `bind`; `Err` naming what is missing.
+    pub fn image_mode(&self) -> Result<Option<ImageMode>, String> {
+        match self.store.as_deref() {
+            None | Some("bind") => return Ok(None),
+            Some("image") => {}
+            Some(other) => {
+                return Err(format!(
+                    "the backend's --config names store {other:?}: bind or image"
+                ));
+            }
+        }
+        let need = |v: &Option<String>, k: &str| {
+            v.clone()
+                .ok_or_else(|| format!("the backend's --config has store = \"image\" and no {k}"))
+        };
+        let id = need(&self.image_id, "imageId")?;
+        let hex = id.strip_prefix("sha256:").unwrap_or_default();
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "the backend's --config names imageId {id:?}: sha256: and 64 hex digits"
+            ));
+        }
+        let layers = self.image_layers.clone().unwrap_or_default();
+        if layers.is_empty() {
+            return Err("the backend's --config has store = \"image\" and no imageLayers".into());
+        }
+        let paths = closure_lines(Some(&need(&self.image_paths, "imagePaths")?), "image")?
+            .into_iter()
+            .collect();
+        Ok(Some(ImageMode {
+            id,
+            layers,
+            paths,
+            image_store: self.image_store.clone(),
+            host_store: self.host_store.clone(),
+        }))
     }
 
     pub fn paths(&self) -> Result<Paths, String> {

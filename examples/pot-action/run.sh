@@ -1,5 +1,5 @@
 #!/bin/sh
-# pot-action, step 2: run one pot command under an exported root (docs/reference/release.md#what-is-next).
+# pot-action, step 3: run one pot command under an exported root (docs/reference/release.md).
 #   run.sh POT_HOME ROOT ENGINE VARIABLES_FILE COMMAND_FILE
 # VARIABLES_FILE: one NAME=value per line (blank lines ignored); each becomes a variable of pot's process only, never
 # of a later step, and pot passes on only those a kit asks for. COMMAND_FILE: pot's arguments, one per line (blank lines ignored),
@@ -40,8 +40,8 @@ rm -f "$cmdfile"
 [ "$#" -gt 0 ] || { echo "pot-action: command is empty" >&2; exit 2; }
 
 [ -d "$root" ] || { echo "pot-action: root '$root' is not a folder (an exported root, built where Nix is)" >&2; exit 1; }
-# Not built yet (plan step 7, slice 2): the release's bin/pot and an exported root. The interface assumed here:
-# bin/pot --root ROOT reads ROOT/root.json, and POT_ENGINE_PROGRAM names the engine the export's config left open.
-[ -x "$home/bin/pot" ] || { echo "pot-action: $home has no bin/pot: this pot release predates runs without Nix (docs/reference/release.md#what-is-next)" >&2; exit 1; }
+[ -x "$home/bin/pot" ] || { echo "pot-action: $home has no bin/pot: this pot release predates runs without Nix (docs/reference/release.md)" >&2; exit 1; }
+# git at an absolute path too: bin/pot runs no program it finds on PATH
+gitpath=$(command -v git) || { echo "pot-action: git is missing" >&2; exit 1; }
 unset POT_HOME POT_ROOT POT_ENGINE   # the action step's, not pot's
-POT_ENGINE_PROGRAM=$enginepath exec "$home/bin/pot" --root "$root" "$@"
+POT_ENGINE_PROGRAM=$enginepath POT_GIT_PROGRAM=$gitpath exec "$home/bin/pot" --root "$root" "$@"

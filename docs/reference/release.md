@@ -9,8 +9,9 @@ itself as a **release tarball**, and a root's store paths as a **closure image**
 the `/nix/store` bind and flake kits. bubblewrap is not an option there: GitHub's Ubuntu runners block unprivileged
 user namespaces (phase 2 spike, 2026-11-21), so a run on them uses the [container backend](container.md).
 
-This page is a draft. The first slice has shipped: the evidence that the core needs only `python3`, and the
-release tarball. The rest is designed below, not built ([What is next](#what-is-next)).
+This page is a draft. Built: the evidence that the core needs only `python3`, the release tarball with its `bin/pot`,
+the closure image, the backend's image mode, the exported root with its resolved kits and grants (the second slice,
+2026-12-01). [What is next](#what-is-next) lists what is not.
 
 ## The core needs only python3
 
@@ -22,13 +23,14 @@ Checked (2026-12-01) and kept by tests:
   imports it, and the test fails if one does.
 - **No store path in the code.** No module of `core/` names a store path (`/nix/store/` and a hash). The core does
   reason about store paths as data (a kit's program, a closure's paths), which a root names; it bakes in none.
-- **Python 3.11 or later.** `checks.pot-unit-python311` runs every unit test under Python 3.11, beside `pot-unit`
+- **Python 3.11 or later** (decided 2026-12-01: 3.11 is the floor; Ubuntu 22.04's 3.10 is not supported).
+  `checks.pot-unit-python311` runs every unit test under Python 3.11, beside `pot-unit`
   under the root's. They also passed under 3.12 (Ubuntu 24.04's `python3`) on 2026-12-01. Python 3.10 (Ubuntu
   22.04's) is untested: nixpkgs 26.05 no longer has it.
 - **Programs the core runs on the host** are named by the root's manifest (`git`, the backend, `ssh-keygen`), or are
   host tools it looks up by name only for host-side conveniences (`workmux`, `tmux`, `systemd-run`) and, for a repo
   kit, `nix` (`nix build` of the repository's `pot-kits`), which a host without Nix replaces with resolved kits
-  ([What is next](#what-is-next)).
+  ([Resolved kits](#resolved-kits)).
 
 ## The release tarball
 
@@ -37,6 +39,7 @@ format), from `nix/release.nix`:
 
 | Path | What |
 |---|---|
+| `pot-VERSION-SYSTEM/bin/pot` | pot for an exported root: `bin/pot --root ROOT ARGS` runs `core/release.py` with the host's `python3` (`POT_PYTHON` names another) ([A root for a host without Nix](#a-root-for-a-host-without-nix)) |
 | `pot-VERSION-SYSTEM/bin/pot-container` | The container backend, statically linked against musl (`pkgsStatic`): no loader and no store path, so it runs on any Linux of its architecture |
 | `pot-VERSION-SYSTEM/lib/pot/*.py` | pot's core, as the root's `potSrc` holds it |
 | `pot-VERSION-SYSTEM/README.md` | The layout and what the host needs |
@@ -44,101 +47,146 @@ format), from `nix/release.nix`:
 It is reproducible (names sorted, owner 0, one mtime, `gzip -n`; `nix build --rebuild` checks it). `checks.pot-release`
 unpacks it and checks that it holds exactly these files, that `pot-container` has no program interpreter, that no
 file names a store path, that it matches its `.sha256`, and that the core compiles under Python 3.11 and imports
-with nothing but `lib/pot` on `sys.path`, at `VERSION`.
+with nothing but `lib/pot` on `sys.path`, at `VERSION`, and that `bin/pot` with no root prints its usage (exit 2).
 
-Not in it yet: a `bin/pot` launcher, which needs a root to name ([What is next](#what-is-next)), and bubblewrap's
-programs (bwrap and its TIOCSTI filter): the release is for the container backend.
+Not in it: bubblewrap's programs (bwrap and its TIOCSTI filter): the release is for the container backend.
+
+**Releases attach it** (decided 2026-12-01): each GitHub release carries `pot-VERSION-SYSTEM.tar.gz` and its
+`.sha256`, the `.sha256` signed as the tags are ([Release](../development.md#release), step 4).
 
 Exercised by hand (2026-12-01): unpacked in `python:3.12-alpine` (no `/nix`, musl, `--network none`), the checksum
 verified, `pot-container --help` ran, the core imported at 0.8.0 and `tests/test_release.py` passed; on the host,
 the static `pot-container probe` with a config naming only docker proved its guarantees.
 
-## What is next
-
-The second slice, designed here, not built. It needs Daniel's answers to the [open questions](#open-questions).
+## The second slice: built
 
 ### The closure image
 
-A root built where Nix is offers `passthru.closureImage`: `pkgs.dockerTools.streamLayeredImage` of every store path
-a run of the root can bind (the root's `closure`, `baseClosure`, `netClosure`, `shimClosure`, `gitClosure`, the kits'
-programs and files), one layer per store path, so roots and versions share layers. The image has no configuration
-(no entrypoint, command, variables, user or working directory), as docker's empty image must (container.md, R4), and
-nothing outside `/nix/store` but a file listing its store paths. A repository's resolved kits (below) add their own
-layers to the same image.
+Built (2026-12-01). A root built where Nix is offers `passthru.closureImage` (Linux): `pkgs.dockerTools.streamLayeredImage`
+of every store path a run of the root can bind (the root's `closure`, the base, network, shims' and git's closures,
+the kits' programs and files), so roots and versions share layers. streamLayeredImage gives the most shared store
+paths a layer each, up to 100 layers, and puts the rest in the last; a run needs no more than the engines' layer
+limits. The image has no configuration (no entrypoint, command, variables, user or working directory), as docker's
+empty image must (container.md, R4), and nothing outside `/nix/store` but `/pot/store-paths`, the list of its store
+paths. A repository's resolved kits (below) add their own layers to an export's image.
 
-**Pinned by digest.** The root's container config names the image by its config digest (`sha256:…`, the image ID
-podman and docker's classic store report), computed when the root builds (streaming the image once into a hash).
-`run` refuses an image whose ID is not the pinned one. docker's containerd image store reports the manifest digest
-as the ID instead, so there `run` compares the image's `RootFS.Layers` (the uncompressed layer digests, the same in
-every store) with the list the root recorded. The image reaches the runner from a registry (pushed where Nix is,
-`skopeo copy docker-archive:…`, and pulled by digest) or as a file (`docker load`).
+**Pinned.** `passthru.pin` is a JSON file, built by streaming the image once into `nix/image.py pin`: `id` (the config's
+digest, `sha256:…`, the image ID podman and docker's classic store report), `layers` (the uncompressed layer digests,
+`RootFS.Layers`, the same in every store), `ref` (`pot-root-NAME:TAG`, the name `docker load` gives it) and `config`
+(empty). `passthru.paths` is the list. `checks.pot-closure-image` streams a root's image again and checks that it has
+no configuration, nothing outside `/nix/store` but the list, every listed store path in a layer, and the pinned ID
+and layers. The image reaches the runner as a file (`docker load` or `podman load`): it is built on the homelab
+runner, where Nix is, in a release job, and carried as a file artifact, with no registry (decided 2026-12-01).
 
 ### The backend's image mode
 
-When the config names an image and `store = "image"`, `pot-container`:
-
-- starts the container from the image (podman `run IMAGE` in place of `--rootfs RUNDIR/rootfs:O`; docker the image
-  in place of `localhost/pot-empty:1`), with the run's store, runroot and tmpdir as now, `--pull never`, and binds
-  no store path: they are in the image;
-- does not prove `closure-store`: the run sees the root's whole closure, not only its own kits' (narrower than the
-  `/nix/store` bind it replaces, wider than bubblewrap's per-run closure), and the startup line says so;
-- checks the store paths it now checks on the host (`sh`, `shell`, `socat` under `netClosure`, the shims'
-  `python`) against the image's list instead;
-- separates the two pythons that are one today: `python` runs the proxy, broker and look on the host (the
-  runner's `python3`), `runPython` the shims in the run (the image's).
+Built (2026-12-01): `store = "image"` in the container backend's config ([The closure image](container.md#the-closure-image)).
+podman runs the image by its ID from the store it was loaded into (an additional image store beside the run's own
+store, runroot and tmpdir), docker by its name, both with `--pull never`; `run` refuses, before the engine starts, an
+image that is missing or whose layers, configuration or (podman) ID are not the pinned ones. No store path is bound;
+a bind whose source is a store file (`/bin/sh`, `/usr/bin/env`, the CA bundle, a kit's fixed files, pot's launcher)
+takes the export's copy of it. What the run runs (the entry's shell and `stat`, `socat`, the shims' `runPython` and
+`shim.py`) is checked against the image's list; what runs on the host (`python`, `proxy.py`, `broker.py`, `pins.py`,
+`git`, the engine) on the host. **closure-store is not claimed:** the run sees the root's whole closure, not only its
+own kits' (narrower than the `/nix/store` bind it replaces, wider than bubblewrap's per-run closure); `probe` does not
+list it and every start of an exported root says `container lacks closure-store` (decided 2026-12-01: one image per
+root in v1). Refused under the image: the `nix` binding, and clone mode (`pot dispatch`), whose look runs git from
+`gitClosure` binds.
 
 ### A root for a host without Nix
 
-The release's `bin/pot` runs the core with a root's manifest, as a root's own `bin/pot` does. The manifest of a root
-built where Nix is names store paths for three kinds of things, and an exported root (`passthru.export`, a folder
-the workflow carries) maps each:
+Built (2026-12-01). A root built where Nix is offers `passthru.export` (and `passthru.exportWith { repoKits; grants;
+machine; }`), a folder the workflow carries, and `passthru.export.passthru.image`, its closure image:
 
-| Kind | Examples | On a host without Nix |
-|---|---|---|
-| Read by the core on the host | `root.json`, the closure lists, `releaseSigners`, `caBundle`, the backend's config | Copied into the export, the manifest naming them there |
-| Run on the host | `python`, `proxy.py`, `broker.py`, `pins.py`, `git`, `ssh-keygen`, the engine | The release's `lib/pot`, and host programs at absolute paths the workflow gives (never looked up on `PATH`, as with the engine: QA B2) |
-| Bound into the run | the kits' programs, the standard set, `sh`, `env`, the CA bundle | Left as they are: they name paths in the image |
+| Path | What |
+|---|---|
+| `root.json` | The root's manifest, with `export` (version 1, naming the files below), `machine` (default `ci`), `defaultBackend = "container"`, and `grantsFile` `./grants.json` when the export has grants |
+| `container.json` | The backend's config: `store = "image"`, the store paths a run binds and runs as the image holds them, the image's `imageId`, `imageLayers` and name (`image`), `runPython` (the image's python), `imagePaths` and `hostStore` |
+| `image.json` | The image's pin: `id`, `layers`, `ref`, `config` |
+| `image-paths`, `image-bins` | The image's store paths, and every program under their `bin/` (the core's "is this command in the run", which reads no store here) |
+| `store/` | Copies of the store files the host reads or binds, at their paths below `/nix/store`: the closure list, `/bin/sh`'s, `env`, the CA bundle, every file source a manifest names, pot's launcher, the signers files, each resolved kit's `kit.json`, `closure` and `bin/` |
+| `kits.json`, `grants.json` | The resolved kits ([below](#resolved-kits)) and the grants file ([below](#grants)) |
 
-The core's own host-side checks of store paths (a kit program's `os.access`, the closure's paths) read the image's
-list under an exported root.
+The release's `bin/pot --root ROOT ARGS` reads it (`core/release.py`): the export's paths made absolute; the host's
+programs by absolute path, never looked up on `PATH` (QA B2): `POT_ENGINE_PROGRAM` (podman's or docker's; `POT_ENGINE`
+names the engine when the file's name does not), `POT_GIT_PROGRAM`, and optionally `POT_SSH_KEYGEN_PROGRAM`; under
+podman `POT_IMAGE_STORE` (by default `~/.local/share/containers/storage`, where `podman load` puts it). The python
+running it runs the proxy, broker and look; `lib/pot/` holds them. It writes the resolved manifest, the backend's
+config and the backend's program (a script running `bin/pot-container --config …`) to `STATE/release/ID/`, then runs
+the core with that manifest, as a root's own `bin/pot` does. Under an export the core reads a store file through its
+copy in `store/`, asks `image-bins` whether a command is in the run, computes no closure (the image holds it) and runs
+no `nix` or `nix-store`.
+
+`checks.pot-export` builds a root's export and checks its files, the backend config's pin and store paths against
+the image's list, and the copies in `store/`.
+
+So the table the design drew is kept: what the core reads on the host is copied into the export; what runs on the
+host is the release's and the host's, at the paths the workflow gives; what is bound into the run stays as the root
+named it, in the image.
 
 ### Resolved kits
 
-On a dev machine pot builds a repository's `pot-kits` with `nix build` and caches it by the flake directory's tree.
-Where Nix is, the workflow's producer builds it ahead, from the same commit, and its paths join the closure image;
-the export carries its `kit.json` and the tree it was built from. pot uses it only when the tree matches the
-checkout's, and otherwise refuses (never `nix build`).
+Built (2026-12-01). Where Nix is, the workflow builds the repository's `pot-kits` from the same commit and passes it
+to `exportWith { repoKits = [ { tree = "TREE"; kits = POT_KITS; } ]; }`, where `TREE` is `git rev-parse HEAD:DIR`
+(the flake directory's tree; `kits = null` for a commit with none). Its paths join the export's image, its
+`kit.json`, `closure` and `bin/` the export's `store/`, and `kits.json` records `{ tree, out }`. Under an exported
+root, pot uses it only when the checkout's flake directory is that tree (`HEAD:DIR`), with no change to its files
+(`git status`, untracked included) and every submodule at its commit; otherwise it refuses, naming why and asking for
+a new export from this commit. It never runs `nix build` (`exported_kit`, `tests/test_release.py`).
 
 ### Grants
 
-A grant names a machine and the kits' digests. A runner has no person to run `pot grant`, so the export carries a
-grants file made where Nix is (`pot grant` against the exported root and the repository at that commit, as a CI
-machine name). Its digests are the kits', so a changed kit asks for a new export, as a changed kit asks a person.
+Built (2026-12-01): a grants file in the export (decided 2026-12-01). The export's manifest names a machine (`machine`,
+default `ci`), which every host that runs it is, so its grants file's `machines.ci` entry applies on any runner (pot
+otherwise takes the host's name). Daniel makes it where Nix is: `pot grant` with the release's `bin/pot` against the
+exported root and the repository at that commit, which writes `machines.ci`; `exportWith { grants = ./grants.json; }`
+carries it as `grants.json`. A grant names the kits' digests, so a changed kit asks for a new export and grant, as a
+changed kit asks a person. Tested with fixture grants (`tests/test_release.py`); no grant was made for this slice.
 
 ### The GitHub action
 
-A draft composite action for plan step 8, [examples/pot-action](../../examples/pot-action/README.md), installs this
-tarball, pulls the root's image by digest and runs one pot command with the caller's variables. It assumes this
-section's interface (`bin/pot --root ROOT`, `ROOT/image`) and stops before pot until it exists.
+[examples/pot-action](../../examples/pot-action/README.md) (plan step 8) installs this tarball against a pinned
+sha256, loads the root's image from a file artifact (`docker load`, no registry), and runs one pot command with the
+caller's variables through `bin/pot --root ROOT`. Its home is `danielnaab/pot-action`.
 
-## Open questions
+### Exercised end to end
 
-1. **Where the image and export are built and kept.** A Nix job in the same workflow (then the run job needs no
-   Nix, but the workflow does), Daniel's machines on a release, or a homelab builder; and the registry (ghcr.io beside
-   the repository, or a file artifact).
-2. **The grant for CI**: a grants file in the export, as above, or the export itself is the grant (it is built
-   from what was granted).
-3. **`closure-store` under the image**: accept the root-wide view (proposed), or build one image per command.
-4. **Python 3.10**: support Ubuntu 22.04's `python3` (untested; nixpkgs 26.05 has no 3.10), or require 3.11.
-5. **Release assets**: attach `pot-release` to each GitHub release (a step in the release checklist), and sign
-   the `.sha256` as the tags are signed.
+On 2026-12-01, on a NixOS workstation: a root with one kit command (`hello`), its `passthru.export`, its image streamed
+to a file and loaded into docker 27.5.1 (`docker load`) and into a scratch store of rootless podman 5.8.9 (`podman
+load`); the release tarball unpacked; then `bin/pot --root EXPORT hello` in a git checkout, under `env -i` with a
+`PATH` of `python3`, `git`, `sh` and coreutils only (no `nix`), printed `Hello, world!` under each engine, with the
+startup line `pot: work · ws · … · container lacks closure-store · pot explain`, and left only the run's record. The
+host's `python3` and `git` were themselves Nix-built here; a host without `/nix` is not exercised yet.
+
+## What is next
+
+- Clone mode (`pot dispatch`) under the closure image: its look runs git from `gitClosure` binds.
+- A run on a GitHub-hosted runner, through `danielnaab/pot-action`, and a host without `/nix` at all.
+- The homelab release job that builds the export and image ([Decisions](#decisions)).
+
+## Decisions
+
+Daniel's answers to the slice's open questions, 2026-12-01 ("take the recommendations", lead session):
+
+1. The closure image and the exported root are built on the homelab runner, where Nix is, in a release job, and
+   carried as a file artifact (`docker load`); no registry.
+2. CI's grant: a grants file in the exported root, made with `pot grant` against the export and the repository at
+   that commit, as a CI machine name.
+3. One image per root in v1; `closure-store` is not claimed under the image, and the startup line and docs say so.
+4. Python 3.11 is the minimum (`checks.pot-unit-python311`).
+5. Releases attach the `pot-release` tarball and sign its `.sha256` (the release checklist).
+6. `danielnaab/pot-action` is Daniel's to create; the draft stays in `examples/` and follows the built interface.
 
 ## Sources
 
 - [nix/release.nix](../../nix/release.nix): the tarball
 - [flake.nix](../../flake.nix): `packages.pot-release`, `checks.pot-release`, `checks.pot-unit-python311`
 - [tests/test_release.py](../../tests/test_release.py): the core's imports and store paths
-- [nix/root.nix](../../nix/root.nix): what a root names (the manifest, `linuxConfig`, the container config)
+- [nix/root.nix](../../nix/root.nix): what a root names (the manifest, `linuxConfig`, the container config),
+  `passthru.closureImage`, `passthru.export`
+- [nix/image.py](../../nix/image.py): the image's pin and check, the export's `image-bins` and `store/`
+- [core/release.py](../../core/release.py): the release's `bin/pot`; [core/pot.py](../../core/pot.py) `exported_kit`,
+  `host_file`, `store_x`
 - [core/pot.py](../../core/pot.py) `repo_kit`: how a repo kit is built and cached
 - [The container backend](container.md): the empty image (R4), `--rootfs`, the store paths it checks
 - [examples/pot-action](../../examples/pot-action/README.md): the draft action

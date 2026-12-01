@@ -93,6 +93,10 @@ pot's grants and state outlive any one release, and a root must be able to move 
    checks that `pot doctor` prints the CHANGELOG's latest). `pot init` pins `github:danielnaab/pot/vVERSION`.
 2. Run the [release checks](#release-checks).
 3. Tag it, annotated and signed: `git tag -s vX.Y.Z -m "pot vX.Y.Z"`. Never move a tag: a fix is the next patch.
+4. Attach the release for hosts without Nix ([pot without Nix](reference/release.md), decided 2026-12-01): build
+   `nix build .#pot-release` for each Linux system, sign each `.sha256` as the tag is signed
+   (`ssh-keygen -Y sign -n file -f KEY pot-VERSION-SYSTEM.tar.gz.sha256`), and attach the `.tar.gz`, the `.sha256`
+   and its `.sig` to the GitHub release `vX.Y.Z`. pot-action's callers pin the tarball's sha256.
 
 Below 1.0, a contract may change in a new `0.y`, never in a patch; a reader changes first
 ([pot's contracts](../contracts/README.md#how-a-contract-changes)).

@@ -119,12 +119,16 @@
           (cd ${rel}; sha256sum -c ${name}.tar.gz.sha256)
           tar -xzf ${rel}/${name}.tar.gz
           cd ${name}
-          (cd ${potSrc} && ls *.py | sed 's|^|lib/pot/|'; echo README.md; echo bin/pot-container) | sort > ../want
+          (cd ${potSrc} && ls *.py | sed 's|^|lib/pot/|'; echo README.md; echo bin/pot; echo bin/pot-container) | sort > ../want
           find . -type f | sed 's|^\./||' | sort | diff ../want -
           if readelf -l bin/pot-container | grep 'program interpreter'; then exit 1; fi
           if grep -r -a -l -E '/nix/store/[0-9a-df-np-sv-z]{32}-' .; then exit 1; fi
           bin/pot-container --help > ../help
           grep -q probe ../help
+          # bin/pot runs the release's core with the host's python3 and asks for an exported root
+          status=0; PATH=${pkgs.python311}/bin:${pkgs.coreutils}/bin bin/pot 2> ../usage || status=$?
+          test "$status" = 2
+          grep -q 'usage: bin/pot --root ROOT' ../usage
           test "$(python3 -I -c 'import os, sys; sys.path.insert(0, "lib/pot")
           import pot, compose, pins, bwrap
           here = os.path.realpath("lib/pot") + "/"
@@ -134,6 +138,37 @@
           python3 -I -m compileall -q lib/pot >/dev/null
           touch $out
         '' else pkgs.runCommand "pot-release-check" { } "touch $out";
+        # pot phase 2, step 7: a root's closure image (passthru.closureImage) has no configuration, nothing outside
+        # /nix/store but /pot/store-paths, every listed store path in a layer, and the ID and layers its pin names
+        pot-closure-image = if pkgs.stdenv.isLinux then let
+          img = (mkRoot { inherit pkgs; name = "check-image"; }).passthru.closureImage;
+        in pkgs.runCommand "pot-closure-image" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          ${img} | python3 -I ${./nix/image.py} check ${img.passthru.pin} ${img.passthru.paths}
+          grep -q '"name": "pot-root-check-image"' ${img.passthru.pin}
+          grep -q '"ref": "pot-root-check-image:' ${img.passthru.pin}
+          touch $out
+        '' else pkgs.runCommand "pot-closure-image" { } "touch $out";
+        # the same root's export (passthru.export): its files, a backend config in image mode naming the pinned image,
+        # copies of the store files a run binds, and a manifest the release's bin/pot reads as an exported root
+        pot-export = if pkgs.stdenv.isLinux then let
+          ex = (mkRoot { inherit pkgs; name = "check-image"; }).passthru.export;
+        in pkgs.runCommand "pot-export" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          cd ${ex}
+          for f in root.json container.json image.json image-paths image-bins kits.json; do test -s $f; done
+          test ! -e grants.json
+          python3 -I -c 'import json, os
+          r = json.load(open("root.json")); c = json.load(open("container.json")); p = json.load(open("image.json"))
+          assert r["export"]["version"] == 1 and r["machine"] == "ci" and r["defaultBackend"] == "container", r
+          assert c["store"] == "image" and c["imageId"] == p["id"] and c["imageLayers"] == p["layers"] and c["image"] == p["ref"]
+          assert c["runPython"].endswith("/bin/python3") and "python" not in c and "git" not in c
+          paths = set(open("image-paths").read().split())
+          for k in ("sh", "shell", "env", "socat", "runPython", "shim"):
+              assert "/".join(c[k].split("/")[:4]) in paths, k
+          for k in ("sh", "env", "cacert"):
+              assert os.path.isfile("store/" + c[k][len("/nix/store/"):]), k
+          assert os.path.isfile("store/" + r["closure"][len("/nix/store/"):])'
+          touch $out
+        '' else pkgs.runCommand "pot-export" { } "touch $out";
         # pot phase 2: a root offering the container backend, as its default, builds (its config: tests/run.sh sibling)
         pot-root-container = if pkgs.stdenv.isLinux then mkRoot { inherit pkgs; name = "check-container";
           container.engine = "podman"; defaultBackend = "container"; } else pkgs.runCommand "pot-root-container" { } "touch $out";
