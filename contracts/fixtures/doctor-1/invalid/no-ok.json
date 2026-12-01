@@ -125,7 +125,7 @@
     {
       "kit": "claude-code",
       "instances": [
-        "flexion",
+        "work",
         "personal"
       ],
       "default": "personal",
@@ -133,9 +133,9 @@
     }
   ],
   "workspace": {
-    "path": "/home/u/src/flexion-assistant",
-    "name": "flexion-assistant",
-    "id": "repo:platform-vm:2222/daniel/flexion-assistant",
+    "path": "/home/u/src/notes",
+    "name": "notes",
+    "id": "repo:platform-vm:2222/daniel/notes",
     "repoKit": "nix/agent-tools",
     "scions": [
       {
@@ -147,7 +147,7 @@
         "tag": null
       }
     ],
-    "text": "flexion-assistant: repo:platform-vm:2222/daniel/flexion-assistant · repo kit nix/agent-tools (pot-kits) · notebook-kit v0.4.0, meeting-kit (unverified)",
+    "text": "notes: repo:platform-vm:2222/daniel/notes · repo kit nix/agent-tools (pot-kits) · notebook-kit v0.4.0, meeting-kit (unverified)",
     "marked": false
   },
   "state": {
