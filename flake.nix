@@ -21,6 +21,12 @@
       # pot's Rust code (grove's dev kit): the container backend, pot-container, and its checks. The source is the
       # Cargo workspace plus what the tests read: the transcripts (docs/reference/container/) and policy-1 fixtures
       rust = import ./nix/rust.nix { inherit crane; };
+      # pot's unit tests under a given python (tests/test_*.py beside core's modules)
+      unitTests = pkgs: python: pkgs.runCommand "pot-unit-${python.version}" { nativeBuildInputs = [ python pkgs.git pkgs.openssh ]; } ''
+        cp -r ${potSrc} pot && chmod -R u+w pot && cp ${./tests}/test_*.py pot/ && cp -r ${./tests/output} pot/output
+        cd pot && python3 -I -m unittest discover -s . -p 'test_*.py' -v
+        touch $out
+      '';
       # pot's default root: for someone without one (pot init writes a minimal one to edit). It runs
       # the host's claude as claude-code@personal, with its token file (claude setup-token) and nix
       defaultRoot = pkgs: mkRoot {
@@ -75,11 +81,9 @@
           touch $out
         '';
         # pot's unit tests: composition, identity, normalisation, digests, merge rules, grants
-        pot-unit = pkgs.runCommand "pot-unit" { nativeBuildInputs = [ pkgs.python3 pkgs.git pkgs.openssh ]; } ''
-          cp -r ${potSrc} pot && chmod -R u+w pot && cp ${./tests}/test_*.py pot/ && cp -r ${./tests/output} pot/output
-          cd pot && python3 -I -m unittest discover -s . -p 'test_*.py' -v
-          touch $out
-        '';
+        pot-unit = unitTests pkgs pkgs.python3;
+        # the same under Python 3.11, the floor of the release (packages.pot-release), which runs on a CI host's python3
+        pot-unit-python311 = unitTests pkgs pkgs.python311;
         # the golden grant test: the canonical grant items and digests of the default root's
         # claude-code@personal, and of tests/golden.nix's root (a real root's instances, its
         # standing kit and a repo kit), equal tests/golden.json byte for byte

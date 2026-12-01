@@ -5,6 +5,15 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **pot's core is checked to run on a plain `python3`, 3.11 or later** (pot phase 2, plan step 7: CI hosts without
+  Nix). `tests/test_release.py` fails when a module of `core/` imports anything but the standard library and core's
+  own modules (`tiocsti.py`, which only a root's build runs, may import libseccomp's bindings) or names a store path,
+  and the new `checks.pot-unit-python311` runs the unit tests under Python 3.11.
+
 ## v0.8.0 - 2026-11-30
 
 ### Added

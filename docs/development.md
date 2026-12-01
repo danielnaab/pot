@@ -42,7 +42,7 @@ parts that start runs are skipped, saying so. On macOS the `pot` section runs th
 
 `nix flake check` runs `shellcheck`, the container backend's build, tests (its unit tests and transcripts),
 clippy, rustfmt and cargo-deny (`pot-container`, `-test`, `-clippy`, `-fmt`, `-deny`; in `nix develop`, `cargo test`
-and `TRYCMD=overwrite cargo test` to rewrite a transcript's output), the unit tests (`pot-unit`), the golden grant test (`pot-golden`: the
+and `TRYCMD=overwrite cargo test` to rewrite a transcript's output), the unit tests (`pot-unit`, and `pot-unit-python311` under the release's floor, Python 3.11; `tests/test_release.py` checks that core imports only the standard library and names no store path), the golden grant test (`pot-golden`: the
 canonical grant items and digests of the default root's `claude-code@personal` and of `tests/golden.nix`'s root,
 equal `tests/golden.json` byte for byte; never regenerate it to make the check pass), and checks that roots, the
 kits and the home-manager module build (`pot-root`, `pot-root-claude`, `pot-gateway`, `pot-pi`, `pot-root-pi`,
