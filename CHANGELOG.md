@@ -5,6 +5,32 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **pot's core is checked to run on a plain `python3`, 3.11 or later** (pot phase 2, plan step 7: CI hosts without
+  Nix). `tests/test_release.py` fails when a module of `core/` imports anything but the standard library and core's
+  own modules (`tiocsti.py`, which only a root's build runs, may import libseccomp's bindings) or names a store path,
+  and the new `checks.pot-unit-python311` runs the unit tests under Python 3.11.
+- **`packages.pot-release`: pot for a host without Nix** ([pot without Nix](docs/reference/release.md), draft;
+  Linux). A reproducible `pot-VERSION-SYSTEM.tar.gz` and its `.sha256`: `bin/pot-container`, statically linked
+  (musl), and the core in `lib/pot/`. `checks.pot-release` checks its files, that the backend has no loader, that no
+  file names a store path, and that the core imports under Python 3.11 from the tarball alone. Not yet runnable on
+  its own: a root for a host without Nix, its closure image and resolved kits are designed there, not built.
+- **A draft GitHub action, `examples/pot-action/`** (plan step 8): installs the release tarball against a pinned
+  sha256, pulls the root's image by digest and runs one pot command with the caller's variables, which reach pot's
+  process only. It stops before pot until the release has a `bin/pot`; never run on GitHub.
+
+### Fixed
+
+- **A repo kit's source no longer misses a same-size change made in the second the index was written.** pot computes
+  the source from a copy of the repository's index; the copy was dated when it was made, so git took an entry that
+  was racily clean in the real index (as new as the index file) as unchanged, and `add -u` skipped it. A `flake.lock`
+  rewritten with the same size that quickly gave the granted tree as the source, so the change was not compared with
+  the grant. The copy now keeps the index's own time (`tests/test_v040.py`; found as two flaky `test_edge` errors in
+  pot#12's CI).
+
 ## v0.8.0 - 2026-11-30
 
 ### Added

@@ -747,7 +747,8 @@ write runs only.
 ## What's next
 
 1. The conformance review with executed evidence per guarantee, siblings and clones included (plan step 4).
-2. Closure delivery as an image built from a root's closure (plan step 5), for hosts without `/nix/store`.
+2. Closure delivery as an image built from a root's closure (plan step 5), for hosts without `/nix/store`: designed in
+   [pot without Nix](release.md#the-closure-image), not built.
 3. pot choosing the backend from a root, probing it for every run.
 
 ## Sources
