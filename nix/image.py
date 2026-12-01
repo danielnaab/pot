@@ -105,6 +105,8 @@ def mirror(root_json, out, extra):
     folder whole, a link followed): the export's store/, which the core and the backend read in place of the store."""
     paths = set(extra) | set(store_strings(json.load(open(root_json))))
     for p in sorted(paths):
+        if not os.path.lexists(p):
+            continue   # a kit with no bin/
         dest = os.path.join(out, os.path.relpath(p, "/nix/store"))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         if os.path.isdir(p):

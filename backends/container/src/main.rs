@@ -1200,8 +1200,24 @@ fn engine_paths(
     abs: &Path,
     e: Engine,
     own: &std::collections::BTreeMap<String, String>,
+    image: bool,
 ) -> Result<(), String> {
     let (dirs, maybe_dirs, maybe_files): (&[&str], &[&str], &[&str]) = match e {
+        // the closure image is the root: no rootfs
+        Engine::Podman if image => (
+            &["enginestore", "enginehome"],
+            &["engineroot", "enginetmp", "emptydir", "potcfg"],
+            &[
+                "containers.conf",
+                "storage.conf",
+                "seccomp.json",
+                "passwd",
+                "group",
+                "hosts",
+                "empty",
+                "hidden.txt",
+            ],
+        ),
         Engine::Podman => (
             &["enginestore", "enginehome", "rootfs"],
             &["engineroot", "enginetmp", "emptydir", "potcfg"],
@@ -2040,7 +2056,7 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         }
         docker_image(&program, &set, &image).map_err(refuse)?;
     }
-    engine_paths(&abs, e, &env.own).map_err(refuse)?;
+    engine_paths(&abs, e, &env.own, cfg.store.as_deref() == Some("image")).map_err(refuse)?;
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
         write_new(&abs.join("status"), b"143", 0o644)
             .map_err(|err| refuse(format!("can't record the status: {err}")))?;
@@ -2070,7 +2086,7 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         write_secrets(&abs.join("secrets"), &secret_files).map_err(refuse)?;
     }
     // R2 again, now that the proxy runs: every path the engine is handed is as prepare left it, or as run made it
-    engine_paths(&abs, e, &env.own).map_err(refuse)?;
+    engine_paths(&abs, e, &env.own, cfg.store.as_deref() == Some("image")).map_err(refuse)?;
     runtime_paths(
         &abs,
         env.fifo,

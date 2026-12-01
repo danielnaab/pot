@@ -316,6 +316,58 @@ let
       passthru = { inherit paths pin; };
     };
   in stream;
+
+  # the exported root (passthru.export, or passthru.exportWith { repoKits; grants; machine; }): a folder the workflow
+  # carries to a host without Nix, which the release's `bin/pot --root ROOT` runs. repoKits: each { tree; kits; },
+  # the git tree id of the repository's flake directory at the commit its pot-kits (kits, or null for none) was built
+  # from (`git rev-parse HEAD:DIR`); grants: a grants file made with `pot grant` against this export, as MACHINE
+  # (default "ci"), the machine every host that runs it is. passthru.image: its closure image, with the kits' paths.
+  exportFor = { repoKits ? [ ], grants ? null, machine ? "ci" }: let
+    kitOuts = lib.filter (k: k != null) (map (k: k.kits) repoKits);
+    img = imageFor kitOuts;
+    exported = manifest // {
+      inherit machine;
+      grantsFile = if grants == null then grantsFile else "./grants.json";
+      backends = { };
+      defaultBackend = "container";
+      sshKeygen = null;
+      export = { version = 1; image = "./image.json"; imagePaths = "./image-paths"; imageBins = "./image-bins";
+        hostStore = "./store"; kits = "./kits.json"; config = "./container.json"; };
+    };
+    # the backend's config: what a run binds and runs, in the image; the host's programs (python, proxy, broker,
+    # pins, git, the engine) are the host's and the release's, which bin/pot names
+    config = builtins.toJSON {
+      inherit (linuxConfig) sh shell env cacert terminfo tzdir socat;
+      shim = "${potSrc}/shim.py";
+      runPython = linuxConfig.python;
+      store = "image";
+      imagePaths = "./image-paths";
+      hostStore = "./store";
+    };
+  in pkgs.runCommand "pot-export-${name}" {
+    nativeBuildInputs = [ python ];
+    kitsJson = builtins.toJSON (map (k: { inherit (k) tree; out = if k.kits == null then null else "${k.kits}"; }) repoKits);
+    inherit config;
+    root = builtins.toJSON exported;
+    passAsFile = [ "kitsJson" "config" "root" ];
+    passthru = { image = img; };
+  } ''
+    mkdir -p $out
+    cp "$rootPath" $out/root.json
+    cp "$kitsJsonPath" $out/kits.json
+    cp ${img.passthru.paths} $out/image-paths
+    cp ${img.passthru.pin} $out/image.json
+    python3 -I ${./image.py} bins $out/image-paths > $out/image-bins
+    python3 -I -c 'import json, os, sys
+    c = json.load(open(sys.argv[1])); pin = json.load(open(sys.argv[2]))
+    c["socat"] = os.path.realpath(c["socat"])
+    c.update(imageId=pin["id"], imageLayers=pin["layers"], image=pin["ref"])
+    json.dump(c, open(sys.argv[3], "w"), indent=1, sort_keys=True)' "$configPath" ${img.passthru.pin} $out/container.json
+    ${lib.optionalString (grants != null) "cp ${grants} $out/grants.json"}
+    python3 -I ${./image.py} mirror $out/root.json $out/store ${lib.escapeShellArgs ([ "${closure}" linuxConfig.sh
+      linuxConfig.env linuxConfig.cacert "${potInner}/bin/pot" ]
+      ++ lib.concatMap (k: [ "${k}/kit.json" "${k}/closure" "${k}/bin" ]) kitOuts)}
+  '';
 in
 if badContexts != [ ] then throw "pot: mkRoot: a context may not be named like a pot verb: ${lib.concatStringsSep ", " badContexts}"
 else if badLimits != [ ] then throw "pot.lib.mkRoot: limits is { memoryMax; tasksMax; } and clones { keepDays; maxSize; } (not ${lib.concatStringsSep ", " badLimits})"
@@ -327,7 +379,7 @@ else if badBackend != [ ] then throw (lib.concatStringsSep "; " badBackend)
 else pkgs.runCommand "pot" {
   passthru = { root = manifest; inherit rootJson; backend = if darwin then seatbelt else backend;
     containerBackend = if container != null then containerBackend else null; }
-    // lib.optionalAttrs (!darwin) { closureImage = imageFor [ ]; };
+    // lib.optionalAttrs (!darwin) { closureImage = imageFor [ ]; export = exportFor { }; exportWith = exportFor; };
   meta = { description = "pot: run a command under the root's policy (${name})"; mainProgram = "pot"; };
 } ''
   mkdir -p $out/bin $out/share/pot

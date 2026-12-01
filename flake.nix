@@ -119,12 +119,16 @@
           (cd ${rel}; sha256sum -c ${name}.tar.gz.sha256)
           tar -xzf ${rel}/${name}.tar.gz
           cd ${name}
-          (cd ${potSrc} && ls *.py | sed 's|^|lib/pot/|'; echo README.md; echo bin/pot-container) | sort > ../want
+          (cd ${potSrc} && ls *.py | sed 's|^|lib/pot/|'; echo README.md; echo bin/pot; echo bin/pot-container) | sort > ../want
           find . -type f | sed 's|^\./||' | sort | diff ../want -
           if readelf -l bin/pot-container | grep 'program interpreter'; then exit 1; fi
           if grep -r -a -l -E '/nix/store/[0-9a-df-np-sv-z]{32}-' .; then exit 1; fi
           bin/pot-container --help > ../help
           grep -q probe ../help
+          # bin/pot runs the release's core with the host's python3 and asks for an exported root
+          status=0; PATH=${pkgs.python311}/bin:${pkgs.coreutils}/bin bin/pot 2> ../usage || status=$?
+          test "$status" = 2
+          grep -q 'usage: bin/pot --root ROOT' ../usage
           test "$(python3 -I -c 'import os, sys; sys.path.insert(0, "lib/pot")
           import pot, compose, pins, bwrap
           here = os.path.realpath("lib/pot") + "/"

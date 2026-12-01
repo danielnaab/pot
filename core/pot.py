@@ -137,7 +137,9 @@ class Host:
             self.group = grp.getgrgid(self.gid).gr_name
         except KeyError:
             self.group = self.user
-        self.machine = socket.gethostname().split(".")[0]
+        # an exported root names the machine every host that runs it is (release.md: "ci"), the name its grants
+        # file's machines entry has; any other root, this host's name
+        self.machine = root.get("machine") or socket.gethostname().split(".")[0]
         self.root = root
         self.state = C.expand(root["stateDir"], self.home)
         self.grants_path = C.expand(root["grantsFile"], self.home)
@@ -488,7 +490,7 @@ def narrowed(host, w, grants):
 def releases_of(host):
     """The root's release signers (0.6.0), as a releases.Releases, or None when it names none: then no pin move
     is accepted, as before 0.6.0."""
-    signers, keygen = host.root.get("releaseSigners"), host.root.get("sshKeygen")
+    signers, keygen = host_file(host.root, host.root.get("releaseSigners")), host.root.get("sshKeygen")
     if not signers or not keygen:
         return None
     if getattr(host, "_releases", None) is None:
@@ -499,7 +501,7 @@ def releases_of(host):
 
 def edges_of(host):
     """The root's edge signers (0.8.0), as a releases.Edges, or None when it names none."""
-    signers, keygen = host.root.get("edgeSigners"), host.root.get("sshKeygen")
+    signers, keygen = host_file(host.root, host.root.get("edgeSigners")), host.root.get("sshKeygen")
     if not signers or not keygen:
         return None
     if getattr(host, "_edges", None) is None:
@@ -672,6 +674,60 @@ def record_sources(host, ws, report):
             record_source(host, w["id"], w["source"], manifest_sha(w["repoKit"]["manifest"]))
 
 
+# ---------------------------------------------------------------- an exported root (phase 2, step 7: release.md)
+
+def host_file(root, p):
+    """Under an exported root, the host's copy of a store file the core reads (the export's store/, at its path below
+    /nix/store); any other path, and every path under another root, as it is."""
+    hs = (root.get("export") or {}).get("hostStore")
+    if hs and isinstance(p, str) and p.startswith("/nix/store/"):
+        return os.path.join(hs, p[len("/nix/store/"):])
+    return p
+
+
+IMAGE_BINS = {}
+
+
+def store_x(root, p):
+    """P runs: under an exported root, the closure image holds it (a program of a store path's bin/, as the export's
+    image-bins lists them: the host has no store); else it is executable here."""
+    ex = root.get("export")
+    if ex and isinstance(p, str) and p.startswith("/nix/store/"):
+        f = ex.get("imageBins")
+        if f not in IMAGE_BINS:
+            IMAGE_BINS[f] = set(read_lines(f)) if f else set()
+        return p in IMAGE_BINS[f]
+    return os.access(p, os.X_OK)
+
+
+def exported_kit(host, w, rel, ctxname):
+    """Under an exported root, the repository's kits as the export resolved them (built where Nix is, from a commit):
+    used only when the flake directory is that commit's tree, unchanged, with every submodule at its commit; else
+    refused. pot never builds them here. Returns (out, "pot-kits"), or (None, None) when that tree has no pot-kits."""
+    fdir = os.path.join(w["top"], rel) if rel else w["top"]
+    sel = ["--", rel] if rel else []
+    tree = run_git(host, w["top"], "rev-parse", "--verify", "--quiet", f"HEAD:{rel}").stdout.strip()
+    changed = run_git(host, w["top"], "status", "--porcelain=v1", "-uall", "--ignore-submodules=none", *sel).stdout.strip()
+    subs = [l for l in run_git(host, w["top"], "submodule", "status", "--recursive", *sel).stdout.splitlines()
+            if l[:1] != " "]
+    try:
+        with open(host.root["export"]["kits"]) as f:
+            kits = json.load(f)
+    except (OSError, ValueError, KeyError):
+        kits = []
+    entry = next((k for k in kits if isinstance(k, dict) and tree and k.get("tree") == tree), None)
+    why = ("its files differ from the commit's" if changed else "a submodule is not at its commit" if subs
+           else None if entry else f"the export resolved {', '.join(k.get('tree', '?')[:12] for k in kits) or 'no tree'}, "
+           f"this commit's is {tree[:12] or 'none'}")
+    if why:
+        raise C.Refusal(f"pot ({ctxname}): {C.canon_path(fdir, host.home)} is not the tree the exported root's kits were "
+                        f"built from ({why}), and pot builds no kit without Nix: build a new export from this commit "
+                        "where Nix is (docs/reference/release.md)")
+    if entry.get("out") is None:
+        return None, None
+    return entry["out"], "pot-kits"
+
+
 BUNDLES = ("pot-kits", "graft-kits")   # graft-kits: v2.15.0's, asked for only to refuse it (gone in v2.17.0)
 
 
@@ -684,6 +740,8 @@ def repo_kit(host, w, rel, ctxname="work"):
     w["tree"] = key
     os.makedirs(host.state, exist_ok=True)
     w["source"] = source_tree(host, w["top"], rel, worktree=not w.get("clone"))
+    if host.root.get("export"):
+        return exported_kit(host, w, rel, ctxname)
     cdir = os.path.join(host.state, "cache", "kits")
     cfile = os.path.join(cdir, key.replace("/", "_") + ".json")
     try:
@@ -749,7 +807,7 @@ def no_bundle_warning(host, fdir, ctxname):
 
 def read_bundle(host, out, bundle, fdir, ctxname):
     """kit.json, as pot-kits/1 (files of the bundle pot does not know are ignored)."""
-    with open(os.path.join(out, "kit.json")) as f:
+    with open(host_file(host.root, os.path.join(out, "kit.json"))) as f:
         k = json.load(f)
     try:
         C.validate_bundle(k, f"{C.canon_path(fdir, host.home)}#{bundle}")
@@ -794,7 +852,7 @@ def workspace_facts(host, paths, ctx, cache, clones=None):
             # §9: what the bundle has pot protect, relative to the flake directory ("**/NAME" anywhere)
             r["bundleProtect"] = [p if p.startswith("**/") or not rel else f"{rel}/{p}"
                                   for p in kitjson.get("protect") or []]
-            if os.path.isdir(os.path.join(out, "bin")):
+            if os.path.isdir(host_file(host.root, os.path.join(out, "bin"))):
                 r["tools"] = out
             r["closure"] = os.path.join(out, "closure")
         else:
@@ -2309,7 +2367,7 @@ def run(host, root, context, flags, cmd):
         launch["policyDigest"] = file_digest(os.path.join(rundir, "policy.json"))
         with open(os.path.join(rundir, "launch.json"), "w") as f:
             json.dump(launch, f)
-        check_command(policy, launch, ctx, given=bool(cmd))
+        check_command(policy, launch, ctx, given=bool(cmd), root=root)
         test_barrier()
         locks = placeholder_locks(host, launch)
         try:
@@ -2941,19 +2999,21 @@ def mirror_lines(host, policy, report, rundir):
 
 
 def launch_facts(host, root, policy, ws, flags, argv):
-    closure = set(read_lines(root["closure"])) if root.get("closure") else set()
+    closure = set(read_lines(root["closure"])) if root.get("closure") and not root.get("export") else set()
     for w in ws:
         closure |= set(read_lines(w.get("closure") or ""))
     pk = [i["value"] for i in policy["items"] if i["kind"] == "package" and i["effective"]
           and any("flag" in s for s in i["sources"])]
-    closure |= set(closure_of(pk, host)) if pk else set()
+    closure |= set(closure_of(pk, host)) if pk and not root.get("export") else set()
     kitpk = [i["value"] for i in policy["items"] if i["kind"] in ("package", "file") and i["effective"]
              and any("kit" in s for s in i["sources"])]
     kitpk = [p.get("source", p) if isinstance(p, dict) else p for p in kitpk]
     files = [i["source"] for i in policy["items"] if i["kind"] == "file" and i["effective"]]
     files += [e[1] for i in policy["items"] if i["kind"] == "dir" for e in i.get("links") or []]
     files += [a for a in argv if isinstance(a, str) and a.startswith("/nix/store/")]
-    extra = [p for p in kitpk + files if p.startswith("/nix/store/") and not any(p.startswith(c) for c in closure)]
+    # an exported root: the closure image holds every store path a run sees, and the host has no nix-store
+    extra = [p for p in kitpk + files if p.startswith("/nix/store/") and not any(p.startswith(c) for c in closure)
+             and not root.get("export")]
     closure |= set(closure_of(sorted(set(store_root(p) for p in extra)), host)) if extra else set()
     # /run/current-system is bound in every context (§8), but its closure only where the run sees the
     # whole store (inspect; nix runs, which drop closure-store): ~2000 more read-only binds cost bwrap
@@ -2997,7 +3057,7 @@ def store_root(p):
     return "/".join(parts[:4])
 
 
-def check_command(policy, launch, ctx, given=True):
+def check_command(policy, launch, ctx, given=True, root=None):
     """The command must be in the run: a name, on the run's PATH (§12.3: Program). A first word that
     is no program here nor on the host's PATH is more likely a mistyped context."""
     import shutil
@@ -3005,9 +3065,9 @@ def check_command(policy, launch, ctx, given=True):
     if "/" in name:
         return
     for i in policy["items"]:
-        if i["kind"] == "package" and i["effective"] and os.access(os.path.join(i["value"], "bin", name), os.X_OK):
+        if i["kind"] == "package" and i["effective"] and store_x(root or {}, os.path.join(i["value"], "bin", name)):
             return
-    if launch.get("potBin") and os.access(os.path.join(launch["potBin"], name), os.X_OK):
+    if launch.get("potBin") and store_x(root or {}, os.path.join(launch["potBin"], name)):
         return
     nix = (launch.get("hostTools") or {}).get("nix")
     if name == "nix" and nix and any(b["capability"] == "nix" for b in policy.get("bindings") or []):
