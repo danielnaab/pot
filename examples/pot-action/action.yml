@@ -1,0 +1,73 @@
+# pot-action (draft, pot phase 2 plan step 8): run one pot command on a GitHub-hosted runner, with no Nix.
+# Intended home: danielnaab/pot-action (not created). The caller names the command and the variables; the policy is
+# the repository's exported root, never the workflow's. See README.md for what is unverified.
+name: pot
+description: Run a command in pot's sandbox (the container backend under docker) on a runner without Nix
+inputs:
+  command:
+    description: pot's arguments, one per line (for example "dispatch", "--recipe", "triage"); no shell splits them
+    required: true
+  variables:
+    description: NAME=value lines for pot's process only (for example a secret's value); pot passes on only those a kit asks for
+    required: false
+    default: ""
+  root:
+    description: The exported root, a folder in the checkout built where Nix is (docs/reference/release.md#a-root-for-a-host-without-nix)
+    required: false
+    default: .pot/root
+  engine:
+    description: docker (the default; ubuntu-24.04's rootless podman 4.9.3 refuses pot's runroot) or podman
+    required: false
+    default: docker
+  pot-version:
+    description: pot's release
+    required: true
+  pot-sha256:
+    description: The release tarball's sha256, pinned by the caller
+    required: true
+  pot-url:
+    description: The tarball's URL; by default the release asset on github.com/danielnaab/pot
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install pot
+      id: install
+      shell: bash
+      env:
+        POT_VERSION: ${{ inputs.pot-version }}
+        POT_SHA256: ${{ inputs.pot-sha256 }}
+        POT_URL: ${{ inputs.pot-url }}
+      run: |
+        set -euo pipefail
+        url=${POT_URL:-https://github.com/danielnaab/pot/releases/download/v$POT_VERSION/pot-$POT_VERSION-$(uname -m)-linux.tar.gz}
+        home=$("$GITHUB_ACTION_PATH/install.sh" "$POT_VERSION" "$POT_SHA256" "$url" "$RUNNER_TEMP/pot")
+        echo "home=$home" >> "$GITHUB_OUTPUT"
+    - name: Fetch the root's closure image
+      shell: bash
+      env:
+        POT_ROOT: ${{ inputs.root }}
+        POT_ENGINE: ${{ inputs.engine }}
+      run: |
+        set -euo pipefail
+        # ROOT/image: the image by digest (REGISTRY/NAME@sha256:…), as the exported root pins it
+        ref=$(cat "$POT_ROOT/image")
+        case "$ref" in *@sha256:*) ;; *) echo "pot-action: $POT_ROOT/image is not pinned by digest" >&2; exit 1;; esac
+        "$POT_ENGINE" pull --quiet "$ref"
+    - name: Run pot
+      shell: bash
+      env:
+        POT_HOME: ${{ steps.install.outputs.home }}
+        POT_ROOT: ${{ inputs.root }}
+        POT_ENGINE: ${{ inputs.engine }}
+        POT_COMMAND: ${{ inputs.command }}
+        POT_VARIABLES: ${{ inputs.variables }}
+      run: |
+        set -euo pipefail
+        umask 077
+        vars=$(mktemp "$RUNNER_TEMP/pot-vars.XXXXXX") cmd=$(mktemp "$RUNNER_TEMP/pot-cmd.XXXXXX")
+        printf '%s\n' "$POT_VARIABLES" > "$vars"
+        printf '%s\n' "$POT_COMMAND" > "$cmd"
+        unset POT_VARIABLES POT_COMMAND
+        exec "$GITHUB_ACTION_PATH/run.sh" "$POT_HOME" "$POT_ROOT" "$POT_ENGINE" "$vars" "$cmd"

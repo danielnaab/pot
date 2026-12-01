@@ -86,6 +86,8 @@
         shellcheck = pkgs.runCommand "pot-shellcheck" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
           bash -n ${./tests/run.sh}
           shellcheck -x ${./tests/run.sh}
+          # the draft GitHub action's scripts (examples/pot-action), POSIX sh
+          shellcheck -s sh ${./examples/pot-action/install.sh} ${./examples/pot-action/run.sh}
           touch $out
         '';
         # pot's unit tests: composition, identity, normalisation, digests, merge rules, grants

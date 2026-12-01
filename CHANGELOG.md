@@ -18,6 +18,9 @@ v2.14.0's `sandbox` on).
   (musl), and the core in `lib/pot/`. `checks.pot-release` checks its files, that the backend has no loader, that no
   file names a store path, and that the core imports under Python 3.11 from the tarball alone. Not yet runnable on
   its own: a root for a host without Nix, its closure image and resolved kits are designed there, not built.
+- **A draft GitHub action, `examples/pot-action/`** (plan step 8): installs the release tarball against a pinned
+  sha256, pulls the root's image by digest and runs one pot command with the caller's variables, which reach pot's
+  process only. It stops before pot until the release has a `bin/pot`; never run on GitHub.
 
 ## v0.8.0 - 2026-11-30
 

@@ -115,6 +115,12 @@ A grant names a machine and the kits' digests. A runner has no person to run `po
 grants file made where Nix is (`pot grant` against the exported root and the repository at that commit, as a CI
 machine name). Its digests are the kits', so a changed kit asks for a new export, as a changed kit asks a person.
 
+### The GitHub action
+
+A draft composite action for plan step 8, [examples/pot-action](../../examples/pot-action/README.md), installs this
+tarball, pulls the root's image by digest and runs one pot command with the caller's variables. It assumes this
+section's interface (`bin/pot --root ROOT`, `ROOT/image`) and stops before pot until it exists.
+
 ## Open questions
 
 1. **Where the image and export are built and kept.** A Nix job in the same workflow (then the run job needs no
@@ -135,3 +141,4 @@ machine name). Its digests are the kits', so a changed kit asks for a new export
 - [nix/root.nix](../../nix/root.nix): what a root names (the manifest, `linuxConfig`, the container config)
 - [core/pot.py](../../core/pot.py) `repo_kit`: how a repo kit is built and cached
 - [The container backend](container.md): the empty image (R4), `--rootfs`, the store paths it checks
+- [examples/pot-action](../../examples/pot-action/README.md): the draft action
