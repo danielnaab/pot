@@ -1,6 +1,6 @@
-# pot-action (draft, pot phase 2 plan step 8): run one pot command on a GitHub-hosted runner, with no Nix.
-# Intended home: danielnaab/pot-action (not created). The caller names the command and the variables; the policy is
-# the repository's exported root, never the workflow's. See README.md for what is unverified.
+# pot-action (pot phase 2 plan step 8): run one pot command on a GitHub-hosted runner, with no Nix. Its home is
+# danielnaab/pot-action; pot keeps this copy in step with it. The caller names the command and the variables; the
+# policy is the repository's exported root, never the workflow's. See README.md for what is unverified.
 name: pot
 description: Run a command in pot's sandbox (the container backend under docker) on a runner without Nix
 inputs:
