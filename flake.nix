@@ -21,6 +21,10 @@
       # pot's Rust code (grove's dev kit): the container backend, pot-container, and its checks. The source is the
       # Cargo workspace plus what the tests read: the transcripts (docs/reference/container/) and policy-1 fixtures
       rust = import ./nix/rust.nix { inherit crane; };
+      release = import ./nix/release.nix { inherit potSrc rust version; };
+      # pot's release, VERSION in core/pot.py (alone: AGENTS.md rule 4)
+      version = builtins.head (builtins.match "VERSION = \"([^\"]+)\"" (lib.findFirst (lib.hasPrefix "VERSION = ")
+        (throw "core/pot.py: no VERSION line") (lib.splitString "\n" (builtins.readFile ./core/pot.py))));
       # pot's unit tests under a given python (tests/test_*.py beside core's modules)
       unitTests = pkgs: python: pkgs.runCommand "pot-unit-${python.version}" { nativeBuildInputs = [ python pkgs.git pkgs.openssh ]; } ''
         cp -r ${potSrc} pot && chmod -R u+w pot && cp ${./tests}/test_*.py pot/ && cp -r ${./tests/output} pot/output
@@ -61,6 +65,10 @@
         pot = default;
         # the container backend (pot phase 2; draft): pot-container probe|prepare|run|after|cleanup RUNDIR
         pot-container = (rust pkgs).package;
+      } // lib.optionalAttrs pkgs.stdenv.isLinux {
+        # pot for a host without Nix (a CI runner): a tarball of a static pot-container and the core
+        # (docs/reference/release.md)
+        pot-release = release pkgs;
       });
       apps = forAll (pkgs: rec {
         default = { type = "app"; program = lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default; meta.description = "pot with its default root"; };
@@ -98,6 +106,29 @@
           python3 -I ${./tests/golden.py} ${potSrc} "$kitsJsonPath" ${./tests/golden.json}
           touch $out
         '';
+        # pot phase 2, step 7: the release tarball (docs/reference/release.md) holds exactly core's modules and a
+        # pot-container that runs with no loader, names no store path (a hash's) in any file, checks against its .sha256, and
+        # its core compiles under Python 3.11 and imports with nothing but the tarball on sys.path
+        pot-release = if pkgs.stdenv.isLinux then let
+          rel = self.packages.${pkgs.stdenv.hostPlatform.system}.pot-release;
+          name = "pot-${version}-${pkgs.stdenv.hostPlatform.system}";
+        in pkgs.runCommand "pot-release-check" { nativeBuildInputs = [ pkgs.python311 pkgs.binutils ]; } ''
+          cd ${rel} && sha256sum -c ${name}.tar.gz.sha256 && cd "$NIX_BUILD_TOP"
+          tar -xzf ${rel}/${name}.tar.gz && cd ${name}
+          (cd ${potSrc} && ls *.py | sed 's|^|lib/pot/|'; echo README.md; echo bin/pot-container) | sort > ../want
+          find . -type f | sed 's|^\./||' | sort | diff ../want -
+          ! readelf -l bin/pot-container | grep -q 'program interpreter'
+          ! grep -r -a -l -E '/nix/store/[0-9a-df-np-sv-z]{32}-' .
+          bin/pot-container --help | grep -q probe
+          test "$(python3 -I -c 'import os, sys; sys.path.insert(0, "lib/pot")
+          import pot, compose, pins, bwrap
+          here = os.path.realpath("lib/pot") + "/"
+          assert all(os.path.realpath(m.__file__).startswith(here) for m in (pot, compose, pins, bwrap))
+          print(pot.VERSION)')" = ${version}
+          # the scripts (proxy, broker, shim, …) run when imported: compiled, not imported
+          python3 -I -m compileall -q lib/pot >/dev/null
+          touch $out
+        '' else pkgs.runCommand "pot-release-check" { } "touch $out";
         # pot phase 2: a root offering the container backend, as its default, builds (its config: tests/run.sh sibling)
         pot-root-container = if pkgs.stdenv.isLinux then mkRoot { inherit pkgs; name = "check-container";
           container.engine = "podman"; defaultBackend = "container"; } else pkgs.runCommand "pot-root-container" { } "touch $out";

@@ -13,6 +13,11 @@ v2.14.0's `sandbox` on).
   Nix). `tests/test_release.py` fails when a module of `core/` imports anything but the standard library and core's
   own modules (`tiocsti.py`, which only a root's build runs, may import libseccomp's bindings) or names a store path,
   and the new `checks.pot-unit-python311` runs the unit tests under Python 3.11.
+- **`packages.pot-release`: pot for a host without Nix** ([pot without Nix](docs/reference/release.md), draft;
+  Linux). A reproducible `pot-VERSION-SYSTEM.tar.gz` and its `.sha256`: `bin/pot-container`, statically linked
+  (musl), and the core in `lib/pot/`. `checks.pot-release` checks its files, that the backend has no loader, that no
+  file names a store path, and that the core imports under Python 3.11 from the tarball alone. Not yet runnable on
+  its own: a root for a host without Nix, its closure image and resolved kits are designed there, not built.
 
 ## v0.8.0 - 2026-11-30
 
