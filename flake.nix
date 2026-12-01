@@ -148,6 +148,27 @@
           grep -q '"ref": "pot-root-check-image:' ${img.passthru.pin}
           touch $out
         '' else pkgs.runCommand "pot-closure-image" { } "touch $out";
+        # the same root's export (passthru.export): its files, a backend config in image mode naming the pinned image,
+        # copies of the store files a run binds, and a manifest the release's bin/pot reads as an exported root
+        pot-export = if pkgs.stdenv.isLinux then let
+          ex = (mkRoot { inherit pkgs; name = "check-image"; }).passthru.export;
+        in pkgs.runCommand "pot-export" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          cd ${ex}
+          for f in root.json container.json image.json image-paths image-bins kits.json; do test -s $f; done
+          test ! -e grants.json
+          python3 -I -c 'import json, os
+          r = json.load(open("root.json")); c = json.load(open("container.json")); p = json.load(open("image.json"))
+          assert r["export"]["version"] == 1 and r["machine"] == "ci" and r["defaultBackend"] == "container", r
+          assert c["store"] == "image" and c["imageId"] == p["id"] and c["imageLayers"] == p["layers"] and c["image"] == p["ref"]
+          assert c["runPython"].endswith("/bin/python3") and "python" not in c and "git" not in c
+          paths = set(open("image-paths").read().split())
+          for k in ("sh", "shell", "env", "socat", "runPython", "shim"):
+              assert "/".join(c[k].split("/")[:4]) in paths, k
+          for k in ("sh", "env", "cacert"):
+              assert os.path.isfile("store/" + c[k][len("/nix/store/"):]), k
+          assert os.path.isfile("store/" + r["closure"][len("/nix/store/"):])'
+          touch $out
+        '' else pkgs.runCommand "pot-export" { } "touch $out";
         # pot phase 2: a root offering the container backend, as its default, builds (its config: tests/run.sh sibling)
         pot-root-container = if pkgs.stdenv.isLinux then mkRoot { inherit pkgs; name = "check-container";
           container.engine = "podman"; defaultBackend = "container"; } else pkgs.runCommand "pot-root-container" { } "touch $out";

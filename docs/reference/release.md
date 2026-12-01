@@ -117,6 +117,9 @@ the core with that manifest, as a root's own `bin/pot` does. Under an export the
 copy in `store/`, asks `image-bins` whether a command is in the run, computes no closure (the image holds it) and runs
 no `nix` or `nix-store`.
 
+`checks.pot-export` builds a root's export and checks its files, the backend config's pin and store paths against
+the image's list, and the copies in `store/`.
+
 So the table the design drew is kept: what the core reads on the host is copied into the export; what runs on the
 host is the release's and the host's, at the paths the workflow gives; what is bound into the run stays as the root
 named it, in the image.
