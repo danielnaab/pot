@@ -115,13 +115,16 @@
           rel = self.packages.${pkgs.stdenv.hostPlatform.system}.pot-release;
           name = "pot-${version}-${pkgs.stdenv.hostPlatform.system}";
         in pkgs.runCommand "pot-release-check" { nativeBuildInputs = [ pkgs.python311 pkgs.binutils ]; } ''
-          cd ${rel} && sha256sum -c ${name}.tar.gz.sha256 && cd "$NIX_BUILD_TOP"
-          tar -xzf ${rel}/${name}.tar.gz && cd ${name}
+          # each test stops the build when it fails: no `!` or `&&` list, which set -e does not stop on
+          (cd ${rel}; sha256sum -c ${name}.tar.gz.sha256)
+          tar -xzf ${rel}/${name}.tar.gz
+          cd ${name}
           (cd ${potSrc} && ls *.py | sed 's|^|lib/pot/|'; echo README.md; echo bin/pot-container) | sort > ../want
           find . -type f | sed 's|^\./||' | sort | diff ../want -
-          ! readelf -l bin/pot-container | grep -q 'program interpreter'
-          ! grep -r -a -l -E '/nix/store/[0-9a-df-np-sv-z]{32}-' .
-          bin/pot-container --help | grep -q probe
+          if readelf -l bin/pot-container | grep 'program interpreter'; then exit 1; fi
+          if grep -r -a -l -E '/nix/store/[0-9a-df-np-sv-z]{32}-' .; then exit 1; fi
+          bin/pot-container --help > ../help
+          grep -q probe ../help
           test "$(python3 -I -c 'import os, sys; sys.path.insert(0, "lib/pot")
           import pot, compose, pins, bwrap
           here = os.path.realpath("lib/pot") + "/"
