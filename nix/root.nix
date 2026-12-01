@@ -295,6 +295,27 @@ let
     python3 -I ${potSrc}/compose.py validate-root "$manifestPath"
     cp "$manifestPath" $out
   '';
+
+  # pot phase 2, step 7 (docs/reference/release.md): the closure image, for a host without Nix. It holds every
+  # store path a run of the root can bind (the root's closure; the base, network, shims' and git's closures) and
+  # EXTRA's (a repository's resolved kits), and nothing outside /nix/store but /pot/store-paths, the list of them; it
+  # has no configuration. Its pin (passthru.pin): its ID (the config's digest), its layers (their uncompressed
+  # digests) and its name, from streaming it once; passthru.paths, the list.
+  imageRoots = standard ++ tools ++ inspectTools ++ kitRoots ++ [ potInner python potSrc netwrap pkgs.socat
+    pkgs.gitMinimal pkgs.bashInteractive pkgs.coreutils pkgs.cacert pkgs.ncurses pkgs.tzdata ]
+    ++ lib.optional (caBundle != null) caBundle;
+  imageFor = extra: let
+    paths = closureOf "pot-image-store-paths" (imageRoots ++ extra);
+    top = pkgs.runCommand "pot-image-top" { } "mkdir -p $out/pot && cp ${paths} $out/pot/store-paths";
+    pin = pkgs.runCommand "pot-image-${name}.json" { nativeBuildInputs = [ python ]; }
+      "${stream} | python3 -I ${./image.py} pin pot-root-${name} > $out";
+    stream = pkgs.dockerTools.streamLayeredImage {
+      name = "pot-root-${name}";
+      contents = [ top ];
+      config = { };
+      passthru = { inherit paths pin; };
+    };
+  in stream;
 in
 if badContexts != [ ] then throw "pot: mkRoot: a context may not be named like a pot verb: ${lib.concatStringsSep ", " badContexts}"
 else if badLimits != [ ] then throw "pot.lib.mkRoot: limits is { memoryMax; tasksMax; } and clones { keepDays; maxSize; } (not ${lib.concatStringsSep ", " badLimits})"
@@ -305,7 +326,8 @@ else if badBackend != [ ] then throw (lib.concatStringsSep "; " badBackend)
 # launcher's bin/pot, and runs its command unwrapped (with one line) under an older root's pot
 else pkgs.runCommand "pot" {
   passthru = { root = manifest; inherit rootJson; backend = if darwin then seatbelt else backend;
-    containerBackend = if container != null then containerBackend else null; };
+    containerBackend = if container != null then containerBackend else null; }
+    // lib.optionalAttrs (!darwin) { closureImage = imageFor [ ]; };
   meta = { description = "pot: run a command under the root's policy (${name})"; mainProgram = "pot"; };
 } ''
   mkdir -p $out/bin $out/share/pot

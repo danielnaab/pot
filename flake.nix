@@ -134,6 +134,16 @@
           python3 -I -m compileall -q lib/pot >/dev/null
           touch $out
         '' else pkgs.runCommand "pot-release-check" { } "touch $out";
+        # pot phase 2, step 7: a root's closure image (passthru.closureImage) has no configuration, nothing outside
+        # /nix/store but /pot/store-paths, every listed store path in a layer, and the ID and layers its pin names
+        pot-closure-image = if pkgs.stdenv.isLinux then let
+          img = (mkRoot { inherit pkgs; name = "check-image"; }).passthru.closureImage;
+        in pkgs.runCommand "pot-closure-image" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          ${img} | python3 -I ${./nix/image.py} check ${img.passthru.pin} ${img.passthru.paths}
+          grep -q '"name": "pot-root-check-image"' ${img.passthru.pin}
+          grep -q '"ref": "pot-root-check-image:' ${img.passthru.pin}
+          touch $out
+        '' else pkgs.runCommand "pot-closure-image" { } "touch $out";
         # pot phase 2: a root offering the container backend, as its default, builds (its config: tests/run.sh sibling)
         pot-root-container = if pkgs.stdenv.isLinux then mkRoot { inherit pkgs; name = "check-container";
           container.engine = "podman"; defaultBackend = "container"; } else pkgs.runCommand "pot-root-container" { } "touch $out";

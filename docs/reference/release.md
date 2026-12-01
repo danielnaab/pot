@@ -59,19 +59,21 @@ The second slice, designed here, not built. It needs Daniel's answers to the [op
 
 ### The closure image
 
-A root built where Nix is offers `passthru.closureImage`: `pkgs.dockerTools.streamLayeredImage` of every store path
-a run of the root can bind (the root's `closure`, `baseClosure`, `netClosure`, `shimClosure`, `gitClosure`, the kits'
-programs and files), one layer per store path, so roots and versions share layers. The image has no configuration
-(no entrypoint, command, variables, user or working directory), as docker's empty image must (container.md, R4), and
-nothing outside `/nix/store` but a file listing its store paths. A repository's resolved kits (below) add their own
-layers to the same image.
+Built (2026-12-01). A root built where Nix is offers `passthru.closureImage` (Linux): `pkgs.dockerTools.streamLayeredImage`
+of every store path a run of the root can bind (the root's `closure`, the base, network, shims' and git's closures,
+the kits' programs and files), so roots and versions share layers. streamLayeredImage gives the most shared store
+paths a layer each, up to 100 layers, and puts the rest in the last; a run needs no more than the engines' layer
+limits. The image has no configuration (no entrypoint, command, variables, user or working directory), as docker's
+empty image must (container.md, R4), and nothing outside `/nix/store` but `/pot/store-paths`, the list of its store
+paths. A repository's resolved kits (below) add their own layers to an export's image.
 
-**Pinned by digest.** The root's container config names the image by its config digest (`sha256:…`, the image ID
-podman and docker's classic store report), computed when the root builds (streaming the image once into a hash).
-`run` refuses an image whose ID is not the pinned one. docker's containerd image store reports the manifest digest
-as the ID instead, so there `run` compares the image's `RootFS.Layers` (the uncompressed layer digests, the same in
-every store) with the list the root recorded. The image reaches the runner from a registry (pushed where Nix is,
-`skopeo copy docker-archive:…`, and pulled by digest) or as a file (`docker load`).
+**Pinned.** `passthru.pin` is a JSON file, built by streaming the image once into `nix/image.py pin`: `id` (the config's
+digest, `sha256:…`, the image ID podman and docker's classic store report), `layers` (the uncompressed layer digests,
+`RootFS.Layers`, the same in every store), `ref` (`pot-root-NAME:TAG`, the name `docker load` gives it) and `config`
+(empty). `passthru.paths` is the list. `checks.pot-closure-image` streams a root's image again and checks that it has
+no configuration, nothing outside `/nix/store` but the list, every listed store path in a layer, and the pinned ID
+and layers. The image reaches the runner as a file (`docker load` or `podman load`): it is built on the homelab
+runner, where Nix is, in a release job, and carried as a file artifact, with no registry (decided 2026-12-01).
 
 ### The backend's image mode
 
