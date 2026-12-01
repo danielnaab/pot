@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -102,6 +103,26 @@ class SourceTree(unittest.TestCase):
         out = self.hook()
         git(self.top, "commit", "-qm", "pins")
         self.assertEqual(read(out), granted)
+
+    def test_a_racily_clean_change_is_in_the_source(self):
+        # pot#12's CI (2026-12-01): flake.lock rewritten with the same size in the second the index was written, and
+        # the source computed in a later second. git takes an entry whose stat matches as unchanged unless the entry
+        # is as new as the index file itself ("racily clean"); a copy of the index made in a later second hid that,
+        # so `add -u` skipped the change and the source was the granted tree
+        lock, index = os.path.join(self.top, "ws", "flake.lock"), os.path.join(self.top, ".git", "index")
+        for _ in range(20):
+            write(lock, "a\n")
+            git(self.top, "update-index", "--refresh")
+            write(lock, "b\n")
+            same = int(os.stat(index).st_mtime) == int(os.stat(lock).st_mtime) == int(os.stat(lock).st_ctime)
+            if same:
+                break
+        self.assertTrue(same, "could not write the index and the file in one second")
+        time.sleep(1.05 - time.time() % 1)   # the copy is made in a later second
+        self.assertNotEqual(self.source(), self.head())
+        write(lock, "b\n")
+        git(self.top, "commit", "-qam", "b")
+        self.assertEqual(self.source(), self.head())
 
     def test_a_deleted_file(self):
         os.remove(os.path.join(self.top, "ws", "flake.nix"))

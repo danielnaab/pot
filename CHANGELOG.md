@@ -22,6 +22,15 @@ v2.14.0's `sandbox` on).
   sha256, pulls the root's image by digest and runs one pot command with the caller's variables, which reach pot's
   process only. It stops before pot until the release has a `bin/pot`; never run on GitHub.
 
+### Fixed
+
+- **A repo kit's source no longer misses a same-size change made in the second the index was written.** pot computes
+  the source from a copy of the repository's index; the copy was dated when it was made, so git took an entry that
+  was racily clean in the real index (as new as the index file) as unchanged, and `add -u` skipped it. A `flake.lock`
+  rewritten with the same size that quickly gave the granted tree as the source, so the change was not compared with
+  the grant. The copy now keeps the index's own time (`tests/test_v040.py`; found as two flaky `test_edge` errors in
+  pot#12's CI).
+
 ## v0.8.0 - 2026-11-30
 
 ### Added

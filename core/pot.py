@@ -372,7 +372,11 @@ def source_tree(host, top, rel, worktree=True):
         try:
             with open(gd, "rb") as f:
                 tmp.write(f.read())
+                st = os.fstat(f.fileno())
             tmp.flush()
+            # the index's own time, kept: git checks an entry as new as the index file ("racily clean") by content,
+            # and a copy dated later would hide a same-size change made in the second the index was written
+            os.utime(tmp.name, ns=(st.st_atime_ns, st.st_mtime_ns))
         except OSError:
             pass
         # no fsmonitor or hook (a clone's index is read here when the run is a dispatch: ruling 7, M2's filter check)
