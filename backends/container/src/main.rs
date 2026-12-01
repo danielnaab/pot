@@ -148,7 +148,17 @@ fn read_config(path: Option<&Path>) -> Result<Config, String> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    for p in [&mut cfg.podman, &mut cfg.docker].into_iter().flatten() {
+    // so are the closure image's files (an exported root's config names them ./NAME)
+    for p in [
+        &mut cfg.podman,
+        &mut cfg.docker,
+        &mut cfg.image_paths,
+        &mut cfg.host_store,
+        &mut cfg.image_store,
+    ]
+    .into_iter()
+    .flatten()
+    {
         if let Some(rest) = p.strip_prefix("./") {
             *p = dir.join(rest).to_string_lossy().into_owned();
         } else if p.starts_with("../") {
@@ -224,6 +234,7 @@ fn plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refusal> 
     let net = cfg.net_tools().map_err(refuse)?;
     let look = cfg.look_tools();
     let broker = cfg.broker_tools().map_err(refuse)?;
+    let closure_image = cfg.image_mode().map_err(refuse)?;
     let inputs = Inputs {
         policy: &p,
         launch: &l,
@@ -238,6 +249,7 @@ fn plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refusal> 
         broker: broker.as_ref(),
         nix_socat: cfg.socat.as_deref(),
         clones: clones.as_deref(),
+        closure_image: closure_image.as_ref(),
         host: &host::RealHost,
     };
     let plan = render::render(&inputs).map_err(|gaps| {
@@ -694,20 +706,30 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
             format!("a bind's source does not exist: {}", missing.join(", ")),
         ));
     }
+    // the closure image: what the run runs is checked against the image's store paths, not the host's
+    let image = cfg.image_mode().map_err(|m| Refusal::new(&p.context, m))?;
+    let image_host = image.as_ref().map(|image| render::ImageHost {
+        image,
+        host: &host::RealHost,
+    });
+    let run_host: &dyn host::Host = match &image_host {
+        Some(h) => h,
+        None => &host::RealHost,
+    };
     let mut gaps = render::program_gaps(
         &plan,
         &cfg.paths().map_err(|m| Refusal::new(&p.context, m))?.shell,
-        &host::RealHost,
+        run_host,
     );
     // V2: the network and private-proxy on probe's own test of the network's programs
     if plan.proxy.is_some() || p.proves("private-proxy") {
         if let Some(t) = cfg.net_tools().map_err(|m| Refusal::new(&p.context, m))? {
-            gaps.extend(render::net_gaps(&t, &host::RealHost));
+            gaps.extend(render::net_gaps(&t, &host::RealHost, run_host));
         }
     }
     if plan.broker.is_some() {
         if let Some(t) = cfg.broker_tools().map_err(|m| Refusal::new(&p.context, m))? {
-            gaps.extend(render::broker_gaps(&t, &plan, &host::RealHost));
+            gaps.extend(render::broker_gaps(&t, &plan, &host::RealHost, run_host));
         }
     }
     // v2.20.0: the children broker, siblings.py beside the config's broker.py, a file
@@ -1051,6 +1073,45 @@ fn docker_image(program: &str, set: &[(String, String)], image: &str) -> Result<
     if !gaps.is_empty() {
         return Err(format!(
             "the image {image} is not pot's empty image (it has {}): remove it, or name another in the backend's --config",
+            gaps.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// pot phase 2, step 7: the root's closure image, which must be there (it is never pulled) and be the image the root
+/// pinned: its layers, no configuration, and under podman its ID ([`lifecycle::closure_image_gaps`]). podman looks in
+/// the run's own store with the store the image was loaded into beside it (GLOBALS, the run's).
+fn closure_image(
+    program: &str,
+    set: &[(String, String)],
+    globals: &[String],
+    image: &str,
+    img: &launch::ImageMode,
+    e: Engine,
+) -> Result<(), String> {
+    let out = engine::command(program, &[], set)
+        .args(globals)
+        .args(["image", "inspect", "--format", "{{json .}}", image])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("can't run {program} to inspect the image {image}: {err}"))?;
+    let have = out
+        .status
+        .success()
+        .then(|| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "the root's closure image {image} is not in {}'s store: load it first ({} load -i IMAGE.tar), as the root's export says",
+                e.name(),
+                e.name()
+            )
+        })?;
+    let gaps = lifecycle::closure_image_gaps(&have, &img.id, &img.layers, e == Engine::Podman);
+    if !gaps.is_empty() {
+        return Err(format!(
+            "the image {image} is not the root's closure image as it was pinned (it has {}): load the export's image",
             gaps.join(", ")
         ));
     }
@@ -1952,7 +2013,25 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         )));
     }
     let set: Vec<(String, String)> = std::mem::take(&mut env.set).into_iter().collect();
-    if e == Engine::Docker {
+    if let Some(img) = cfg.image_mode().map_err(refuse)? {
+        // pot phase 2, step 7: the root's closure image, as it was pinned, just before the engine starts
+        let image = match e {
+            Engine::Podman => img.hex().to_string(),
+            Engine::Docker => cfg.image.clone().unwrap_or_default(),
+        };
+        if !argv.contains(&image) {
+            return Err(refuse(format!(
+                "container.argv does not run the image {image}: run prepare again"
+            )));
+        }
+        let globals = argv
+            .iter()
+            .skip(1)
+            .take_while(|a| *a != "run")
+            .cloned()
+            .collect::<Vec<_>>();
+        closure_image(&program, &set, &globals, &image, &img, e).map_err(refuse)?;
+    } else if e == Engine::Docker {
         let image = cfg.image.clone().unwrap_or_else(|| render::DOCKER_IMAGE.into());
         if !argv.contains(&image) {
             return Err(refuse(format!(
@@ -2868,17 +2947,30 @@ fn main() -> ExitCode {
         Verb::Probe { .. } => {
             let doc = match cfg.and_then(|c| {
                 // V2: private-proxy exactly where prepare carries the network out (render::net_gaps)
+                let image = c.image_mode()?;
+                let image_host = image.as_ref().map(|image| render::ImageHost {
+                    image,
+                    host: &host::RealHost,
+                });
+                let run_host: &dyn host::Host = match &image_host {
+                    Some(h) => h,
+                    None => &host::RealHost,
+                };
                 let net = c
                     .net_tools()
                     .ok()
                     .flatten()
-                    .is_some_and(|t| render::net_gaps(&t, &host::RealHost).is_empty());
+                    .is_some_and(|t| render::net_gaps(&t, &host::RealHost, run_host).is_empty());
                 // protected-as-mounts exactly where prepare carries write access out: the look's programs are named
                 let look = c.look_tools().is_some();
                 let clone = c.clone_tools().is_some();
                 engine(&c)
                     .and_then(|(e, program)| probe_now(e, &program, net))
                     .map(|mut g| {
+                        // the closure image: the run sees the root's whole closure, never only its own
+                        if image.is_some() {
+                            g.retain(|x| *x != "closure-store");
+                        }
                         if look {
                             g.push("protected-as-mounts");
                         }

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::host::{Entry, Host};
-use crate::launch::{BrokerTools, Kind, Launch, LookTools, NetTools, Paths, Placeholder, WsPins};
+use crate::launch::{BrokerTools, ImageMode, Kind, Launch, LookTools, NetTools, Paths, Placeholder, WsPins};
 use crate::policy::{Policy, known_kind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,11 +119,7 @@ pub const ENGINE_ADDS: &[&str] = &["HOSTNAME"];
 /// path the plan binds. Otherwise the gap.
 /// X1: with write access the entry checks the pins with the config's shell and the `stat` beside its `env`, so both too.
 pub fn program_gaps(plan: &Plan, shell: &str, host: &dyn Host) -> Vec<String> {
-    let bound = |f: &str| {
-        plan.sources
-            .iter()
-            .any(|s| f == s || f.starts_with(&format!("{}/", s.trim_end_matches('/'))))
-    };
+    let bound = |f: &str| plan.sees(f);
     let mut out = vec![];
     if (plan.fifo || plan.stat.is_some()) && !(real_file(shell, host) && bound(shell)) {
         out.push(format!(
@@ -167,6 +163,48 @@ pub const PIN_CHECK: &str = concat!(
     r#"unset -f __pot_at; unset -v __pot_stat __pot_list __pot_mp __pot_bad __pot_x __pot_m __pot_l __pot_want __pot_p __pot_f; exec "$@""#
 );
 
+/// The closure image: SRC, when it is in the store, as the host's copy of it under the config's `hostStore` (an
+/// exported root's `store/`), at its path below `/nix/store`; any other SRC as it is.
+fn host_copy(src: &str, img: &ImageMode) -> String {
+    match (src.strip_prefix("/nix/store/"), &img.host_store) {
+        (Some(rest), Some(hs)) => format!("{}/{rest}", hs.trim_end_matches('/')),
+        _ => src.to_string(),
+    }
+}
+
+/// The run's view of the store under the closure image: a store path exists when the image holds it, and is its own
+/// real path (the image is pinned by its ID and layers, so nothing swaps a file in it); anything else is the host's.
+pub struct ImageHost<'a> {
+    pub image: &'a ImageMode,
+    pub host: &'a dyn Host,
+}
+
+impl Host for ImageHost<'_> {
+    fn lexists(&self, p: &str) -> bool {
+        if crate::launch::store_path(p).is_some() {
+            self.image.holds(p)
+        } else {
+            self.host.lexists(p)
+        }
+    }
+    fn is_real_dir(&self, p: &str) -> bool {
+        crate::launch::store_path(p).is_none() && self.host.is_real_dir(p)
+    }
+    fn sockets_under(&self, d: &str) -> Vec<String> {
+        self.host.sockets_under(d)
+    }
+    fn realpath(&self, p: &str) -> Option<String> {
+        if crate::launch::store_path(p).is_some() {
+            self.image.holds(p).then(|| p.to_string())
+        } else {
+            self.host.realpath(p)
+        }
+    }
+    fn entries(&self, d: &str) -> Vec<(String, Entry)> {
+        self.host.entries(d)
+    }
+}
+
 /// A real file: it exists, is not a folder, and is its own real path (no link, no `..`).
 fn real_file(p: &str, host: &dyn Host) -> bool {
     host.realpath(p).is_some_and(|r| r == p) && !host.is_real_dir(p) && host.lexists(p)
@@ -176,7 +214,8 @@ fn real_file(p: &str, host: &dyn Host) -> bool {
 /// private-proxy; not `--print`, which reads no host file) share:
 /// python and proxy.py files (they run on the host), and socat a real file, not a link, under a path of `netClosure`,
 /// which the run binds with the network (required: without it the run could not see socat's closure).
-pub fn net_gaps(t: &NetTools, host: &dyn Host) -> Vec<String> {
+/// HOST is the host's file system, where the proxy runs; RUN the run's (the host's too, but under the closure image).
+pub fn net_gaps(t: &NetTools, host: &dyn Host, run: &dyn Host) -> Vec<String> {
     let mut out = vec![];
     for (what, f) in [("python", &t.python), ("proxy", &t.proxy)] {
         let file = host
@@ -192,7 +231,7 @@ pub fn net_gaps(t: &NetTools, host: &dyn Host) -> Vec<String> {
         .closure
         .iter()
         .any(|c| t.socat.starts_with(&format!("{}/", c.trim_end_matches('/'))));
-    if !(real_file(&t.socat, host) && under) {
+    if !(real_file(&t.socat, run) && under) {
         out.push(format!(
             "the config's socat {} (the run's entry runs it: it must be a real file under a path of netClosure)",
             t.socat
@@ -240,6 +279,8 @@ pub struct Inputs<'a> {
     /// Clone mode: each clone's pins as `pins.py clone` resolved them (the clone's paths), when the config names the
     /// clone's programs (the look's, and `gitClosure`); `None` otherwise (no same-path-clone, clone mode refused).
     pub clones: Option<&'a [WsPins]>,
+    /// pot phase 2, step 7: the closure image the run starts from (`store = "image"`), or `None` (the host's store).
+    pub closure_image: Option<&'a ImageMode>,
     pub host: &'a dyn Host,
 }
 
@@ -297,6 +338,8 @@ pub struct Plan {
     pub files: Vec<RunFile>,
     /// Host folders `prepare` creates (the state mounts' directories, in pot's state).
     pub host_dirs: Vec<String>,
+    /// The closure image's store paths, which the run sees without a bind (empty with the host's store).
+    pub in_image: BTreeSet<String>,
     /// Every bind's source, the closure's included: `prepare` checks that each exists ([`missing_sources`]).
     pub sources: Vec<String>,
     /// The engine's environment (audit F2): only these of the caller's variables, then `engine_set`.
@@ -370,6 +413,14 @@ pub fn missing_sources(plan: &Plan, rundir: &str, host: &dyn Host) -> Vec<String
 }
 
 impl Plan {
+    /// The run sees F: it is a bind's source or under one, or (the closure image) in a store path the image holds.
+    pub fn sees(&self, f: &str) -> bool {
+        self.sources
+            .iter()
+            .any(|s| f == s || f.starts_with(&format!("{}/", s.trim_end_matches('/'))))
+            || crate::launch::store_path(f).is_some_and(|s| self.in_image.contains(s))
+    }
+
     pub fn argv(&self) -> Vec<String> {
         let mut v = vec![self.program.clone()];
         v.extend(self.opts.iter().flat_map(|o| o.args.iter().cloned()));
@@ -454,6 +505,10 @@ fn gaps(i: &Inputs) -> Vec<String> {
     let p = i.policy;
     let mut out = vec![];
     for g in &p.backend.proved {
+        if i.closure_image.is_some() && g == "closure-store" {
+            out.push("the closure-store guarantee under the closure image (store = \"image\": the run sees the root's whole closure)".into());
+            continue;
+        }
         if !upholds(i.engine, i.net.is_some(), i.look.is_some(), i.clones.is_some(), g) {
             out.push(match g.as_str() {
                 "resource-limits" => {
@@ -530,6 +585,20 @@ fn gaps(i: &Inputs) -> Vec<String> {
             ),
             "status.relay" | "git.fetch" | "nix" => {}
             _ => out.push(format!("the {c} binding")),
+        }
+    }
+    if let Some(img) = i.closure_image {
+        if p.bindings.iter().any(|b| b.capability == "nix") {
+            out.push("the nix binding under the closure image (the host has no store to bind)".into());
+        }
+        match i.engine {
+            Engine::Podman if img.image_store.is_none() => out.push(
+                "the closure image under podman: the backend's --config names no imageStore (the store the image was loaded into)".into(),
+            ),
+            Engine::Docker if i.image == DOCKER_IMAGE => out.push(
+                "the closure image under docker: the backend's --config names no image (the name docker load gave it)".into(),
+            ),
+            _ => {}
         }
     }
     if p.bindings.iter().any(|b| b.capability == "nix") && p.proves("closure-store") {
@@ -1039,7 +1108,10 @@ pub fn render(i: &Inputs) -> Result<Plan, Vec<String>> {
         for (n, mode) in own {
             files.push(RunFile::File {
                 name: format!("bin/{n}"),
-                text: format!("#!/bin/sh\nexec {} -I -S {} {mode} \"$@\"\n", t.python, t.shim),
+                text: format!(
+                    "#!/bin/sh\nexec {} -I -S {} {mode} \"$@\"\n",
+                    t.run_python, t.shim
+                ),
                 mode: 0o555,
             });
         }
@@ -1074,7 +1146,10 @@ pub fn render(i: &Inputs) -> Result<Plan, Vec<String>> {
     }
 
     // the closure: each store path read-only (closure-store), or the whole store read-only (also with nix, bwrap's)
-    let closure: Vec<String> = if p.proves("closure-store") && !has_cap("nix") {
+    let closure: Vec<String> = if i.closure_image.is_some() {
+        // the image holds every store path the run sees: none is bound
+        vec![]
+    } else if p.proves("closure-store") && !has_cap("nix") {
         let net_closure = net_tools.map(|t| t.closure.as_slice()).unwrap_or_default();
         let shim_closure = shims.map(|t| t.closure.as_slice()).unwrap_or_default();
         let set: BTreeSet<&String> = l
@@ -1139,6 +1214,17 @@ pub fn render(i: &Inputs) -> Result<Plan, Vec<String>> {
         m.bind(&rd("binds.txt"), &format!("{run}/binds.txt"), READ, true);
     }
     let mut mounts: Vec<(String, Mount)> = m.by_dest.into_iter().map(|(d, (_, mt))| (d, mt)).collect();
+    // the closure image: a bind's source in the store is the host's copy of it (an exported root's store/)
+    if let Some(img) = i.closure_image {
+        for (_, mt) in &mut mounts {
+            if let Mount::Bind { src, .. } = mt {
+                *src = host_copy(src, img);
+            }
+        }
+        for (_, src) in &mut checks {
+            *src = host_copy(src, img);
+        }
+    }
     // every workspace path still bound onto itself, by kind, for prepare to record and run to check again
     let pins: Vec<(String, Kind)> = mounts
         .iter()
@@ -1297,14 +1383,26 @@ pub fn render(i: &Inputs) -> Result<Plan, Vec<String>> {
             vec![("DOCKER_CONFIG".to_string(), rd("dockercfg"))]
         }
     };
-    let root = match i.engine {
-        Engine::Podman => {
+    let root = match (i.engine, i.closure_image) {
+        // the closure image, never pulled; podman finds it in the store it was loaded into, an additional image
+        // store of the run's own store
+        (Engine::Podman, Some(img)) => {
+            opts.push(o(&["--pull", "never"]));
+            if let Some(store) = &img.image_store {
+                opts[0].args.extend([
+                    "--storage-opt".to_string(),
+                    format!("additionalimagestore={store}"),
+                ]);
+            }
+            vec![img.hex().to_string()]
+        }
+        (Engine::Docker, _) => vec![i.image.to_string()],
+        (Engine::Podman, None) => {
             files.push(RunFile::Dir {
                 name: "rootfs".into(),
             });
             vec!["--rootfs".to_string(), format!("{}:O", rd("rootfs"))]
         }
-        Engine::Docker => vec![i.image.to_string()],
     };
     // podman can't take -w with --rootfs (the spike): coreutils env changes directory, then execs the command
     let mut entry = vec![];
@@ -1374,6 +1472,7 @@ pub fn render(i: &Inputs) -> Result<Plan, Vec<String>> {
     }
     entry.extend(l.argv.iter().cloned());
     Ok(Plan {
+        in_image: i.closure_image.map(|img| img.paths.clone()).unwrap_or_default(),
         program: i.program.to_string(),
         opts,
         root,
@@ -1524,20 +1623,22 @@ fn broker_argv(t: &BrokerTools, p: &Policy, l: &Launch, denials: &str) -> Vec<St
 /// The broker's and the shims' programs: python and broker.py run on the host (files); the shims run python and
 /// shim.py in the run, so each, and its real path, must be a file under a path the run binds (shimClosure's, with
 /// closure-store). Not `--print`, which reads no host file.
-pub fn broker_gaps(t: &BrokerTools, plan: &Plan, host: &dyn Host) -> Vec<String> {
-    let bound = |f: &str| {
-        plan.sources
-            .iter()
-            .any(|s| f == s || f.starts_with(&format!("{}/", s.trim_end_matches('/'))))
-    };
+/// HOST is the host's file system, where the broker runs; RUN the run's (the host's too, but under the closure image).
+pub fn broker_gaps(t: &BrokerTools, plan: &Plan, host: &dyn Host, run: &dyn Host) -> Vec<String> {
+    let bound = |f: &str| plan.sees(f);
     let mut out = vec![];
     let file = |f: &str| {
         host.realpath(f)
             .is_some_and(|r| host.lexists(&r) && !host.is_real_dir(&r))
     };
-    for (what, f) in [("python", &t.python), ("shim", &t.shim)] {
-        let real = host.realpath(f);
-        let ok = bound(f) && real.as_deref().is_some_and(|r| real_file(r, host) && bound(r));
+    let py = if t.run_python == t.python {
+        "python"
+    } else {
+        "runPython"
+    };
+    for (what, f) in [(py, &t.run_python), ("shim", &t.shim)] {
+        let real = run.realpath(f);
+        let ok = bound(f) && real.as_deref().is_some_and(|r| real_file(r, run) && bound(r));
         if !ok {
             out.push(format!(
                 "the config's {what} {f} (the run's shims run it: it and its real path must be files under a path the run binds, such as shimClosure's)"
@@ -1913,6 +2014,7 @@ mod tests {
             broker: Some(&broker_tools()),
             nix_socat: Some("/nix/store/s-socat/bin/socat"),
             clones: None,
+            closure_image: None,
             host,
         })
     }
@@ -2879,25 +2981,25 @@ mod tests {
         );
         let mut host = nothing();
         host.files = vec![py, px, so];
-        assert_eq!(net_gaps(&t, &host), Vec::<String>::new());
+        assert_eq!(net_gaps(&t, &host, &host), Vec::<String>::new());
         let gap = |s: &str| {
             format!(
                 "the config's socat {s} (the run's entry runs it: it must be a real file under a path of netClosure)"
             )
         };
         host.links = vec![(so, "/opt/socat")];
-        assert_eq!(net_gaps(&t, &host), [gap(so)]);
+        assert_eq!(net_gaps(&t, &host, &host), [gap(so)]);
         host.links = vec![];
         let mut out = t.clone();
         out.socat = "/opt/socat".into();
         host.files.push("/opt/socat");
-        assert_eq!(net_gaps(&out, &host), [gap("/opt/socat")]);
+        assert_eq!(net_gaps(&out, &host, &host), [gap("/opt/socat")]);
         let mut none = t.clone();
         none.closure = vec![];
-        assert_eq!(net_gaps(&none, &host), [gap(so)]);
+        assert_eq!(net_gaps(&none, &host, &host), [gap(so)]);
         host.files = vec![so];
         assert_eq!(
-            net_gaps(&t, &host),
+            net_gaps(&t, &host, &host),
             [
                 format!("the config's python {py} (the network's proxy runs it: it must be a file)"),
                 format!("the config's proxy {px} (the network's proxy runs it: it must be a file)")
@@ -3430,6 +3532,7 @@ mod tests {
                 broker: None,
                 nix_socat: None,
                 clones: None,
+                closure_image: None,
                 host: &notes_host(),
             })
         };
@@ -3521,6 +3624,7 @@ mod tests {
             python: "/nix/store/p-python/bin/python3".into(),
             broker: "/nix/store/q-pot/broker.py".into(),
             shim: "/nix/store/q-pot/shim.py".into(),
+            run_python: "/nix/store/p-python/bin/python3".into(),
             closure: vec!["/nix/store/p-python".into(), "/nix/store/q-pot".into()],
         }
     }
@@ -3578,6 +3682,7 @@ mod tests {
             broker: Some(&broker_tools()),
             nix_socat: Some("/nix/store/s-socat/bin/socat"),
             clones: None,
+            closure_image: None,
             host: &nothing(),
         })
     }
@@ -3788,6 +3893,7 @@ mod tests {
             broker: None,
             nix_socat: None,
             clones: None,
+            closure_image: None,
             host: &nothing(),
         })
         .unwrap_err();
@@ -3814,12 +3920,12 @@ mod tests {
             "/nix/store/q-pot/broker.py",
             "/nix/store/q-pot/shim.py",
         ];
-        assert_eq!(broker_gaps(&t, &plan, &host), Vec::<String>::new());
+        assert_eq!(broker_gaps(&t, &plan, &host, &host), Vec::<String>::new());
         let mut out = t.clone();
         out.shim = "/opt/shim.py".into();
         host.files.push("/opt/shim.py");
         assert_eq!(
-            broker_gaps(&out, &plan, &host),
+            broker_gaps(&out, &plan, &host, &host),
             [
                 "the config's shim /opt/shim.py (the run's shims run it: it and its real path must be files under a path the run binds, such as shimClosure's)"
             ]
@@ -3827,7 +3933,7 @@ mod tests {
         host.links = vec![("/nix/store/p-python/bin/python3", "/opt/python3")];
         host.files.push("/opt/python3");
         assert_eq!(
-            broker_gaps(&t, &plan, &host),
+            broker_gaps(&t, &plan, &host, &host),
             [
                 "the config's python /nix/store/p-python/bin/python3 (the run's shims run it: it and its real path must be files under a path the run binds, such as shimClosure's)"
             ]
@@ -3835,7 +3941,7 @@ mod tests {
         let mut host = nothing();
         host.files = vec!["/nix/store/p-python/bin/python3", "/nix/store/q-pot/shim.py"];
         assert_eq!(
-            broker_gaps(&t, &plan, &host),
+            broker_gaps(&t, &plan, &host, &host),
             [
                 "the config's broker /nix/store/q-pot/broker.py (the broker runs it on the host: it must be a file)"
             ]
@@ -3944,6 +4050,7 @@ mod tests {
             broker: None,
             nix_socat: None,
             clones: None,
+            closure_image: None,
             host: &nothing(),
         })
         .unwrap_err();
@@ -4033,6 +4140,7 @@ mod tests {
             broker: None,
             nix_socat: None,
             clones,
+            closure_image: None,
             host: &nothing(),
         })
     }
@@ -4095,6 +4203,174 @@ mod tests {
         assert_eq!(
             go_clone(&p, &l, Engine::Podman, Some(&cps)).unwrap_err(),
             ["clone mode at the clone's own path (the policy does not prove same-path-clone)"]
+        );
+    }
+
+    /// pot phase 2, step 7: the closure image a test names (its store paths the fixtures' and the network's).
+    fn image(store: Option<&str>) -> ImageMode {
+        ImageMode {
+            id: format!("sha256:{}", "ab".repeat(32)),
+            layers: vec![format!("sha256:{}", "cd".repeat(32))],
+            paths: [
+                "b-bash",
+                "c-coreutils",
+                "n-cacert",
+                "t-ncurses",
+                "z-tzdata",
+                "s-socat",
+                "p-python",
+                "q-pot",
+            ]
+            .iter()
+            .map(|n| format!("/nix/store/{n}"))
+            .collect(),
+            image_store: store.map(String::from),
+            host_store: Some("/e/store".into()),
+        }
+    }
+
+    fn go_image(
+        p: &Policy,
+        l: &Launch,
+        engine: Engine,
+        img: &ImageMode,
+        docker_image: &str,
+    ) -> Result<Plan, Vec<String>> {
+        let paths = paths();
+        render(&Inputs {
+            policy: p,
+            launch: l,
+            paths: &paths,
+            engine,
+            program: engine.name(),
+            image: docker_image,
+            rundir: "/r",
+            base_closure: &["/nix/store/b-bash".to_string()],
+            net: None,
+            look: Some(&look_tools()),
+            broker: Some(&broker_tools()),
+            nix_socat: None,
+            clones: None,
+            closure_image: Some(img),
+            host: &existing(vec!["/w", "/w/.git"]),
+        })
+    }
+
+    fn without_closure_store() -> (Policy, Launch) {
+        let (mut p, l) = run_dir("read-only");
+        p.backend.proved.retain(|g| g != "closure-store");
+        (p, l)
+    }
+
+    #[test]
+    fn the_closure_image_is_the_runs_root_and_no_store_path_is_bound() {
+        let (p, l) = without_closure_store();
+        let img = image(Some("/img"));
+        let plan = go_image(&p, &l, Engine::Podman, &img, DOCKER_IMAGE).unwrap();
+        // podman runs the image by its ID, from the store it was loaded into, never pulled
+        assert_eq!(plan.root, ["ab".repeat(32)]);
+        assert!(has(&plan, "--pull never"));
+        let globals = lines(&plan)[0].clone();
+        assert!(
+            globals.ends_with("--storage-opt additionalimagestore=/img"),
+            "{globals}"
+        );
+        assert!(plan.opts.iter().all(|o| !o.closure));
+        assert!(!lines(&plan).iter().any(|x| x.contains("--rootfs")));
+        assert!(
+            !plan
+                .files
+                .iter()
+                .any(|f| matches!(f, RunFile::Dir { name } if name == "rootfs"))
+        );
+        // a store file bound from the host is the export's copy of it; nothing else of the store is bound
+        assert!(
+            has(&plan, "--volume /e/store/b-bash/bin/sh:/bin/sh:ro"),
+            "{:#?}",
+            lines(&plan)
+        );
+        assert!(has(
+            &plan,
+            "--volume /e/store/c-coreutils/bin/env:/usr/bin/env:ro"
+        ));
+        assert!(
+            !lines(&plan).iter().any(|x| x.contains("--volume /nix/store")),
+            "{:#?}",
+            lines(&plan)
+        );
+        assert!(plan.sources.iter().all(|s| !s.starts_with("/nix/store/")));
+        // the run sees the image's store paths: the shell is checked against them, not the host's
+        assert!(plan.sees("/nix/store/b-bash/bin/bash"));
+        assert!(!plan.sees("/nix/store/x-other/bin/x"));
+        let run = ImageHost {
+            image: &img,
+            host: &nothing(),
+        };
+        assert_eq!(
+            program_gaps(&plan, "/nix/store/b-bash/bin/bash", &run),
+            Vec::<String>::new()
+        );
+        let gaps = program_gaps(&plan, "/nix/store/x-bash/bin/bash", &run);
+        assert!(
+            gaps.len() == 1 && gaps[0].contains("/nix/store/x-bash/bin/bash"),
+            "{gaps:?}"
+        );
+        // docker runs it by the name docker load gave it
+        let mut p = p;
+        p.backend.proved.retain(|g| g != "resource-limits");
+        let plan = go_image(&p, &l, Engine::Docker, &img, "pot-root-x:1").unwrap();
+        assert_eq!(plan.root, ["pot-root-x:1"]);
+        assert!(has(&plan, "--pull never"));
+        assert!(
+            !lines(&plan).iter().any(|x| x.contains("source=/nix/store")),
+            "{:#?}",
+            lines(&plan)
+        );
+    }
+
+    #[test]
+    fn the_closure_image_never_claims_closure_store_or_binds_nix() {
+        let (p, l) = run_dir("read-only");
+        assert!(p.proves("closure-store"));
+        let img = image(Some("/img"));
+        let gaps = go_image(&p, &l, Engine::Podman, &img, DOCKER_IMAGE).unwrap_err();
+        assert!(
+            gaps.iter()
+                .any(|g| g.contains("closure-store guarantee under the closure image")),
+            "{gaps:?}"
+        );
+        let (p, l) = without_closure_store();
+        let gaps = go_image(&p, &l, Engine::Podman, &image(None), DOCKER_IMAGE).unwrap_err();
+        assert!(gaps.iter().any(|g| g.contains("names no imageStore")), "{gaps:?}");
+        let gaps = go_image(&p, &l, Engine::Docker, &img, DOCKER_IMAGE).unwrap_err();
+        assert!(gaps.iter().any(|g| g.contains("names no image")), "{gaps:?}");
+    }
+
+    #[test]
+    fn under_the_closure_image_the_shims_run_the_images_python_and_the_broker_the_hosts() {
+        let mut t = broker_tools();
+        t.python = "/usr/bin/python3".into();
+        t.broker = "/opt/pot/lib/pot/broker.py".into();
+        let img = image(Some("/img"));
+        let (p, l) = without_closure_store();
+        let plan = go_image(&p, &l, Engine::Podman, &img, DOCKER_IMAGE).unwrap();
+        let host = Fake {
+            dirs: vec![],
+            files: vec!["/usr/bin/python3", "/opt/pot/lib/pot/broker.py"],
+            socks: vec![],
+            links: vec![],
+        };
+        let run = ImageHost {
+            image: &img,
+            host: &host,
+        };
+        assert_eq!(broker_gaps(&t, &plan, &host, &run), Vec::<String>::new());
+        // a shim's python the image does not hold is refused
+        t.run_python = "/nix/store/y-python/bin/python3".into();
+        let gaps = broker_gaps(&t, &plan, &host, &run);
+        assert!(
+            gaps.len() == 1 && gaps[0].contains("runPython /nix/store/y-python"),
+            "{gaps:?}"
         );
     }
 }

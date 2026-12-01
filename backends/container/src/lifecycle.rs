@@ -122,11 +122,17 @@ pub fn image_gaps(inspect: &serde_json::Value) -> Vec<String> {
     if inspect["RootFS"]["Layers"] != serde_json::json!([EMPTY_LAYER]) {
         gaps.push("a layer that is not the one empty layer".to_string());
     }
+    gaps.extend(config_gaps(inspect));
+    gaps
+}
+
+/// An image's configuration that adds to a run (`image inspect`'s `Config`): each field of [`IMAGE_EMPTY`] that is not
+/// empty, null or unset.
+fn config_gaps(inspect: &serde_json::Value) -> Vec<String> {
     let Some(config) = inspect["Config"].as_object() else {
-        gaps.push("no Config".into());
-        return gaps;
+        return vec!["no Config".into()];
     };
-    let mut bad: Vec<&String> = config
+    let mut bad: Vec<String> = config
         .iter()
         .filter(|(k, v)| {
             IMAGE_EMPTY.contains(&k.as_str())
@@ -136,10 +142,35 @@ pub fn image_gaps(inspect: &serde_json::Value) -> Vec<String> {
                     || v.as_object().is_some_and(serde_json::Map::is_empty)
                     || v.as_bool() == Some(false))
         })
-        .map(|(k, _)| k)
+        .map(|(k, _)| k.clone())
         .collect();
     bad.sort();
-    gaps.extend(bad.into_iter().cloned());
+    bad
+}
+
+/// pot phase 2, step 7: what `image inspect` shows that is not the root's closure image as it was pinned: other layers
+/// (`RootFS.Layers`, the same in every store), a configuration that adds to the run, or (podman, and docker's classic
+/// store, which report the config's digest as the ID) another ID. docker's containerd store reports the manifest's
+/// digest instead, so under docker an ID that differs is let pass when the layers and the empty configuration hold.
+pub fn closure_image_gaps(
+    inspect: &serde_json::Value,
+    id: &str,
+    layers: &[String],
+    podman: bool,
+) -> Vec<String> {
+    let mut gaps = vec![];
+    let have = inspect["Id"].as_str().unwrap_or_default();
+    let hex = |s: &str| s.trim_start_matches("sha256:").to_string();
+    if podman && hex(have) != hex(id) {
+        gaps.push(format!("the ID {have} (pinned: {id})"));
+    }
+    if inspect["RootFS"]["Layers"] != serde_json::json!(layers) {
+        gaps.push("layers that are not the pinned ones".into());
+    }
+    // an image with no configuration may show none at all
+    if !inspect["Config"].is_null() {
+        gaps.extend(config_gaps(inspect));
+    }
     gaps
 }
 
@@ -657,6 +688,29 @@ mod tests {
                 &serde_json::json!(false),
                 &serde_json::json!("after")
             )
+        );
+    }
+
+    #[test]
+    fn only_the_pinned_closure_image_with_no_configuration_is_the_roots() {
+        let id = format!("sha256:{}", "ab".repeat(32));
+        let layers = vec!["sha256:1".to_string(), "sha256:2".to_string()];
+        let ok = serde_json::json!({ "Id": "ab".repeat(32), "RootFS": { "Layers": ["sha256:1", "sha256:2"] }, "Config": {} });
+        assert!(closure_image_gaps(&ok, &id, &layers, true).is_empty());
+        let docker_classic = serde_json::json!({ "Id": id, "RootFS": { "Layers": ["sha256:1", "sha256:2"] }, "Config": { "Env": null } });
+        assert!(closure_image_gaps(&docker_classic, &id, &layers, false).is_empty());
+        // containerd's store: the manifest's digest as the ID, let pass under docker only
+        let containerd =
+            serde_json::json!({ "Id": "sha256:ffff", "RootFS": { "Layers": ["sha256:1", "sha256:2"] } });
+        assert!(closure_image_gaps(&containerd, &id, &layers, false).is_empty());
+        assert_eq!(
+            closure_image_gaps(&containerd, &id, &layers, true),
+            [format!("the ID sha256:ffff (pinned: {id})")]
+        );
+        let other = serde_json::json!({ "Id": id, "RootFS": { "Layers": ["sha256:1"] }, "Config": { "Env": ["LD_PRELOAD=/x"], "Entrypoint": ["/x"] } });
+        assert_eq!(
+            closure_image_gaps(&other, &id, &layers, false),
+            ["layers that are not the pinned ones", "Entrypoint", "Env"]
         );
     }
 }
