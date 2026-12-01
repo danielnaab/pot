@@ -137,10 +137,10 @@
    "mode": "clone",
    "command": {
     "name": "claude",
-    "kit": "root:claude-code@flexion",
-    "instance": "flexion",
+    "kit": "root:claude-code@work",
+    "instance": "work",
     "typed": [
-     "claude@flexion",
+     "claude@work",
      "-p",
      "migrate tasks to schema v3"
     ]
@@ -152,9 +152,9 @@
    ],
    "workspace": [
     {
-     "id": "repo:platform-vm:2222/daniel/flexion-assistant",
-     "path": "/home/daniel/src/flexion-assistant",
-     "name": "flexion-assistant"
+     "id": "repo:platform-vm:2222/daniel/notes",
+     "path": "/home/daniel/src/notes",
+     "name": "notes"
     }
    ],
    "invoker": "person",
