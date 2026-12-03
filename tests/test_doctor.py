@@ -144,6 +144,28 @@ class DoctorJson(unittest.TestCase):
         self.assertEqual((g["present"], g["parses"], g["marked"], rc), (True, False, True, 1))
         self.assertIn("does not parse", g["text"])
 
+    def test_agent_binding_depends_on_the_shell(self):
+        # the pot review's finding 16: a git.fetch binding whose key is the ssh agent reads SSH_AUTH_SOCK, a variable
+        # of the shell pot doctor runs in. Unset there, its row is a note naming the binding, not a mark: ok stays true.
+        del self.root["bindings"]["credential"]["api.missing.example"]
+        self.root["bindings"]["git.fetch"] = {"ssh://git@forge.example/*": {"broker": "git", "key": {"agent": True}}}
+        Env(self, SSH_AUTH_SOCK=None)
+        rc, out = self.doctor(True)
+        d = json.loads(out)
+        b = {x["selector"]: x for x in d["bindings"]}["ssh://git@forge.example/*"]
+        self.assertEqual((b["capability"], b["file"], b["fix"], b["marked"]), ("git.fetch", None, None, False))
+        self.assertIn("SSH_AUTH_SOCK unset in this shell", b["text"])
+        self.assertEqual((d["ok"], rc), (True, 0))
+        rc, text = self.doctor(False)
+        line = next(x for x in text.splitlines() if "git.fetch" in x)
+        self.assertFalse(line.lstrip().startswith("!"))
+        self.assertIn("git.fetch ssh://git@forge.example/*: ssh agent (SSH_AUTH_SOCK unset in this shell", line)
+        self.assertEqual(rc, 0)
+        # set, the row says so
+        Env(self, SSH_AUTH_SOCK=os.path.join(self.home, "agent.sock"))
+        b = {x["selector"]: x for x in json.loads(self.doctor(True)[1])["bindings"]}["ssh://git@forge.example/*"]
+        self.assertEqual((b["marked"], "SSH_AUTH_SOCK set" in b["text"]), (False, True))
+
     def test_flag(self):
         self.assertEqual(pot.parse(["doctor", "--json"], self.root)[2].get("json"), True)
 

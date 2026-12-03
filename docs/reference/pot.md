@@ -1758,7 +1758,7 @@ bindings   credential api.anthropic.com kit=claude-code@flexion: file ~/.config/
          ! credential api.anthropic.com kit=claude-code@personal: file ~/.config/pot/claude-token-personal is missing: claude setup-token, saved with mode 600
            credential bedrock-runtime.us-east-2.amazonaws.com kit=claude-code@flexion-bedrock: env (ai use flexion-bedrock)
            credential llm.cloud.flexion.us kit=claude-code@flexion-gateway: file ~/.config/flexion-gateway/key (present, 0600)
-         ! git.fetch ssh://forgejo@platform-vm:2222/*: ssh agent (SSH_AUTH_SOCK unset: fetches fail)
+           git.fetch ssh://forgejo@platform-vm:2222/*: ssh agent (SSH_AUTH_SOCK unset in this shell: a run started here can't fetch; one from a shell with an ssh agent can)
            mcp sessions: env from file ~/.config/pot/metamcp.env (present, 0600)
            nix *: daemon-untrusted (nix on PATH)
            status.relay *: workmux on PATH; this shell is not in tmux
@@ -1796,7 +1796,9 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   for a binding per kit instance, `*` for one that covers all), and its file by path and mode, never its contents. A key file that group or others can read is
   marked `!` (`chmod 600 it`). A missing one is marked with its fix: the binding's `refresh` command, such as
   `… is missing: claude setup-token, saved with mode 600` (the default root and `pot init` set it), else
-  `… is missing: create it, with mode 600`. An unset `SSH_AUTH_SOCK` for `git.fetch` is marked too.
+  `… is missing: create it, with mode 600`. A `git.fetch` binding whose key is the ssh agent reads `SSH_AUTH_SOCK`, a
+  variable of the shell doctor runs in, not of the host: unset there (an agent's shell often has no agent), its row is a
+  note naming the binding, `… ssh agent (SSH_AUTH_SOCK unset in this shell: …)`, not a mark, so doctor stays ok.
 - `instances`: each agent kit's instances, and which one this shell's variables select; `none (no kit of this root
   has instances)`.
 - `workspace` appears only inside a repository (it builds the repo kit, cached): its name and identity, its repo

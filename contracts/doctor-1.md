@@ -38,7 +38,7 @@ fields.
 | `runsUnder` | `{ backend, why, context }`: the backend `pot CMD` runs under in the default context, and why; `null` when it selects none the root offers |
 | `resources` | `{ scope, limits, text, marked }`: whether user systemd's scope works, and what runs without a terminal get (`MemoryMax=… TasksMax=…`), or `limits: null` |
 | `grants` | `{ path, present, parses, kits, machineKits, tracked, text, marked }`: the grants file; `parses`, `kits` and `machineKits` are `null` when it is missing; `tracked` is `{ repo, committed }` when a git repository holds it |
-| `bindings` | the root's bindings, `{ capability, selector, via, file, present, mode, fix, text, marked }`: a file by its absolute path, its presence and its mode (`"0600"`), never its contents; `fix` is what makes a marked one right (its `refresh` command, `chmod 600 PATH`) |
+| `bindings` | the root's bindings, `{ capability, selector, via, file, present, mode, fix, text, marked }`: a file by its absolute path, its presence and its mode (`"0600"`), never its contents; `fix` is what makes a marked one right (its `refresh` command, `chmod 600 PATH`). A binding whose source is a variable of the shell doctor runs in, not of the host (`git.fetch`'s ssh agent, `SSH_AUTH_SOCK`), is never marked: unset there, its `text` is a note naming the binding, and `ok` stays `true` |
 | `instances` | `{ kit, instances, default, selects }` for each agent kit with instances; `selects` is the instance this shell's variables select (`null` for none, or a tie) |
 | `workspace` | the repository around the current directory, `{ path, name, id, repoKit, scions, text, marked }` (`repoKit` its flake directory, `.` for the top, or `null`; `scions` `{ name, tag }`, `tag: null` unverified); `null` outside a repository |
 | `state` | `{ path, runs, states, clones, clonesSize, maxSize, keepDays, overMaxSize, text, marked }`: pot's state folder, its runs (`states`: a count per [runs/1](runs-1.md#states) state) and its clones' size (bytes) against `clones.maxSize` |
@@ -60,7 +60,7 @@ pot doctor never exits 125, pot's own refusal of a run.
 ## Fixtures
 
 `on.json` is a host whose pot is on (`programs.pot`'s root, its launcher naming it, a tracked grants file, a
-workspace with submodule kits) and nothing is marked; `off.json` a root whose launcher is missing, with no grants
+workspace with submodule kits) and nothing is marked, though its shell has no ssh agent (the `git.fetch` binding's row a note); `off.json` a root whose launcher is missing, with no grants
 file and a binding file missing (marked). `invalid/` holds documents the schema refuses: one without `ok`, a
 `version` 2, and a binding with its file's contents. pot's tests hold pot to them: `tests/run.sh contracts`
 validates the fixtures, and `tests/run.sh dispatch` validates what `pot doctor --json` really prints, beside the

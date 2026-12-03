@@ -4723,8 +4723,11 @@ def doctor(host, root, rootjson, as_json=False):
                 bj["fix"] = cfg.get("refresh")
                 blines.append((False, f"{name}: {cfg.get('via', '?')}" + (f" ({cfg['refresh']})" if cfg.get("refresh") else ""), bj))
             elif cap == "git.fetch":
-                ok = bool(os.environ.get("SSH_AUTH_SOCK")) or not (cfg.get("key") or {}).get("agent")
-                blines.append((not ok, f"{name}: ssh agent ({'SSH_AUTH_SOCK set' if os.environ.get('SSH_AUTH_SOCK') else 'SSH_AUTH_SOCK unset: fetches fail'})", bj))
+                # SSH_AUTH_SOCK is this shell's, not the host's (an agent's shell often has none): unset, the row is
+                # a note naming the binding, not a mark, so doctor stays ok (the pot review's finding 16)
+                blines.append((False, f"{name}: ssh agent (" + ("SSH_AUTH_SOCK set" if os.environ.get("SSH_AUTH_SOCK") else
+                               "SSH_AUTH_SOCK unset in this shell: a run started here can't fetch; one from a shell with an ssh agent can")
+                               + ")", bj))
             elif cap == "nix":
                 nx = shutil.which("nix")
                 blines.append((not nx, f"{name}: {cfg.get('via')} " + (f"(nix on PATH)" if nx else "(no nix on PATH: runs with nix fail)"), bj))
