@@ -1799,6 +1799,7 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   `… is missing: create it, with mode 600`. A `git.fetch` binding whose key is the ssh agent reads `SSH_AUTH_SOCK`, a
   variable of the shell doctor runs in, not of the host: unset there (an agent's shell often has no agent), its row is a
   note naming the binding, `… ssh agent (SSH_AUTH_SOCK unset in this shell: …)`, not a mark, so doctor stays ok.
+  One whose key is a file says so, `… key file ~/.ssh/KEY (not the ssh agent)`, and makes no `SSH_AUTH_SOCK` claim.
 - `instances`: each agent kit's instances, and which one this shell's variables select; `none (no kit of this root
   has instances)`.
 - `workspace` appears only inside a repository (it builds the repo kit, cached): its name and identity, its repo

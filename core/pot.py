@@ -4723,11 +4723,17 @@ def doctor(host, root, rootjson, as_json=False):
                 bj["fix"] = cfg.get("refresh")
                 blines.append((False, f"{name}: {cfg.get('via', '?')}" + (f" ({cfg['refresh']})" if cfg.get("refresh") else ""), bj))
             elif cap == "git.fetch":
-                # SSH_AUTH_SOCK is this shell's, not the host's (an agent's shell often has none): unset, the row is
-                # a note naming the binding, not a mark, so doctor stays ok (the pot review's finding 16)
-                blines.append((False, f"{name}: ssh agent (" + ("SSH_AUTH_SOCK set" if os.environ.get("SSH_AUTH_SOCK") else
-                               "SSH_AUTH_SOCK unset in this shell: a run started here can't fetch; one from a shell with an ssh agent can")
-                               + ")", bj))
+                # an agent key reads SSH_AUTH_SOCK, this shell's, not the host's (an agent's shell often has none):
+                # unset, the row is a note naming the binding, not a mark, so doctor stays ok (the pot review's
+                # finding 16). Any other key does not use the agent, so the row makes no SSH_AUTH_SOCK claim.
+                key = cfg.get("key") if isinstance(cfg.get("key"), dict) else {}
+                if key.get("agent"):
+                    t = "ssh agent (" + ("SSH_AUTH_SOCK set" if os.environ.get("SSH_AUTH_SOCK") else
+                                         "SSH_AUTH_SOCK unset in this shell: a run started here can't fetch; "
+                                         "one from a shell with an ssh agent can") + ")"
+                else:
+                    t = (f"key file {sp(key['file'])}" if key.get("file") else "ssh") + " (not the ssh agent)"
+                blines.append((False, f"{name}: {t}", bj))
             elif cap == "nix":
                 nx = shutil.which("nix")
                 blines.append((not nx, f"{name}: {cfg.get('via')} " + (f"(nix on PATH)" if nx else "(no nix on PATH: runs with nix fail)"), bj))

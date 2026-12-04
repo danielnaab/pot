@@ -165,6 +165,14 @@ class DoctorJson(unittest.TestCase):
         Env(self, SSH_AUTH_SOCK=os.path.join(self.home, "agent.sock"))
         b = {x["selector"]: x for x in json.loads(self.doctor(True)[1])["bindings"]}["ssh://git@forge.example/*"]
         self.assertEqual((b["marked"], "SSH_AUTH_SOCK set" in b["text"]), (False, True))
+        # a key file, not the agent: SSH_AUTH_SOCK is not its business, set or unset
+        self.root["bindings"]["git.fetch"]["ssh://git@forge.example/*"]["key"] = {"file": "~/.ssh/forge"}
+        for sock in (None, os.path.join(self.home, "agent.sock")):
+            Env(self, SSH_AUTH_SOCK=sock)
+            rc, out = self.doctor(True)
+            b = {x["selector"]: x for x in json.loads(out)["bindings"]}["ssh://git@forge.example/*"]
+            self.assertEqual((b["marked"], rc), (False, 0))
+            self.assertEqual(b["text"], "git.fetch ssh://git@forge.example/*: key file ~/.ssh/forge (not the ssh agent)")
 
     def test_flag(self):
         self.assertEqual(pot.parse(["doctor", "--json"], self.root)[2].get("json"), True)
