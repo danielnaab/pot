@@ -171,6 +171,9 @@ pub struct Config {
     /// the clone's git in (`git` among them); with the look's programs and core's `clonelook.py` and `bwrap.py` beside
     /// `pins`.
     pub git_closure: Option<String>,
+    /// Clone mode under the closure image (`store = "image"`): the git the look's container runs, in the image (an
+    /// exported root's `gitMinimal`); `git` stays the host's, which runs only in pot's own staging repositories.
+    pub run_git: Option<String>,
     /// pot phase 2, step 7 (release.md): where a run's store paths come from: `bind` (the host's store, bound path by
     /// path; the default) or `image` (the root's closure image, for a host without Nix: the run starts from it).
     pub store: Option<String>,
@@ -243,7 +246,10 @@ pub struct LookTools {
 pub struct CloneTools {
     pub look: LookTools,
     pub clonelook: String,
-    /// The lines of `gitClosure`.
+    /// The git the look's container runs: the host's `git` (bound from the store), or under the closure image
+    /// `runGit`, the image's.
+    pub git: String,
+    /// The lines of `gitClosure`, bound into the look's container; none under the closure image (it is the root).
     pub closure: Vec<String>,
 }
 
@@ -314,21 +320,32 @@ impl Config {
 
     /// Clone mode's programs: the look's, git's closure (its file's lines) and core's `clonelook.py`, which runs
     /// bwrap.py's own clone look, both beside `pins`; `None` unless every one is there and `git` is under a path of
-    /// the closure (it runs in the container).
+    /// the closure (it runs in the container). Under the closure image the container starts from the image, so no
+    /// closure is bound: the config names `runGit` instead, a git the image holds.
     pub fn clone_tools(&self) -> Option<CloneTools> {
         let look = self.look_tools()?;
-        let closure = closure_lines(self.git_closure.as_deref(), "git").ok()?;
         let dir = std::path::Path::new(&look.pins).parent()?;
         let file = |f: &std::path::Path| std::fs::metadata(f).is_ok_and(|m| m.is_file());
         let clonelook = dir.join("clonelook.py");
+        if !(file(&clonelook) && file(&dir.join("bwrap.py"))) {
+            return None;
+        }
+        let clonelook = clonelook.to_string_lossy().into_owned();
+        if let Some(img) = self.image_mode().ok()? {
+            let git = self.run_git.clone()?;
+            return img.holds(&git).then(|| CloneTools {
+                clonelook,
+                git,
+                closure: vec![],
+                look,
+            });
+        }
+        let closure = closure_lines(self.git_closure.as_deref(), "git").ok()?;
         let real_git = std::fs::canonicalize(&look.git).ok()?;
         let under = |p: &std::path::Path| closure.iter().any(|c| p.starts_with(c));
-        (file(&clonelook)
-            && file(&dir.join("bwrap.py"))
-            && under(std::path::Path::new(&look.git))
-            && under(&real_git))
-        .then(|| CloneTools {
-            clonelook: clonelook.to_string_lossy().into_owned(),
+        (under(std::path::Path::new(&look.git)) && under(&real_git)).then(|| CloneTools {
+            clonelook,
+            git: look.git.clone(),
             closure,
             look,
         })
@@ -411,5 +428,94 @@ fn closure_lines(file: Option<&str>, what: &str) -> Result<Vec<String>, String> 
             .map(String::from)
             .collect()),
         None => Ok(vec![]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of this test's own, with core's look files (`pins.py`, `clonelook.py`, `bwrap.py`), a python, a git and
+    /// the image's list holding `/nix/store/g-git`.
+    fn look_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("pot-launch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        for f in [
+            "lib/pins.py",
+            "lib/clonelook.py",
+            "lib/bwrap.py",
+            "python3",
+            "git",
+        ] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        std::fs::write(d.join("image-paths"), "/nix/store/g-git\n/nix/store/p-python\n").unwrap();
+        d
+    }
+
+    fn image_config(d: &std::path::Path, run_git: Option<&str>) -> Config {
+        let s = |p: &str| Some(d.join(p).to_string_lossy().into_owned());
+        Config {
+            python: s("python3"),
+            pins: s("lib/pins.py"),
+            git: s("git"),
+            store: Some("image".into()),
+            image_id: Some(format!("sha256:{}", "ab".repeat(32))),
+            image_layers: Some(vec![format!("sha256:{}", "cd".repeat(32))]),
+            image_paths: s("image-paths"),
+            run_git: run_git.map(String::from),
+            ..Config::default()
+        }
+    }
+
+    /// pot phase 2, step 7: clone mode under the closure image. The look's container starts from the image, so it binds
+    /// no git closure and runs `runGit`, which the image must hold; the host's `git` (outside any store) stays the
+    /// look's on the host. Without `runGit`, or with one the image does not hold, clone mode has no programs.
+    #[test]
+    fn under_the_closure_image_the_clones_git_is_the_images() {
+        let d = look_dir("image");
+        let t = image_config(&d, Some("/nix/store/g-git/bin/git"))
+            .clone_tools()
+            .unwrap();
+        assert_eq!(t.git, "/nix/store/g-git/bin/git");
+        assert!(t.closure.is_empty());
+        assert_eq!(t.look.git, d.join("git").to_string_lossy());
+        assert!(t.clonelook.ends_with("/lib/clonelook.py"));
+        assert!(image_config(&d, None).clone_tools().is_none());
+        assert!(
+            image_config(&d, Some("/nix/store/x-git/bin/git"))
+                .clone_tools()
+                .is_none()
+        );
+        assert!(image_config(&d, Some("/usr/bin/git")).clone_tools().is_none());
+        // a gitClosure changes nothing under the image: the host's git is in no store the run sees
+        let mut c = image_config(&d, None);
+        c.git_closure = Some(d.join("image-paths").to_string_lossy().into_owned());
+        assert!(c.clone_tools().is_none());
+        // core's look files are still required
+        std::fs::remove_file(d.join("lib/clonelook.py")).unwrap();
+        assert!(
+            image_config(&d, Some("/nix/store/g-git/bin/git"))
+                .clone_tools()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Without the image, clone mode is as before: the host's git, under a path of `gitClosure`, runs in the container.
+    #[test]
+    fn binding_the_store_the_clones_git_is_the_hosts_under_git_closure() {
+        let d = look_dir("bind");
+        std::fs::write(d.join("closure"), format!("{}\n", d.display())).unwrap();
+        let mut c = image_config(&d, Some("/nix/store/g-git/bin/git"));
+        c.store = None;
+        c.git_closure = Some(d.join("closure").to_string_lossy().into_owned());
+        let t = c.clone_tools().unwrap();
+        assert_eq!(t.git, t.look.git);
+        assert_eq!(t.closure, [d.to_string_lossy().into_owned()]);
+        c.git_closure = None;
+        assert!(c.clone_tools().is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

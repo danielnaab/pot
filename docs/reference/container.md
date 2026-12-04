@@ -55,7 +55,8 @@ and the shim's closure, bound into a run with either binding under `closure-stor
 without `python`, `broker` and `shim`, and refuses unless `python` and `broker` are files and `python` and `shim`, and
 each one's real path, are files under a path the run binds (`render::broker_gaps`). The `nix` binding needs `socat`
 (the relay, on the host), a file. These are bwrap's config names; no contract field is added. Clone mode needs `gitClosure` (bwrap's name: git's closure, bound into the
-container the host's look runs the clone's git in) beside the look's programs ([Clone mode](#clone-mode)).
+container the host's look runs the clone's git in) beside the look's programs ([Clone mode](#clone-mode)); under the
+closure image, `runGit` instead ([The closure image](#the-closure-image)).
 
 **`launch.json`** ([launch.json/1](../../contracts/launch-1.md)) is read leniently, and only these fields:
 
@@ -94,6 +95,9 @@ refused):
   bundle, a kit's fixed files, pot's launcher), each at its path below `/nix/store` (an exported root's `store/`);
 - `runPython`: the python the run's shims run, in the image; `python` (which runs the proxy, the broker and the look)
   is the host's. By default `runPython` is `python`, as before.
+- `runGit`: the git clone mode's look runs in its container, in the image (an exported root's `gitMinimal`); `git`
+  stays the host's, which runs only in pot's own staging repositories. Clone mode needs it under the image, and
+  needs the image to hold it; `gitClosure` is not read.
 
 What changes:
 
@@ -115,8 +119,14 @@ What changes:
   `socat` (under `netClosure`, which defaults to the image's list), `runPython` and `shim` (`render::ImageHost`: a
   store path exists when its store path is in the list, and is its own real path, since the image is pinned). What
   runs on the host (`python`, `proxy`, `broker`, `pins`, `git`, the engine) is checked on the host as before.
-- **Refused:** the `nix` binding (the host has no store to bind), and clone mode, whose look runs git from
-  `gitClosure` binds (an exported root names none).
+- **Clone mode** (`pot dispatch`, 2026-12-03): the run is as binding the store gives it (the clone at the
+  workspace's original path, `same-path-clone`), from the image. The host's look runs each of the clone's git
+  commands in a container of its own started from the same pinned image, checked the same way before its engine
+  starts (podman by ID beside `imageStore`, docker by `image`, `--pull never`), with no store path bound, running
+  `runGit`; everything else about that container is as below ([Clone mode](#clone-mode)). That container, like the
+  run, sees the root's whole closure (read-only, no network) where binding the store it sees only git's: the
+  closure-store decision above, not a new one.
+- **Refused:** the `nix` binding (the host has no store to bind).
 
 ## Probe
 
@@ -653,7 +663,8 @@ A dispatch clone (`pot dispatch`, design §9) as bubblewrap carries it out (`pre
 
 - **Same path.** The clone (in pot's state) is bound writable at the workspace's original path, so the backend proves
   `same-path-clone` (`probe`, when the config names the look's programs, `python`, `pins` and `git`, and `gitClosure`, a
-  file of store paths holding `git`'s real file, and core's `clonelook.py` and `bwrap.py` are beside `pins`). Without
+  file of store paths holding `git`'s real file, or under the closure image `runGit`, a git the image holds, and core's
+  `clonelook.py` and `bwrap.py` are beside `pins`). Without
   them `probe` does not prove it and `prepare` refuses clone mode, named; a policy whose backend did not prove it (a
   clone at its own path, Seatbelt's way) is refused too: this backend never runs a clone where the run's paths would
   not be the repository's.
@@ -673,7 +684,7 @@ A dispatch clone (`pot dispatch`, design §9) as bubblewrap carries it out (`pre
   by host git in the clone: each of those git commands runs in a container of its own, by this binary's hidden `git`
   verb (`pot-container --config CONFIG git RUNDIR CLONE CWD -- ARGS`), where bubblewrap runs bwrap and Seatbelt
   sandbox-exec. That container has the clone read-only at `/clone` (one of the policy's clones, its own real path),
-  `gitClosure` read-only, `--network none`, no capability, an empty read-only root with its own `/tmp` as `HOME`, and
+  `gitClosure` read-only (under the closure image: the image as its root, and `runGit`), `--network none`, no capability, an empty read-only root with its own `/tmp` as `HOME`, and
   runs `GIT -C CWD -c safe.directory=* -c core.hooksPath=/dev/null -c core.fsmonitor=false ARGS` with
   `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`. Its engine state is a folder of its own under
   `RUNDIR/gitlook/`, removed with the container (and waited for) before git's status goes back; the next look and
@@ -786,8 +797,7 @@ write runs only.
 ## What's next
 
 1. The conformance review with executed evidence per guarantee, siblings and clones included (plan step 4).
-2. Clone mode under the closure image ([The closure image](#the-closure-image)).
-3. pot choosing the backend from a root, probing it for every run.
+2. pot choosing the backend from a root, probing it for every run.
 
 ## Sources
 

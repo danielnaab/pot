@@ -5400,6 +5400,231 @@ fn docker_a_clone_runs_at_the_original_path_and_its_commits_are_staged_in_a_cont
     clone_case("docker");
 }
 
+/// pot phase 2, step 7: a closure image of git's closure for a clone test, as a root's would hold it (its store paths and
+/// `/pot/store-paths`, no configuration), imported under ENGINE: into a store of its own under podman (an additional
+/// image store of the look's), by a name of its own under docker. Returns (the image's ID, its layers, the name, the
+/// store), or `None` where nix-store is not.
+fn git_image(
+    engine: &str,
+    program: &str,
+    dir: &Path,
+    git: &Path,
+) -> Option<(String, Vec<String>, String, PathBuf)> {
+    let closure = String::from_utf8(closure_of(&[git])).unwrap();
+    if closure.trim().is_empty() {
+        return None;
+    }
+    let paths = dir.join("image-paths");
+    fs::write(&paths, &closure).unwrap();
+    fs::create_dir_all(dir.join("top/pot")).unwrap();
+    fs::copy(&paths, dir.join("top/pot/store-paths")).unwrap();
+    let tar = dir.join("image.tar");
+    let mut c = Command::new("tar");
+    c.args(["--owner=0", "--group=0", "--numeric-owner", "--mode=u+w", "-cf"])
+        .arg(&tar)
+        .arg("-C")
+        .arg(dir.join("top"))
+        .arg("pot")
+        .arg("-C")
+        .arg("/");
+    c.args(closure.lines().map(|l| l.trim_start_matches('/')));
+    ok(&c.output().unwrap());
+    let store = dir.join("store");
+    let name = format!("localhost/pot-test-clone-image-{}:1", std::process::id());
+    let globals = |c: &mut Command| {
+        if engine == "podman" {
+            c.arg("--root")
+                .arg(&store)
+                .arg("--runroot")
+                .arg(dir.join("runroot"));
+        }
+    };
+    let mut c = Command::new(program);
+    globals(&mut c);
+    c.arg("import");
+    if engine == "podman" {
+        // podman's import reads a signature policy; this test's own accepts the local tarball
+        let policy = dir.join("policy.json");
+        fs::write(&policy, r#"{"default":[{"type":"insecureAcceptAnything"}]}"#).unwrap();
+        c.arg("--signature-policy").arg(policy);
+    }
+    ok(&c.arg(&tar).arg(&name).output().unwrap());
+    let mut c = Command::new(program);
+    globals(&mut c);
+    let out = c
+        .args(["image", "inspect", "--format", "{{json .}}", &name])
+        .output()
+        .unwrap();
+    ok(&out);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = v["Id"].as_str().unwrap().to_string();
+    let id = if id.starts_with("sha256:") {
+        id
+    } else {
+        format!("sha256:{id}")
+    };
+    let layers = v["RootFS"]["Layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap().to_string())
+        .collect();
+    Some((id, layers, name, store))
+}
+
+/// Removes what [`git_image`] made: docker's image by its name; podman's store (the layers' files are the caller's,
+/// and writable), through podman's user namespace when that fails.
+fn drop_git_image(engine: &str, program: &str, dir: &Path, name: &str) {
+    if engine == "docker" {
+        let _ = Command::new(program).args(["rmi", name]).output();
+    }
+    if dir.exists() && fs::remove_dir_all(dir).is_err() {
+        let _ = Command::new(program)
+            .arg("--root")
+            .arg(dir.join("store"))
+            .arg("--runroot")
+            .arg(dir.join("runroot"))
+            .args(["unshare", "rm", "-rf"])
+            .arg(dir)
+            .output();
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// pot phase 2, step 7: clone mode's look under the closure image (`store = "image"`), under ENGINE. After a clone run,
+/// `after` stages the clone's commits through upload-pack in a container started from the pinned image itself (podman
+/// by its ID beside the store it was loaded into, docker by its name), running the image's git (`runGit`), with no
+/// `gitClosure` and no store path bound; the event is the one binding the store gives. An image that is not the pinned
+/// one is refused before the engine starts, and the look then says `fetch_failed`, never "no commits".
+#[allow(clippy::too_many_lines)] // the run, the look from the image, and the refusals
+fn clone_image_case(engine: &str) {
+    let Some(program) = engine_program(engine) else {
+        return;
+    };
+    let Some((top, run, _ws, clone)) = clone_world(&format!("{engine}-clone-image"), engine, &program) else {
+        return;
+    };
+    let g = gitbin();
+    set_script(
+        &run,
+        &format!(
+            "echo new > new.txt && {g} add new.txt && {g} -c user.name=t -c user.email=t@e commit -qm in-clone && echo committed\n"
+        ),
+        &[],
+    );
+    prepare(&top, &run);
+    let out = verb(&top, &run, "run").stdin(Stdio::null()).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bound = after_event(&top, &run);
+    assert_eq!(bound["commits"].as_array().map(Vec::len), Some(1), "{bound}");
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("run")
+        .join(format!("{engine}-clone-image-img"));
+    let name = format!("localhost/pot-test-clone-image-{}:1", std::process::id());
+    drop_git_image(engine, &program, &dir, &name);
+    fs::create_dir_all(&dir).unwrap();
+    let Some((id, layers, name, store)) = git_image(engine, &program, &dir, Path::new(&g)) else {
+        return;
+    };
+    let path = top.join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let c = cfg.as_object_mut().unwrap();
+    c.remove("gitClosure");
+    c.insert("store".into(), "image".into());
+    c.insert("imageId".into(), id.clone().into());
+    c.insert("imageLayers".into(), serde_json::json!(layers));
+    c.insert(
+        "imagePaths".into(),
+        dir.join("image-paths").display().to_string().into(),
+    );
+    c.insert("runGit".into(), g.clone().into());
+    if engine == "podman" {
+        c.insert("imageStore".into(), store.display().to_string().into());
+    } else {
+        c.insert("image".into(), name.clone().into());
+    }
+    fs::write(&path, cfg.to_string()).unwrap();
+    let ev = after_event(&top, &run);
+    assert!(ev.get("fetch_failed").is_none(), "{ev}");
+    assert_eq!(
+        (&ev["commits"], &ev["refs"], &ev["agent_config"]),
+        (&bound["commits"], &bound["refs"], &bound["agent_config"]),
+        "{ev}"
+    );
+    assert!(!run.join("gitlook").exists(), "the look's engine state is gone");
+    if engine == "docker" {
+        assert_eq!(
+            docker_left(&program, &top),
+            Vec::<String>::new(),
+            "a git container is left"
+        );
+    }
+    // the git verb from the image: no closure is bound, so git runs only because the image holds it
+    let out = verb(&top, &run, "git")
+        .arg(&clone)
+        .arg("/clone")
+        .arg("--")
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "in-clone");
+    // another image's layers: refused before the engine starts, and the look says so
+    cfg["imageLayers"] = serde_json::json!([format!("sha256:{}", "0".repeat(64))]);
+    fs::write(&path, cfg.to_string()).unwrap();
+    let out = verb(&top, &run, "git")
+        .arg(&clone)
+        .arg("/clone")
+        .arg("--")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("is not the root's closure image as it was pinned"),
+        "{err}"
+    );
+    let ev = after_event(&top, &run);
+    assert!(ev.get("fetch_failed").is_some(), "{ev}");
+    // a git the image does not hold: clone mode has no programs
+    cfg["imageLayers"] = serde_json::json!(layers);
+    cfg["runGit"] = "/nix/store/x-not-in-the-image/bin/git".into();
+    fs::write(&path, cfg.to_string()).unwrap();
+    let out = verb(&top, &run, "git")
+        .arg(&clone)
+        .arg("/clone")
+        .arg("--")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("runGit"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    cfg["runGit"] = g.into();
+    fs::write(&path, cfg.to_string()).unwrap();
+    ok(&verb(&top, &run, "cleanup").output().unwrap());
+    drop_git_image(engine, &program, &dir, &name);
+}
+
+#[test]
+fn podman_under_the_closure_image_a_clones_look_runs_the_images_git() {
+    clone_image_case("podman");
+}
+
+#[test]
+fn docker_under_the_closure_image_a_clones_look_runs_the_images_git() {
+    clone_image_case("docker");
+}
+
 /// A sibling that is a container run of its own, under ENGINE, whose command ignores SIGTERM: when its request goes away
 /// the broker sends SIGTERM to its session each second and SIGKILL after 10 s, so its backend's run must stop and
 /// remove its container within that time; no container of the sibling's is left, and its run records its status.
