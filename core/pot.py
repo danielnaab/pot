@@ -3214,7 +3214,8 @@ HOST_LOOK_MAX = 200     # commits the after look of pot host records; the rest a
 
 def host_look_before(host, cwd):
     """What pot host's after look compares: the checkout's top, HEAD, and every branch, remote branch and tag at
-    the start. None outside a git repository."""
+    the start, with each remote branch's newest reflog entry (to tell a fetch apart). None outside a git
+    repository."""
     r = run_git(host, cwd, "rev-parse", "--show-toplevel")
     if r.returncode != 0:
         return None
@@ -3222,13 +3223,83 @@ def host_look_before(host, cwd):
     head = run_git(host, top, "rev-parse", "--verify", "-q", "HEAD").stdout.strip()
     tips = run_git(host, top, "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes", "refs/tags").stdout.split()
     signs = run_git(host, top, "config", "--bool", "commit.gpgsign").stdout.strip() == "true"
-    return {"top": top, "head": head, "tips": sorted(set(tips + ([head] if head else []))), "signs": signs}
+    remotes = remote_tips(host, top)
+    logs = remote_reflogs(host, top, remotes)
+    return {"top": top, "head": head, "tips": sorted(set(tips + ([head] if head else []))), "signs": signs,
+            "remotes": remotes, "reflogs": {ref: e[0] for ref, e in logs.items() if e}}
+
+
+def remote_tips(host, top):
+    """{ref: commit} for the checkout's remote-tracking branches (symbolic ones, such as origin/HEAD, left out)."""
+    out = run_git(host, top, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", "refs/remotes").stdout
+    tips = {}
+    for line in out.splitlines():
+        f = line.split("\x00")
+        if len(f) == 3 and not f[2]:
+            tips[f[0]] = f[1]
+    return tips
+
+
+def remote_reflogs(host, top, refs):
+    """{ref: [(time, commit, message), …], newest first}: the reflogs of the remote-tracking branches REFS. A ref
+    with no reflog is absent; on any failure, every ref is."""
+    if not refs:
+        return {}
+    r = run_git(host, top, "log", "-g", "--date=unix", "--format=%gD%x00%H%x00%gs", *sorted(refs), "--")
+    if r.returncode != 0:
+        return {}
+    logs = {}
+    for line in r.stdout.splitlines():
+        f = line.split("\x00")
+        if len(f) != 3 or not f[0].endswith("}") or "@{" not in f[0]:
+            continue
+        ref, _, t = f[0][:-1].rpartition("@{")
+        logs.setdefault(ref, []).append((t, f[1], f[2]))
+    return logs
+
+
+def host_fetched(host, before, top):
+    """The commits a fetch brought during the run, by the remote-tracking reflogs: reachable from a tip that a
+    fetch (or pull) wrote since the start, and from no start tip and no tip a push wrote (a commit the run pushed
+    stays its own, even once a forge merges it and the run pulls). Also the remote branches that moved with no
+    reflog to say how (core.logAllRefUpdates off, or a reflog removed): then nothing is told apart. Returns
+    (set of full hashes, sorted list of refs)."""
+    now = remote_tips(host, top)
+    logs = remote_reflogs(host, top, now)
+    start = before.get("reflogs") or {}
+    fetch, push, untold = set(), set(), []
+    for ref, tip in sorted(now.items()):
+        new = []
+        for e in logs.get(ref, []):
+            if tuple(e) == tuple(start.get(ref) or ()):
+                break
+            new.append(e)
+        moved = (before.get("remotes") or {}).get(ref) != tip
+        if moved and not (new and new[0][1] == tip):
+            untold.append(ref)
+            continue
+        for _, sha, msg in new:
+            if msg.startswith(("fetch", "pull")):
+                fetch.add(sha)
+            elif msg == "update by push":
+                push.add(sha)
+    if untold or not fetch:
+        return set(), untold
+    stdin = "".join(f"{t}\n" for t in sorted(fetch)) + "".join(f"^{t}\n" for t in sorted(set(before["tips"]) | push))
+    r = subprocess.run([host.git, "-c", "core.fsmonitor=false", "-C", top, "rev-list", "--stdin"],
+                       input=stdin.encode(), capture_output=True)
+    return (set(r.stdout.decode().split()) if r.returncode == 0 else set()), []
+
+
+UNKNOWN_SIGNER = ("U",)     # %G?, with a key: a good signature by a key the signers file doesn't list
+BAD_SIGNATURE = ("B", "R")  # %G?: a bad signature, or one by a revoked key
 
 
 def host_look_after(host, before):
     """pot host's after event: the commits on the checkout's HEAD at the end that nothing held at the start
     (no branch, remote branch, tag or HEAD), each with its signature as host git reports it (%G?, and the
-    signer's principal from gpg.ssh.allowedSignersFile, else its key)."""
+    signer's principal from gpg.ssh.allowedSignersFile, else its key). The commits a fetch brought stay listed,
+    and are named in `fetched`: they are not the run's, so they leave `unsigned`, `unknown_signers` and `bad`."""
     top = before["top"]
     ev = {"ev": "after", "by": "host", "commits": [], "unsigned": 0, "signs": before["signs"],
           "base": before["head"][:12], "signatures": []}
@@ -3239,13 +3310,22 @@ def host_look_after(host, before):
     r = subprocess.run([host.git, "-c", "core.fsmonitor=false", "-C", top, "rev-list", "--stdin"],
                        input=stdin.encode(), capture_output=True)
     commits = r.stdout.decode().split() if r.returncode == 0 else []
-    if len(commits) > HOST_LOOK_MAX:
-        ev["more"] = len(commits) - HOST_LOOK_MAX
-        commits = commits[:HOST_LOOK_MAX]
-    ev["commits"] = [c[:12] for c in commits]
     if not commits:
         return ev
-    out = run_git(host, top, "log", "--no-walk=unsorted", "--format=%H%x00%G?%x00%GS%x00%GK%x00%s%x1e", *commits).stdout
+    fetched, untold = host_fetched(host, before, top)
+    if untold:
+        ev["no_reflog"] = untold
+    listed = commits[:HOST_LOOK_MAX]
+    if len(commits) > HOST_LOOK_MAX:
+        ev["more"] = len(commits) - HOST_LOOK_MAX
+    ev["commits"] = [c[:12] for c in listed]
+    if fetched:
+        ev["fetched"] = [c[:12] for c in listed if c in fetched]
+        more = sum(1 for c in commits[HOST_LOOK_MAX:] if c in fetched)
+        if more:
+            ev["fetched_more"] = more
+    unknown, bad = {}, 0
+    out = run_git(host, top, "log", "--no-walk=unsorted", "--format=%H%x00%G?%x00%GS%x00%GK%x00%s%x1e", *listed).stdout
     for rec in out.split("\x1e"):
         f = rec.strip("\n").split("\x00")
         if len(f) != 5:
@@ -3253,24 +3333,54 @@ def host_look_after(host, before):
         sha, st, signer, key, subject = f
         ev["signatures"].append({"commit": sha[:12], "status": st, "signer": visible(signer) or None,
                                  "key": key or None, "subject": visible(subject)[:120]})
+        if sha in fetched:
+            continue
         if st == "N":
             ev["unsigned"] += 1
+        elif st in UNKNOWN_SIGNER and key:
+            unknown[visible(key)] = unknown.get(visible(key), 0) + 1
+        elif st in BAD_SIGNATURE:
+            bad += 1
+    if unknown:
+        ev["unknown_signers"] = [{"key": k, "commits": n} for k, n in unknown.items()]
+    if bad:
+        ev["bad"] = bad
     return ev
 
 
 def host_after_lines(rid, ev):
-    """The after look's lines, on stderr: one per commit (up to 20), its signature status and signer."""
+    """The after look's lines, on stderr: the run's commits and the fetched ones counted; one line per unknown
+    signer's key; then one per commit of the run's own (up to 20) that is not grouped, its signature status and
+    signer."""
     sigs = ev.get("signatures") or []
-    n = len(ev.get("commits") or []) + (ev.get("more") or 0)
-    if not n:
+    total = len(ev.get("commits") or []) + (ev.get("more") or 0)
+    if not total:
         return []
+    fetched = set(ev.get("fetched") or [])
+    nf = len(fetched) + (ev.get("fetched_more") or 0)
+    n = total - nf
+    bad = ev.get("bad") or 0
     out = [f"pot: host run {rid} · {n} {'commit' if n == 1 else 'commits'} on HEAD" +
-           (f" · {ev['unsigned']} unsigned" if ev.get("unsigned") and ev.get("signs") else "")]
-    for x in sigs[:20]:
+           (f" · {nf} fetched" if nf else "") +
+           (f" · {ev['unsigned']} unsigned" if ev.get("unsigned") and ev.get("signs") else "") +
+           (f" · {bad} bad signature{'s' if bad != 1 else ''}" if bad else "")]
+    if ev.get("no_reflog"):
+        refs = ev["no_reflog"]
+        out.append(f"pot: fetched commits not told apart (no reflog for {visible(', '.join(refs[:3]))}"
+                   + (f" and {len(refs) - 3} more" if len(refs) > 3 else "") + "): every new commit on HEAD counts as the run's")
+    grouped = set()
+    for u in ev.get("unknown_signers") or []:
+        grouped.add(u["key"])
+        out.append(f"  {u['commits']} {'commit' if u['commits'] == 1 else 'commits'} signed by {u['key']} "
+                   "(not in gpg.ssh.allowedSignersFile)")
+    own = [x for x in sigs if x["commit"] not in fetched
+           and not (x["status"] in UNKNOWN_SIGNER and x.get("key") in grouped)]
+    for x in own[:20]:
         who = x.get("signer") or x.get("key") or "-"
         out.append(f"  {x['commit'][:9]} {x['status']} {who}  {x['subject']}")
-    if n > 20:
-        out.append(f"  … {n - 20} more: pot runs {rid} --json")
+    hidden = max(0, len(own) - 20) + max(0, (ev.get("more") or 0) - (ev.get("fetched_more") or 0))
+    if hidden:
+        out.append(f"  … {hidden} more: pot runs {rid} --json")
     return out
 
 
@@ -4354,6 +4464,15 @@ def record_text(rec, ev, rd=None, review=False):
         if c.get("uncommitted"):
             parts.append(f"{c['uncommitted']} uncommitted (they stay in the clone)")
         lines.append("clone      " + " · ".join(parts))
+    af = R.last(ev or [], "after") if rec.get("mode") == "none" else None
+    if af and (af.get("commits") or af.get("more")):
+        # a pot host run's commits on HEAD: its own, and those a fetch brought (listed in --json, out of attention)
+        nf = len(af.get("fetched") or []) + (af.get("fetched_more") or 0)
+        n = len(af.get("commits") or []) + (af.get("more") or 0) - nf
+        lines.append(f"commits    {n} on HEAD" + (f" · {nf} fetched" if nf else "") + f" · pot runs {rec['id']} --json")
+        if af.get("no_reflog"):
+            lines.append("note       fetched commits not told apart (no reflog for "
+                         + visible(", ".join(af["no_reflog"][:3])) + ")")
     for p_ in (c or {}).get("nested") or []:
         lines.append(f"note       {p_}: its own submodules are not cloned")
     if rec.get("recovering"):

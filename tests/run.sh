@@ -619,6 +619,18 @@ STUB
   fi
   ran "pot: pot runs, a host run" sb_ runs "$hrid" --json
   expect "its record lists the commit" test "$(jq -r '.commits[0].subject + " " + .commits[0].status + " " + .mode' <<<"$out")" = "host side N none"
+  # pot host: a pulled forge merge is fetched, not the run's (the remote-tracking reflog says a fetch wrote it)
+  git_ init -q --bare "$work/sbforge.git" && git_ remote add forge "$work/sbforge.git" && git_ push -q forge HEAD:refs/heads/main
+  git_ clone -q -b main "$work/sbforge.git" "$work/sbforge-other"
+  git_ -C "$work/sbforge-other" -c commit.gpgsign=false commit -q --allow-empty -m "Merge pull request #1"
+  git_ -C "$work/sbforge-other" push -q origin main
+  ran "pot: pot host, a pull of a forge merge" sb_loud host git -c commit.gpgsign=false pull -q --ff-only forge main
+  git_ remote remove forge
+  local frid && frid=$(sed -n 's/^pot: host run \([0-9a-f]\{4\}\) .*/\1/p' <<<"$out")
+  expect "the after look counts it as fetched" holds "pot: host run $frid · 0 commits on HEAD · 1 fetched"
+  expect "and lists no commit of the run's" test "$(grep -c '^  [0-9a-f]\{9\} ' <<<"$out")" = 0
+  ran "pot: pot runs, the host run that pulled" sb_ runs "$frid" --json
+  expect "its record still lists the merge, out of attention" test "$(jq -r '"\(.commits[0].subject) \(.attention | length)"' <<<"$out")" = "Merge pull request #1 0"
   ran "pot: a nested repository, made inside" sb_loud bash -c 'mkdir evil && git -C evil init -q'
   expect "is reported after the run" holdsj "pot: WARNING: the run created what host git, a shell prompt, an editor or direnv reads, and may run code from: evil/.git"
   rm -rf -- "$c/evil"
