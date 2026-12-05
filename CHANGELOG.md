@@ -38,6 +38,12 @@ v2.14.0's `sandbox` on).
 
 ### Fixed
 
+- **`pot doctor` is ok in a shell without an ssh agent.** A `git.fetch` binding whose key is the ssh agent reads
+  `SSH_AUTH_SOCK`, a variable of the shell doctor runs in, not of the host, so an agent's shell (which often has
+  none) reported `ok: false` and exited 1. Unset, its row is now a note naming the binding (`… ssh agent
+  (SSH_AUTH_SOCK unset in this shell: …)`), not a mark. doctor/1's shape is unchanged: the row's `marked` is `false`,
+  and `on.json` gains such a row (`tests/test_doctor.py`; the pot review's finding 16).
+
 - **A repo kit's source no longer misses a same-size change made in the second the index was written.** pot computes
   the source from a copy of the repository's index; the copy was dated when it was made, so git took an entry that
   was racily clean in the real index (as new as the index file) as unchanged, and `add -u` skipped it. A `flake.lock`

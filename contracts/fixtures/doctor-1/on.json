@@ -99,6 +99,17 @@
       "marked": false
     },
     {
+      "capability": "git.fetch",
+      "selector": "ssh://forgejo@platform-vm:2222/*",
+      "via": null,
+      "file": null,
+      "present": null,
+      "mode": null,
+      "fix": null,
+      "text": "git.fetch ssh://forgejo@platform-vm:2222/*: ssh agent (SSH_AUTH_SOCK unset in this shell: a run started here can't fetch; one from a shell with an ssh agent can)",
+      "marked": false
+    },
+    {
       "capability": "nix",
       "selector": "*",
       "via": "daemon-untrusted",
