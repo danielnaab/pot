@@ -239,14 +239,51 @@ Costs accepted:
 
 Reopen when a provider's kit itself needs to follow a branch, or when the experiment ends.
 
+## A move keeps its grant when kits.just is what pot generated from it
+
+Since 0.9.0, a release or edge move that also rewrites the flake directory's `kits.just` (the patterns folder's, as
+the producer writes it) keeps the repo kit's grant when the new file is, byte for byte, the bundle's own `kits.just`:
+the text pot's `kitsFor` generated from the moved pins ([Release moves](reference/pot.md#release-moves)). Every
+submodule must be at its gitlink and the flake's pins on disk must be the tree's. Anything else in the file asks.
+Decided 2026-12-05.
+
+Why:
+
+- **pot wrote those bytes itself.** `kits.just` is `kitsJust` in pot's `lib/kits-for.nix`; the producer only copies
+  it. pot has already built the bundle, which holds `kits.just`, before it decides the grant, so it compares against
+  its own generator's output and reads nothing of the producer's (AGENTS.md rule 1).
+- **The file adds no code beyond the move.** Each recipe is kit/1-checked in the generator: literal words, the first a
+  command of that kit, run through its wrapper under that command's own grant. A recipe only gives a `just` name to
+  code the signed move already brought. An attacker who can write the file has no freedom: it must equal pot's own
+  output.
+- **It was the only routine grant stop left.** Every upgrade that adds a recipe (notebook-kit v3.2.0's `fix-links`)
+  regenerates the file, and the move alone would have kept the grant.
+
+Costs accepted and options refused:
+
+- **`just` runs the file on the host, outside pot,** so a hand-edited `kits.just` (any recipe body, a backtick) still
+  asks: the grant check stays the one tripwire against a host-side edit. Ignoring the file was refused for that
+  reason, and so was counting it as part of the pins move with no content check (a hostile recipe would land beside a
+  signed bump).
+- **The bundle is built from the files on disk, the moves are checked on the tree.** Requiring every submodule at its
+  gitlink and the pins on disk to be the tree's closes the gap, at the cost of asking in a commit hook with unstaged
+  pin changes.
+- **Matched by its name,** `kits.just` in the flake directory or one folder below it, with no new pot-kits/1 field:
+  wherever it is, it must equal pot's output. Added, deleted or a symbolic link, it asks.
+- **Not in the run record.** `pot explain` names the file; runs/1's `accepted` stays a list of pin moves, so the
+  contract does not change.
+
+Reopen when a file pot does not generate needs the same treatment (a kit-declared generator, run sandboxed).
+
 ## Sources
 
 - [pot](reference/pot.md), [siblings, not nesting](reference/pot-siblings.md)
 - [pot's contracts](../contracts/README.md)
 - [core/pot.py](../core/pot.py): finding the flake, the bundle and the missing-bundle warning, grants, runs;
-  `release_moves`, `scion_accepts`, `edge_pairs`
+  `release_moves`, `generated_why`, `scion_accepts`, `edge_pairs`
 - [core/releases.py](../core/releases.py): fetching and verifying release tags, and edge commits (`Edges`)
-- [lib/kits-for.nix](../lib/kits-for.nix): `kitsFor`, which any producer calls
+- [lib/kits-for.nix](../lib/kits-for.nix): `kitsFor`, which any producer calls, and `kitsJust`, the text of
+  `kits.just`
 - graft's [decisions](https://github.com/danielnaab/graft/blob/v2/docs/decisions.md): "Enforce the boundary in a
   sandbox, not in rules", "Roots grant reach; kits only ask" and "One repository, one-way arrows between graft and
   pot", which the sections above replace

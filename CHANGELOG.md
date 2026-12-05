@@ -40,6 +40,19 @@ v2.14.0's `sandbox` on).
   sha256, loads the root's closure image from a file and runs one pot command through `bin/pot --root ROOT` with the
   caller's variables, which reach pot's process only. Never run on GitHub.
 
+### Changed
+
+- **A release or edge move that regenerates `kits.just` keeps the repo kit's grant**
+  ([Release moves](docs/reference/pot.md#release-moves); [decision](docs/decisions.md#a-move-keeps-its-grant-when-kitsjust-is-what-pot-generated-from-it)).
+  A changed `kits.just` in the flake directory or one folder of it (the patterns folder's) was counted as a source
+  change (`not a signed release or edge move: .patterns/kits.just changed`), so every upgrade that added a recipe
+  asked for a `pot grant`. It is now accepted beside an accepted pin move when its bytes are the bundle's own
+  `kits.just` (pot's `kitsFor` output from the moved pins, one final newline as the producer writes it), every
+  submodule is at its gitlink and `flake.nix` and `flake.lock` on disk are the tree's. A byte of difference, the file
+  alone with no pin moved, or an added, deleted or linked file still asks (`… differs from what the moved pins
+  generate`). `pot explain` prints `accepted   .patterns/kits.just regenerated from the moved pins (KIT)`; the run
+  record's `accepted` lists the moves alone, and no contract changes (`tests/test_kits_just.py`).
+
 ### Fixed
 
 - **`pot doctor` is ok in a shell without an ssh agent.** A `git.fetch` binding whose key is the ssh agent reads

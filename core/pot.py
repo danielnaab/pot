@@ -455,7 +455,7 @@ def narrowed(host, w, grants):
     """Ruling 1, the narrowed comparison: a repo kit's stored source {tree: OLD} (grants/1, as v2.16 wrote it)
     still holds for the current tree when OLD's and the current flake.nix and flake.lock are the same, and the
     kit as built equals what this machine recorded under OLD. Sets w["sourceAccepts"] and w["sourceWhy"]."""
-    w["sourceAccepts"], w["sourceWhy"], w["releaseMoves"] = [], None, []
+    w["sourceAccepts"], w["sourceWhy"], w["releaseMoves"], w["releaseGenerated"] = [], None, [], []
     scion_accepts(host, w, grants)
     if not w.get("source") or w.get("repoKit") is None:
         return
@@ -483,6 +483,7 @@ def narrowed(host, w, grants):
         if moves:
             w["sourceAccepts"], w["releaseMoves"] = [{"tree": old}], moves
         else:
+            w["releaseGenerated"] = []
             w["sourceWhy"]["release"] = why
             w["sourceWhy"]["edge"] = pairs is not None
 
@@ -547,8 +548,9 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
     0.8.0, edge moves (PAIRS, the root's edge for this repo kit): a flake.lock node whose original.ref is a branch
     the root pairs with its URL, or a gitlink at a paired URL, may instead move to a commit on that branch whose
     commit object an edge signer signed; transitive nodes as that commit's own flake.lock locks them. flake.nix may
-    change only when a release moved. REL or PAIRS may be None (that kind of move is not offered). Returns (moves,
-    None), or (None, why)."""
+    change only when a release moved. REL or PAIRS may be None (that kind of move is not offered). 0.9.0: a
+    kits.just the moves regenerated rides along (generated_why; w["releaseGenerated"]). Returns (moves, None), or
+    (None, why)."""
     import releases as RL
     d = subprocess.run(g + ["diff-tree", "-r", "-z", "--no-renames", old, w["source"]], capture_output=True, env=env)
     if d.returncode != 0:
@@ -577,8 +579,11 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
         return got
 
     rel_dir = w.get("flakeDir") or ""
-    moves, flake_nix = [], False
+    moves, flake_nix, generated = [], False, []
     for om, nm, oo, no, st, path in changes:
+        if st == "M" and om == nm == "100644" and path.rsplit("/", 1)[-1] == KITS_JUST and path.count("/") <= 1:
+            generated.append((path, no))     # 0.9.0: checked below, once the moves are known
+            continue
         if st != "M":
             return None, f"{path} was {'added' if st == 'A' else 'deleted' if st == 'D' else 'changed'}"
         if om == nm == "160000":
@@ -637,7 +642,50 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
         return None, "no pin moved"
     if flake_nix and not any("tag" in m for m in moves):
         return None, "flake.nix changed, and no release moved (an edge move keeps it byte for byte)"
+    if generated:
+        why = generated_why(host, w, g, env, generated, blob)
+        if why:
+            return None, why
+    w["releaseGenerated"] = [p for p, _ in generated]
     return moves, None
+
+
+KITS_JUST = "kits.just"
+
+
+def generated_why(host, w, g, env, generated, blob):
+    """0.9.0: a changed kits.just (pot-kits/1's, in the flake directory or a folder of it, such as the patterns
+    folder) rides along with accepted pin moves only as the bytes pot itself generated from them: the built bundle's
+    kits.just, with one final newline as a producer writes it. The bundle is built from the files on disk, so each
+    submodule must be at its gitlink and the flake's pins on disk must be the tree's. Returns None, or why it asks."""
+    out = os.path.dirname(w["closure"]) if w.get("closure") else None     # the bundle's <out>/closure
+    want = None
+    if out:
+        try:
+            with open(host_file(host.root, os.path.join(out, KITS_JUST)), "rb") as f:
+                want = f.read().rstrip(b"\n") + b"\n"
+        except OSError:
+            want = None
+    for path, oid in generated:
+        if want is None or blob(oid) != want:
+            return f"{path} differs from what the moved pins generate"
+    rel = w.get("flakeDir") or ""
+    sel = ["--", rel] if rel else []
+    sm = subprocess.run(g + ["submodule", "status", "--recursive", *sel], capture_output=True, text=True, env=env)
+    if sm.returncode != 0 or any(l[:1] != " " for l in sm.stdout.splitlines()):
+        return "a submodule is not at its gitlink, and the bundle that generated kits.just was built from it"
+    fdir = os.path.join(w.get("clone") or w["top"], rel) if rel else (w.get("clone") or w["top"])
+    for name in ("flake.nix", "flake.lock"):
+        r = subprocess.run(g + ["rev-parse", "--verify", "--quiet", f"{w['source']}:{name}"], capture_output=True,
+                           text=True, env=env)
+        try:
+            with open(os.path.join(fdir, name), "rb") as f:
+                disk = f.read()
+        except OSError:
+            disk = None
+        if r.returncode != 0 or disk != blob(r.stdout.strip()):
+            return f"{name} on disk is not the tree's, and the bundle that generated kits.just was built from it"
+    return None
 
 
 def scion_accepts(host, w, grants):

@@ -888,7 +888,7 @@ def compose(inp):
         w["kit"] = add_kit(w["id"], "repo", merged, " + ".join(f for _, f in manifests) or "(none)",
                            name=repo_short_name(w), source={"tree": w["source"]} if w.get("source") else None,
                            sourceAccepts=w.get("sourceAccepts") or [], releaseMoves=w.get("releaseMoves") or [],
-                           workspace=w)
+                           releaseGenerated=w.get("releaseGenerated") or [], workspace=w)
         ws_kits.append(w["kit"])
         for s in w.get("scions") or []:
             if s.get("manifest") is None:
@@ -995,6 +995,9 @@ def compose(inp):
         if st["status"] == "match" and k.get("releaseMoves") and (st.get("entry") or {}).get("source") != k.get("source"):
             # 0.6.0: held by pin moves to signed release tags, computed at this start, never written to the grants file
             st["accepted"] = [dict(m) for m in k["releaseMoves"]]
+            if k.get("releaseGenerated"):
+                # 0.9.0: files the moves regenerated (pot explain's; not in the run record, runs/1 unchanged)
+                st["generated"] = list(k["releaseGenerated"])
         status[k["id"]] = st
         report["kits"].append(st)
         if st["status"] in ("grown", "source", "never") and not st["applies"]:
@@ -2033,6 +2036,8 @@ def explain_text(policy, report, root, width=100):
     for k in report["kits"]:
         for m in k.get("accepted") or []:
             out.append(f"accepted   {release_move_text(m)} ({k['name']})")
+        for p in k.get("generated") or []:
+            out.append(f"accepted   {p} regenerated from the moved pins ({k['name']})")
     if report.get("argv") and report["argv"][:1] != [cmd.get("name")]:
         out += wrap_words("argv       ", report["argv"], width, 11)
     hooks = report.get("agentHooks") or []
