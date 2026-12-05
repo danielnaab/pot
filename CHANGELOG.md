@@ -48,7 +48,8 @@ v2.14.0's `sandbox` on).
   change (`not a signed release or edge move: .patterns/kits.just changed`), so every upgrade that added a recipe
   asked for a `pot grant`. It is now accepted beside an accepted pin move when its bytes are the bundle's own
   `kits.just` (pot's `kitsFor` output from the moved pins, one final newline as the producer writes it), every
-  submodule is at its gitlink and `flake.nix` and `flake.lock` on disk are the tree's. A byte of difference, the file
+  submodule is at its gitlink with a clean working tree (no modified, untracked or ignored file, recursively: the
+  bundle is built from the files on disk) and `flake.nix` and `flake.lock` on disk are the tree's. A byte of difference, the file
   alone with no pin moved, or an added, deleted or linked file still asks (`… differs from what the moved pins
   generate`). `pot explain` prints `accepted   .patterns/kits.just regenerated from the moved pins (KIT)`; the run
   record's `accepted` lists the moves alone, and no contract changes (`tests/test_kits_just.py`).

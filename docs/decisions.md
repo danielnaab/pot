@@ -244,7 +244,7 @@ Reopen when a provider's kit itself needs to follow a branch, or when the experi
 Since 0.9.0, a release or edge move that also rewrites the flake directory's `kits.just` (the patterns folder's, as
 the producer writes it) keeps the repo kit's grant when the new file is, byte for byte, the bundle's own `kits.just`:
 the text pot's `kitsFor` generated from the moved pins ([Release moves](reference/pot.md#release-moves)). Every
-submodule must be at its gitlink and the flake's pins on disk must be the tree's. Anything else in the file asks.
+submodule must be at its gitlink with a clean working tree, and the flake's pins on disk must be the tree's. Anything else in the file asks.
 Decided 2026-12-05.
 
 Why:
@@ -265,9 +265,11 @@ Costs accepted and options refused:
   asks: the grant check stays the one tripwire against a host-side edit. Ignoring the file was refused for that
   reason, and so was counting it as part of the pins move with no content check (a hostile recipe would land beside a
   signed bump).
-- **The bundle is built from the files on disk, the moves are checked on the tree.** Requiring every submodule at its
-  gitlink and the pins on disk to be the tree's closes the gap, at the cost of asking in a commit hook with unstaged
-  pin changes.
+- **The bundle is built from the files on disk, the moves are checked on the tree.** A `path:` build copies each
+  submodule's working tree, edits, untracked and ignored files included, and a submodule kit is verified by its
+  gitlink's tag, not its files. So every submodule (recursively) must be at its gitlink with nothing of its own, and
+  the pins on disk must be the tree's. That costs a grant prompt for a stray file in a pattern's checkout, or in a
+  commit hook with unstaged pin changes.
 - **Matched by its name,** `kits.just` in the flake directory or one folder below it, with no new pot-kits/1 field:
   wherever it is, it must equal pot's output. Added, deleted or a symbolic link, it asks.
 - **Not in the run record.** `pot explain` names the file; runs/1's `accepted` stays a list of pin moves, so the

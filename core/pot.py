@@ -653,11 +653,38 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
 KITS_JUST = "kits.just"
 
 
+def dirty_submodule(g, top, where):
+    """0.9.0: the first submodule under WHERE (recursively) whose working tree has a file its commit doesn't (modified,
+    untracked or ignored; a path: build copies them all), as a path from TOP, or None. G is the git command without
+    -C. Each submodule's own index: never a commit hook's GIT_INDEX_FILE (the superproject's)."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX", "GIT_COMMON_DIR")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"     # a look: never a refreshed index written into a workspace
+    sel = ["--", os.path.relpath(where, top)] if os.path.realpath(where) != os.path.realpath(top) else []
+    ls = subprocess.run(g + ["-C", top, "ls-files", "-s", "-z", *sel], capture_output=True, env=env)
+    if ls.returncode != 0:
+        return os.path.relpath(where, top)
+    for e in ls.stdout.split(b"\0"):
+        meta, _, path = e.partition(b"\t")
+        if not meta.startswith(b"160000 "):
+            continue
+        sub = os.path.join(top, os.fsdecode(path))
+        st = subprocess.run(g + ["-C", sub, "status", "--porcelain=v1", "-z", "--ignore-submodules=none",
+                                 "--untracked-files=all", "--ignored=matching"], capture_output=True, env=env)
+        if st.returncode != 0 or st.stdout:
+            return os.fsdecode(path)
+        nested = dirty_submodule(g, sub, sub)
+        if nested:
+            return os.path.join(os.fsdecode(path), nested)
+    return None
+
+
 def generated_why(host, w, g, env, generated, blob):
     """0.9.0: a changed kits.just (pot-kits/1's, in the flake directory or a folder of it, such as the patterns
     folder) rides along with accepted pin moves only as the bytes pot itself generated from them: the built bundle's
     kits.just, with one final newline as a producer writes it. The bundle is built from the files on disk, so each
-    submodule must be at its gitlink and the flake's pins on disk must be the tree's. Returns None, or why it asks."""
+    submodule must be at its gitlink with nothing of its own (dirty_submodule), and the flake's pins on disk must be
+    the tree's. Returns None, or why it asks."""
     out = os.path.dirname(w["closure"]) if w.get("closure") else None     # the bundle's <out>/closure
     want = None
     if out:
@@ -674,6 +701,11 @@ def generated_why(host, w, g, env, generated, blob):
     sm = subprocess.run(g + ["submodule", "status", "--recursive", *sel], capture_output=True, text=True, env=env)
     if sm.returncode != 0 or any(l[:1] != " " for l in sm.stdout.splitlines()):
         return "a submodule is not at its gitlink, and the bundle that generated kits.just was built from it"
+    top = w.get("clone") or w["top"]
+    dirty = dirty_submodule(g[:-2], top, os.path.join(top, rel) if rel else top)
+    if dirty:
+        return (f"a submodule has changes of its own ({dirty}: modified, untracked or ignored files), and the bundle "
+                "that generated kits.just was built from them")
     fdir = os.path.join(w.get("clone") or w["top"], rel) if rel else (w.get("clone") or w["top"])
     for name in ("flake.nix", "flake.lock"):
         r = subprocess.run(g + ["rev-parse", "--verify", "--quiet", f"{w['source']}:{name}"], capture_output=True,

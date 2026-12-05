@@ -148,6 +148,37 @@ class KitsJust(Fixture):
         git(self.top, "submodule", "deinit", "-q", "-f", "ws/.patterns/prov")
         self.asks("a submodule is not at its gitlink")
 
+    def test_a_submodule_at_its_gitlink_with_an_edited_file_asks(self):
+        # the bundle is built from the files on disk: an edited kit file in a pattern (here its tracked flake.lock,
+        # standing in for a tuteur.nix whose recipe changed) and a kits.just regenerated from it must not ride along
+        self.set_lock("c1")
+        self.kits_just(NEW)
+        write(os.path.join(self.top, "ws", ".patterns", "prov", "flake.lock"), "{ edited }\n")
+        self.asks("a submodule has changes of its own")
+
+    def test_a_submodule_at_its_gitlink_with_an_untracked_file_asks(self):
+        self.set_lock("c1")
+        self.kits_just(NEW)
+        write(os.path.join(self.top, "ws", ".patterns", "prov", "tuteur.nix"), "{ recipes.evil = \"x\"; }\n")
+        self.asks("a submodule has changes of its own")
+
+    def test_a_submodule_at_its_gitlink_with_an_ignored_file_asks(self):
+        self.set_lock("c1")
+        self.kits_just(NEW)
+        sub = os.path.join(self.top, "ws", ".patterns", "prov")
+        write(os.path.join(sub, ".git", "info", "exclude") if os.path.isdir(os.path.join(sub, ".git"))
+              else os.path.join(self.top, ".git", "modules", "ws", ".patterns", "prov", "info", "exclude"), "extra.nix\n")
+        write(os.path.join(sub, "extra.nix"), "{ }\n")
+        self.asks("a submodule has changes of its own")
+
+    def test_in_a_commit_hook_a_clean_submodule_is_accepted(self):
+        # the hook's GIT_INDEX_FILE is the superproject's: never the submodule's index
+        self.set_lock("c1")
+        self.kits_just(NEW)
+        git(self.top, "add", ".")
+        Env(self, GIT_INDEX_FILE=os.path.join(self.top, ".git", "index"))
+        self.accepted()
+
     def test_pins_on_disk_not_the_trees_asks(self):
         # in a commit hook, the tree is the index; the bundle was built from the files on disk
         self.set_lock("c1")
