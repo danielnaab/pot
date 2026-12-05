@@ -30,8 +30,12 @@ v2.14.0's `sandbox` on).
   a run starts from the root's image (podman by ID from the store it was loaded into, docker by name, `--pull
   never`), refused unless its layers, empty configuration and (podman) ID are the pinned ones; no store path is
   bound. It never claims `closure-store` (the run sees the root's whole closure), and an exported root's startup line
-  says `container lacks closure-store`. The `nix` binding and clone mode are refused under it. `runPython`, the
+  says `container lacks closure-store`. The `nix` binding is refused under it. `runPython`, the
   shims' python, is apart from `python`, which runs the proxy, broker and look on the host.
+- **Clone mode (`pot dispatch`) under the closure image** ([Clone mode under the image](docs/reference/release.md#clone-mode-under-the-image)):
+  the host's look runs the clone's git in a container started from the same pinned image (checked as a run's is,
+  no store path bound), running the export's new `runGit`, the image's git, where it bound `gitClosure`. A dispatch
+  through the release's `bin/pot` with no `nix` on `PATH` commits, is staged and fetched under docker and podman.
 - **A draft GitHub action, `examples/pot-action/`** (plan step 8): installs the release tarball against a pinned
   sha256, loads the root's closure image from a file and runs one pot command through `bin/pot --root ROOT` with the
   caller's variables, which reach pot's process only. Never run on GitHub.

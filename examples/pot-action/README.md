@@ -58,8 +58,9 @@ are blocked).
   on GitHub.
 - **The release asset.** No pot release attaches `pot-release` yet (the release checklist now does), so the
   default URL does not exist until the next release.
-- **`pot dispatch`** is refused under the closure image (clone mode is not carried out there yet): a command runs
-  in place, as `pot CMD`.
+- **`pot dispatch`** under the closure image is exercised on a workstation only (2026-12-03, [pot without
+  Nix](../../docs/reference/release.md#exercised-end-to-end)); it needs an export built with this release or later
+  (its `runGit`).
 - **docker on the runner** gives the runner user root through the docker group; pot's container backend treats the
   engine as trusted, as it does on a host.
 

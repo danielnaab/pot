@@ -523,7 +523,7 @@ fn gaps(i: &Inputs) -> Vec<String> {
     }
     if p.mode == "clone" {
         match i.clones {
-            None => out.push("clone mode: the backend's --config names no python, pins, git and gitClosure (the clone's pins, and the host's look at its commits with git in a container)".into()),
+            None => out.push(format!("clone mode: the backend's --config names no {CLONE_TOOLS} (the clone's pins, and the host's look at its commits with git in a container)")),
             Some(_) if !p.proves("same-path-clone") => {
                 out.push("clone mode at the clone's own path (the policy does not prove same-path-clone)".into());
             }
@@ -1711,6 +1711,130 @@ pub fn bind_opt(engine: Engine, src: &str, dest: &str, ro: bool) -> Opt {
     }
 }
 
+/// What clone mode needs of the backend's config, as a refusal names it: the look's programs and git's closure, or
+/// under the closure image the image's git.
+pub const CLONE_TOOLS: &str =
+    "python, pins, git and gitClosure (under the closure image: runGit, a git the image holds)";
+
+/// Clone mode's look (`pot-container git`, bwrap's `sandboxed_git`): what the git container is.
+pub struct GitLook<'a> {
+    pub engine: Engine,
+    pub program: &'a str,
+    /// The container's engine state, a folder of its own under the run folder's `gitlook/`.
+    pub state: &'a str,
+    /// `UID:GID`, launch.json's.
+    pub ids: &'a str,
+    /// The run's clone, its own real path, bound read-only at /clone.
+    pub clone: &'a str,
+    /// Where git runs: /clone or below.
+    pub cwd: &'a str,
+    /// The git it runs, and the store paths bound for it (none under the closure image, which holds it).
+    pub git: &'a str,
+    pub closure: &'a [String],
+    /// docker's image: the empty image, or under the closure image the name `docker load` gave it.
+    pub docker_image: &'a str,
+    pub closure_image: Option<&'a ImageMode>,
+}
+
+/// The argv of clone mode's look: `GIT -C CWD … ARGS` in a container of its own, with the clone read-only at /clone,
+/// `--network none`, no capability, a read-only root with its own /tmp as `HOME`, and git told to read no system or
+/// global configuration, run no hook and start no fsmonitor. Its root is podman's empty rootfs (or docker's empty
+/// image) with git's closure bound read-only; under the closure image, the image itself, never pulled (podman by its
+/// ID from the store it was loaded into, docker by its name), and no store path bound.
+#[allow(clippy::similar_names)] // git's args, the engine's argv: bwrap's names
+pub fn git_look_argv(l: &GitLook, args: &[String]) -> Vec<String> {
+    let o = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let gs = l.state;
+    let mut argv = vec![l.program.to_string()];
+    if l.engine == Engine::Podman {
+        argv.extend(podman_globals(gs));
+        if let Some(store) = l.closure_image.and_then(|i| i.image_store.as_deref()) {
+            argv.extend([
+                "--storage-opt".to_string(),
+                format!("additionalimagestore={store}"),
+            ]);
+        }
+    }
+    argv.extend(o(&[
+        "run",
+        "--interactive",
+        "--log-driver",
+        "none",
+        "--cidfile",
+        &format!("{gs}/container.id"),
+        "--hostname",
+        "pot",
+        "--network",
+        "none",
+        "--ipc",
+        "private",
+        "--cgroupns",
+        "private",
+        "--cap-drop",
+        "all",
+        "--security-opt",
+        "no-new-privileges",
+        "--security-opt",
+        &format!("seccomp={gs}/seccomp.json"),
+        "--read-only",
+        "--user",
+        l.ids,
+    ]));
+    match l.engine {
+        Engine::Podman => argv.extend(o(&[
+            "--userns",
+            "keep-id",
+            "--passwd=false",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,mode=1777,notmpcopyup",
+        ])),
+        Engine::Docker => argv.extend(o(&[
+            "--pull",
+            "never",
+            "--name",
+            &crate::lifecycle::docker_name(gs),
+            "--entrypoint",
+            "",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,mode=1777",
+        ])),
+    }
+    if l.engine == Engine::Podman && l.closure_image.is_some() {
+        argv.extend(o(&["--pull", "never"]));
+    }
+    argv.extend(bind_opt(l.engine, l.clone, "/clone", true).args);
+    for s in l.closure {
+        argv.extend(bind_opt(l.engine, s, s, true).args);
+    }
+    let bin = l.git.rsplit_once('/').map_or("/", |(d, _)| d).to_string();
+    for v in [
+        "HOME=/tmp".to_string(),
+        format!("PATH={bin}"),
+        "GIT_CONFIG_NOSYSTEM=1".into(),
+        "GIT_CONFIG_GLOBAL=/dev/null".into(),
+    ] {
+        argv.extend(["--env".to_string(), v]);
+    }
+    match (l.engine, l.closure_image) {
+        (Engine::Podman, Some(img)) => argv.push(img.hex().to_string()),
+        (Engine::Podman, None) => argv.extend(["--rootfs".to_string(), format!("{gs}/rootfs:O")]),
+        (Engine::Docker, _) => argv.push(l.docker_image.to_string()),
+    }
+    argv.extend(o(&[
+        l.git,
+        "-C",
+        l.cwd,
+        "-c",
+        "safe.directory=*",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]));
+    argv.extend(args.iter().cloned());
+    argv
+}
+
 /// The variables bwrap's `run_env` sets to the proxy's URL in a run with the network.
 const PROXY_VARS: &[&str] = &[
     "HTTPS_PROXY",
@@ -2357,7 +2481,7 @@ mod tests {
             (
                 "dispatch-clone",
                 &[
-                    "clone mode: the backend's --config names no python, pins, git and gitClosure (the clone's pins, and the host's look at its commits with git in a container)",
+                    "clone mode: the backend's --config names no python, pins, git and gitClosure (under the closure image: runGit, a git the image holds) (the clone's pins, and the host's look at its commits with git in a container)",
                 ],
             ),
             (
@@ -2388,7 +2512,7 @@ mod tests {
             (
                 "seatbelt",
                 &[
-                    "clone mode: the backend's --config names no python, pins, git and gitClosure (the clone's pins, and the host's look at its commits with git in a container)",
+                    "clone mode: the backend's --config names no python, pins, git and gitClosure (under the closure image: runGit, a git the image holds) (the clone's pins, and the host's look at its commits with git in a container)",
                 ],
             ),
             ("sibling", &[]),
@@ -4196,7 +4320,7 @@ mod tests {
             go_clone(&p, &l, Engine::Podman, None).unwrap_err(),
             [
                 "the same-path-clone guarantee",
-                "clone mode: the backend's --config names no python, pins, git and gitClosure (the clone's pins, and the host's look at its commits with git in a container)"
+                "clone mode: the backend's --config names no python, pins, git and gitClosure (under the closure image: runGit, a git the image holds) (the clone's pins, and the host's look at its commits with git in a container)"
             ]
         );
         let (p, l, _) = cloned(false);
@@ -4372,5 +4496,147 @@ mod tests {
             gaps.len() == 1 && gaps[0].contains("runPython /nix/store/y-python"),
             "{gaps:?}"
         );
+    }
+
+    /// pot phase 2, step 7: clone mode under the closure image renders as it does binding the store (the clone at the
+    /// workspace's original path, with its pins), from the image, with no store path bound.
+    #[test]
+    fn under_the_closure_image_a_clone_runs_at_the_original_path_from_the_image() {
+        let (mut p, l, cps) = cloned(true);
+        p.backend.proved.retain(|g| g != "closure-store");
+        let img = image(Some("/img"));
+        let paths = paths();
+        for (engine, docker_image) in [(Engine::Podman, DOCKER_IMAGE), (Engine::Docker, "pot-root-x:1")] {
+            let plan = render(&Inputs {
+                policy: &p,
+                launch: &l,
+                paths: &paths,
+                engine,
+                program: engine.name(),
+                image: docker_image,
+                rundir: "/r",
+                base_closure: &[],
+                net: None,
+                look: Some(&look_tools()),
+                broker: None,
+                nix_socat: None,
+                clones: Some(&cps),
+                closure_image: Some(&img),
+                host: &nothing(),
+            })
+            .unwrap_or_else(|g| panic!("{engine:?}: {g:?}"));
+            let ls = lines(&plan);
+            let w = p.workspace[0].path.clone();
+            assert!(
+                ls.iter().any(|x| x.contains(&format!("/s/clones/ab12:{w}:rw"))
+                    || x.contains(&format!("source=/s/clones/ab12,target={w}"))),
+                "{engine:?}: {ls:#?}"
+            );
+            assert!(
+                !ls.iter()
+                    .any(|x| x.contains("--volume /nix/store") || x.contains("source=/nix/store")),
+                "{ls:#?}"
+            );
+            assert_eq!(
+                plan.root,
+                [if engine == Engine::Podman {
+                    "ab".repeat(32)
+                } else {
+                    docker_image.to_string()
+                }]
+            );
+        }
+    }
+
+    fn git_look<'a>(
+        engine: Engine,
+        closure: &'a [String],
+        img: Option<&'a ImageMode>,
+        git: &'a str,
+    ) -> GitLook<'a> {
+        GitLook {
+            engine,
+            program: engine.name(),
+            state: "/r/gitlook/1-2",
+            ids: "1000:100",
+            clone: "/s/clones/ab12",
+            cwd: "/clone",
+            git,
+            closure,
+            docker_image: if img.is_some() {
+                "pot-root-x:1"
+            } else {
+                DOCKER_IMAGE
+            },
+            closure_image: img,
+        }
+    }
+
+    /// Clone mode's look binding the store: podman's empty rootfs (docker's empty image) with git's closure bound
+    /// read-only, the clone read-only at /clone, no network, and the host's git with only its bin/ on PATH.
+    #[test]
+    fn the_clones_git_runs_from_its_closure_binding_the_store() {
+        let closure = ["/nix/store/g-git".to_string()];
+        let args = ["status".to_string()];
+        let git = "/nix/store/g-git/bin/git";
+        let a = git_look_argv(&git_look(Engine::Podman, &closure, None, git), &args).join(" ");
+        for want in [
+            "podman --root /r/gitlook/1-2/enginestore",
+            "--network none",
+            "--cap-drop all",
+            "--read-only",
+            "--volume /s/clones/ab12:/clone:ro",
+            "--volume /nix/store/g-git:/nix/store/g-git:ro",
+            "--env PATH=/nix/store/g-git/bin",
+            "--rootfs /r/gitlook/1-2/rootfs:O /nix/store/g-git/bin/git -C /clone",
+            "core.hooksPath=/dev/null",
+        ] {
+            assert!(a.contains(want), "{want}: {a}");
+        }
+        assert!(a.ends_with(" status"), "{a}");
+        assert!(!a.contains("additionalimagestore"), "{a}");
+        let a = git_look_argv(&git_look(Engine::Docker, &closure, None, git), &args).join(" ");
+        assert!(
+            a.contains("--mount type=bind,source=/nix/store/g-git,target=/nix/store/g-git,readonly"),
+            "{a}"
+        );
+        assert!(
+            a.contains(&format!("{DOCKER_IMAGE} /nix/store/g-git/bin/git -C /clone")),
+            "{a}"
+        );
+    }
+
+    /// Under the closure image the look's container is the image itself, never pulled (podman by its ID, beside the
+    /// store it was loaded into; docker by its name), with no store path bound; it runs the image's git.
+    #[test]
+    fn under_the_closure_image_the_clones_git_runs_from_the_image() {
+        let img = image(Some("/img"));
+        let args = ["status".to_string()];
+        let git = "/nix/store/g-git/bin/git";
+        let a = git_look_argv(&git_look(Engine::Podman, &[], Some(&img), git), &args).join(" ");
+        assert!(
+            a.starts_with("podman --root /r/gitlook/1-2/enginestore --runroot /r/gitlook/1-2/engineroot --tmpdir /r/gitlook/1-2/enginetmp --storage-opt additionalimagestore=/img run "),
+            "{a}"
+        );
+        assert!(a.contains("--pull never"), "{a}");
+        assert!(a.contains("--env PATH=/nix/store/g-git/bin "), "{a}");
+        assert!(
+            a.contains(&format!(
+                " {} /nix/store/g-git/bin/git -C /clone",
+                "ab".repeat(32)
+            )),
+            "{a}"
+        );
+        assert!(!a.contains("--rootfs") && !a.contains("/nix/store/g-git:"), "{a}");
+        assert!(
+            a.contains("--volume /s/clones/ab12:/clone:ro") && a.contains("--network none"),
+            "{a}"
+        );
+        let a = git_look_argv(&git_look(Engine::Docker, &[], Some(&img), git), &args).join(" ");
+        assert!(
+            a.contains("--pull never") && a.contains("pot-root-x:1 /nix/store/g-git/bin/git -C /clone"),
+            "{a}"
+        );
+        assert!(!a.contains("source=/nix/store"), "{a}");
     }
 }

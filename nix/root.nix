@@ -334,12 +334,15 @@ let
       export = { version = 1; image = "./image.json"; imagePaths = "./image-paths"; imageBins = "./image-bins";
         hostStore = "./store"; kits = "./kits.json"; config = "./container.json"; };
     };
-    # the backend's config: what a run binds and runs, in the image; the host's programs (python, proxy, broker,
-    # pins, git, the engine) are the host's and the release's, which bin/pot names
+    # the backend's config: what a run binds and runs, in the image (runGit: the git clone mode's look runs there);
+    # the host's programs (python, proxy, broker, pins, git, the engine) are the host's and the release's, which
+    # bin/pot names
     config = builtins.toJSON {
       inherit (linuxConfig) sh shell env cacert terminfo tzdir socat;
       shim = "${potSrc}/shim.py";
       runPython = linuxConfig.python;
+      # clone mode's look runs the image's git in a container of its own (the host's git runs only in pot's staging)
+      runGit = linuxConfig.git;
       store = "image";
       imagePaths = "./image-paths";
       hostStore = "./store";

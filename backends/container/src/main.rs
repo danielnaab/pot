@@ -2144,9 +2144,12 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
     Ok(code)
 }
 
+/// What clone mode needs of the config, as a refusal names it.
+const CLONE_TOOLS: &str = render::CLONE_TOOLS;
+
 /// Clone mode's sandbox for git (bwrap's `sandboxed_git`, Seatbelt's): `git -C CWD ARGS` in a container of its own,
-/// with the run's clone (one of policy.json's clones, its own real path) read-only at /clone, git's closure read-only,
-/// `--network none`, an empty read-only root with its own /tmp as HOME, no capability, and git told to read no system
+/// with the run's clone (one of policy.json's clones, its own real path) read-only at /clone, git's closure read-only
+/// (or, under the closure image, the pinned image as its root and its `runGit`), `--network none`, an empty read-only root with its own /tmp as HOME, no capability, and git told to read no system
 /// or global configuration, run no hook and start no fsmonitor; stdin and stdout are the caller's (upload-pack speaks
 /// over them). Its engine state is a folder of its own in the run folder's `gitlook/`, removed with the container
 /// before it returns. Returns git's status.
@@ -2163,7 +2166,7 @@ fn sandboxed_git(
     let refuse = |m: String| Refusal::new(&p.context, format!("the clone's git: {m}"));
     let t = cfg
         .clone_tools()
-        .ok_or_else(|| refuse("the backend's --config names no python, pins, git and gitClosure".into()))?;
+        .ok_or_else(|| refuse(format!("the backend's --config names no {CLONE_TOOLS}")))?;
     let c = clone.to_string_lossy().into_owned();
     if !p.workspace.iter().any(|w| w.clone.as_deref() == Some(c.as_str()))
         || fs::canonicalize(clone).ok().as_deref() != Some(clone)
@@ -2187,8 +2190,6 @@ fn sandboxed_git(
         .map_err(|e| refuse(format!("{}: {e}", g.display())))?;
     let gs = g.to_string_lossy().into_owned();
     let (e, program) = engine(cfg).map_err(refuse)?;
-    let o = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    let mut argv = vec![program.clone()];
     // L1: the run's seccomp profile, for the look's containers too
     write_new(&g.join("seccomp.json"), render::SECCOMP_PROFILE.as_bytes(), 0o444)
         .map_err(|err| refuse(err.to_string()))?;
@@ -2210,12 +2211,15 @@ fn sandboxed_git(
                     )
                 })
                 .and_then(|()| {
-                    ["enginehome", "enginestore", "rootfs"]
-                        .iter()
-                        .try_for_each(|d| dir_new(&g.join(d)))
+                    // the closure image is the root: no rootfs
+                    let dirs: &[&str] = if cfg.store.as_deref() == Some("image") {
+                        &["enginehome", "enginestore"]
+                    } else {
+                        &["enginehome", "enginestore", "rootfs"]
+                    };
+                    dirs.iter().try_for_each(|d| dir_new(&g.join(d)))
                 });
             made.map_err(|err| refuse(err.to_string()))?;
-            argv.extend(render::podman_globals(&gs));
             vec![
                 ("CONTAINERS_CONF".into(), format!("{gs}/containers.conf")),
                 ("CONTAINERS_STORAGE_CONF".into(), format!("{gs}/storage.conf")),
@@ -2228,83 +2232,47 @@ fn sandboxed_git(
         }
     };
     let image = cfg.image.clone().unwrap_or_else(|| render::DOCKER_IMAGE.into());
-    if e == Engine::Docker {
-        docker_image(&program, &set, &image).map_err(refuse)?;
-    }
     let ids = format!("{}:{}", l.uid, l.gid);
-    argv.extend(o(&[
-        "run",
-        "--interactive",
-        "--log-driver",
-        "none",
-        "--cidfile",
-        &format!("{gs}/container.id"),
-        "--hostname",
-        "pot",
-        "--network",
-        "none",
-        "--ipc",
-        "private",
-        "--cgroupns",
-        "private",
-        "--cap-drop",
-        "all",
-        "--security-opt",
-        "no-new-privileges",
-        "--security-opt",
-        &format!("seccomp={gs}/seccomp.json"),
-        "--read-only",
-        "--user",
-        &ids,
-    ]));
-    match e {
-        Engine::Podman => argv.extend(o(&[
-            "--userns",
-            "keep-id",
-            "--passwd=false",
-            "--tmpfs",
-            "/tmp:rw,nosuid,nodev,mode=1777,notmpcopyup",
-        ])),
-        Engine::Docker => argv.extend(o(&[
-            "--pull",
-            "never",
-            "--name",
-            &lifecycle::docker_name(&gs),
-            "--entrypoint",
-            "",
-            "--tmpfs",
-            "/tmp:rw,nosuid,nodev,mode=1777",
-        ])),
+    let pinned = cfg.image_mode().map_err(refuse)?;
+    let argv = render::git_look_argv(
+        &render::GitLook {
+            engine: e,
+            program: &program,
+            state: &gs,
+            ids: &ids,
+            clone: &c,
+            cwd,
+            git: &t.git,
+            closure: &t.closure,
+            docker_image: &image,
+            closure_image: pinned.as_ref(),
+        },
+        args,
+    );
+    // the image, as the run's own: the closure image as it was pinned (never pulled), or docker's empty image
+    match (&pinned, e) {
+        (Some(img), Engine::Podman) if img.image_store.is_none() => {
+            return Err(refuse(
+                "the closure image under podman: the backend's --config names no imageStore (the store the image was loaded into)".into(),
+            ));
+        }
+        (Some(img), _) => {
+            let name = if e == Engine::Podman {
+                img.hex().to_string()
+            } else {
+                image.clone()
+            };
+            let globals = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| *a != "run")
+                .cloned()
+                .collect::<Vec<_>>();
+            closure_image(&program, &set, &globals, &name, img, e).map_err(refuse)?;
+        }
+        (None, Engine::Docker) => docker_image(&program, &set, &image).map_err(refuse)?,
+        (None, Engine::Podman) => {}
     }
-    argv.extend(render::bind_opt(e, &c, "/clone", true).args);
-    for s in &t.closure {
-        argv.extend(render::bind_opt(e, s, s, true).args);
-    }
-    let bin = t.look.git.rsplit_once('/').map_or("/", |(d, _)| d).to_string();
-    for v in [
-        "HOME=/tmp".to_string(),
-        format!("PATH={bin}"),
-        "GIT_CONFIG_NOSYSTEM=1".into(),
-        "GIT_CONFIG_GLOBAL=/dev/null".into(),
-    ] {
-        argv.extend(["--env".to_string(), v]);
-    }
-    match e {
-        Engine::Podman => argv.extend(["--rootfs".to_string(), format!("{gs}/rootfs:O")]),
-        Engine::Docker => argv.push(image),
-    }
-    argv.extend(o(&[
-        &t.look.git,
-        "-C",
-        cwd,
-        "-c",
-        "safe.directory=*",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-    ]));
-    argv.extend(args.iter().cloned());
     let status = engine::command(
         &argv[0],
         engine::KEEP
@@ -2340,7 +2308,7 @@ fn sandboxed_git(
 fn clone_look(cfg: &Config, cfg_path: Option<&Path>, rundir: &Path) -> Result<serde_json::Value, String> {
     let t = cfg
         .clone_tools()
-        .ok_or("clone mode: the backend's --config names no python, pins, git and gitClosure")?;
+        .ok_or_else(|| format!("clone mode: the backend's --config names no {CLONE_TOOLS}"))?;
     let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
     let cfg_path = cfg_path
         .and_then(|c| fs::canonicalize(c).ok())

@@ -162,7 +162,8 @@
           assert c["store"] == "image" and c["imageId"] == p["id"] and c["imageLayers"] == p["layers"] and c["image"] == p["ref"]
           assert c["runPython"].endswith("/bin/python3") and "python" not in c and "git" not in c
           paths = set(open("image-paths").read().split())
-          for k in ("sh", "shell", "env", "socat", "runPython", "shim"):
+          assert c["runGit"].endswith("/bin/git") and "gitClosure" not in c
+          for k in ("sh", "shell", "env", "socat", "runPython", "shim", "runGit"):
               assert "/".join(c[k].split("/")[:4]) in paths, k
           for k in ("sh", "env", "cacert"):
               assert os.path.isfile("store/" + c[k][len("/nix/store/"):]), k

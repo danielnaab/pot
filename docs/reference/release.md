@@ -90,8 +90,8 @@ takes the export's copy of it. What the run runs (the entry's shell and `stat`, 
 `git`, the engine) on the host. **closure-store is not claimed:** the run sees the root's whole closure, not only its
 own kits' (narrower than the `/nix/store` bind it replaces, wider than bubblewrap's per-run closure); `probe` does not
 list it and every start of an exported root says `container lacks closure-store` (decided 2026-12-01: one image per
-root in v1). Refused under the image: the `nix` binding, and clone mode (`pot dispatch`), whose look runs git from
-`gitClosure` binds.
+root in v1). Refused under the image: the `nix` binding. Clone mode (`pot dispatch`) runs under it
+([below](#clone-mode-under-the-image)).
 
 ### A root for a host without Nix
 
@@ -101,7 +101,7 @@ machine; }`), a folder the workflow carries, and `passthru.export.passthru.image
 | Path | What |
 |---|---|
 | `root.json` | The root's manifest, with `export` (version 1, naming the files below), `machine` (default `ci`), `defaultBackend = "container"`, and `grantsFile` `./grants.json` when the export has grants |
-| `container.json` | The backend's config: `store = "image"`, the store paths a run binds and runs as the image holds them, the image's `imageId`, `imageLayers` and name (`image`), `runPython` (the image's python), `imagePaths` and `hostStore` |
+| `container.json` | The backend's config: `store = "image"`, the store paths a run binds and runs as the image holds them, the image's `imageId`, `imageLayers` and name (`image`), `runPython` (the image's python), `runGit` (the image's git, for clone mode's look), `imagePaths` and `hostStore` |
 | `image.json` | The image's pin: `id`, `layers`, `ref`, `config` |
 | `image-paths`, `image-bins` | The image's store paths, and every program under their `bin/` (the core's "is this command in the run", which reads no store here) |
 | `store/` | Copies of the store files the host reads or binds, at their paths below `/nix/store`: the closure list, `/bin/sh`'s, `env`, the CA bundle, every file source a manifest names, pot's launcher, the signers files, each resolved kit's `kit.json`, `closure` and `bin/` |
@@ -143,6 +143,19 @@ exported root and the repository at that commit, which writes `machines.ci`; `ex
 carries it as `grants.json`. A grant names the kits' digests, so a changed kit asks for a new export and grant, as a
 changed kit asks a person. Tested with fixture grants (`tests/test_release.py`); no grant was made for this slice.
 
+### Clone mode under the image
+
+Built (2026-12-03). `pot dispatch` with an exported root, as binding the store: pot's core makes the clone on the host
+with the host's git (`POT_GIT_PROGRAM`), the run sees it at the workspace's original path (`same-path-clone`), and
+`pot review RUN --fetch` takes its commits. The host's look after the run (`clonelook.py`, bwrap's `clone_after`) runs
+each of the clone's git commands in a container of its own; under the image that container starts from the same
+pinned image, checked before its engine starts as a run's is, binds no store path, and runs the export's `runGit`
+(the image's `gitMinimal`), where binding the store it binds `gitClosure` and runs the root's git. Its other limits
+are unchanged: the clone read-only at `/clone`, no network, no capability, a read-only root, no system or global git
+configuration, no hooks. It sees the image's whole closure, read-only, as the run does: the closure-store decision
+(one image per root), not a new one. An export from before this has no `runGit`, and pot refuses clone mode under
+it as before, naming `runGit`.
+
 ### The GitHub action
 
 [examples/pot-action](../../examples/pot-action/README.md) (plan step 8) installs this tarball against a pinned
@@ -158,9 +171,15 @@ load`); the release tarball unpacked; then `bin/pot --root EXPORT hello` in a gi
 startup line `pot: work · ws · … · container lacks closure-store · pot explain`, and left only the run's record. The
 host's `python3` and `git` were themselves Nix-built here; a host without `/nix` is not exercised yet.
 
+On 2026-12-03, the same way (the export of a root with one kit command, `sh`, with git and coreutils as its tools;
+docker 27.5.1 and rootless podman 5.8.9, the image in a scratch store): `bin/pot --root EXPORT dispatch sh -c '…'` in
+a git checkout, under `env -i` with a `PATH` of `python3`, `git`, `sh`, coreutils and the setuid wrappers only (no
+`nix`), committed in the clone at the checkout's own path, and the host's look staged the commit (`1 commit on
+main`); `pot review RUN --fetch` brought it into the checkout as `pot-RUN/main`, with the checkout's files untouched
+and no look's engine state left, under each engine.
+
 ## What is next
 
-- Clone mode (`pot dispatch`) under the closure image: its look runs git from `gitClosure` binds.
 - A run on a GitHub-hosted runner, through `danielnaab/pot-action`, and a host without `/nix` at all.
 - The homelab release job that builds the export and image ([Decisions](#decisions)).
 
