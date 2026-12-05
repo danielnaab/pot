@@ -221,6 +221,27 @@ and logs them as the run's `after` event ([runs/1](../../contracts/runs-1.md): a
 `commits`). A commit elsewhere (another branch left off `HEAD`, another worktree) is not looked at. The look reads
 git only: it is a record of what happened, not a gate.
 
+Since 0.10.0 the look tells apart the commits a fetch brought, such as a forge's merge commits that `git pull`
+put on `HEAD`. It reads the remote-tracking branches' reflogs since the start: a commit is fetched when a tip that a
+fetch or pull wrote reaches it, and no start tip and no tip the run pushed (`update by push`) does. A commit the run
+pushed stays its own even once a forge merges it and the run pulls; a merge or rebase the run makes locally is its
+own. Fetched commits stay in the event (`commits`, `signatures`, and `fetched` names them) and in `pot runs ID`, and
+are counted apart on the first line; they leave the unsigned count, the signer rows and ATTENTION. When a remote
+branch moved with no reflog to say how (`core.logAllRefUpdates` off, or the reflog removed), nothing is told apart:
+every new commit counts as the run's, as before, and pot says so. A run that can write `.git` can forge a reflog,
+which is why the fetched commits are listed, never dropped.
+
+Signatures are grouped by kind. A good signature by a key that `gpg.ssh.allowedSignersFile` doesn't list (`%G?`
+`U`) is one row per key, and one ATTENTION item per key (`unknown signer SHA256:…`), never one per
+commit; listing the key in the signers file clears it. A bad signature (`B`, or `R`, a revoked key) is counted on the
+first line and is ATTENTION (`N bad signatures`). An unsigned commit (`N`) counts as unsigned, as before:
+
+```
+pot: host run 41c7 · 3 commits on HEAD · 64 fetched · 1 unsigned
+  2 commits signed by SHA256:v44e+alpbuTk05IWtB/qeWc3vbglKoAeDAtmL6U3y0Y (not in gpg.ssh.allowedSignersFile)
+  9f8e7d6c5 N -  wip
+```
+
 ### trailer
 
 `pot trailer MSGFILE [SOURCE [SHA]]` is git's `prepare-commit-msg` hook. With `POT_RUN` set to a run's id, it adds
@@ -1629,7 +1650,8 @@ pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [-
   ```
 
   ATTENTION is the host's findings after the run, never a bare commit count: `N unsigned` (only when your git
-  config signs, until the run is fetched), `root: FILE (programs.pot)`, `root: pot/grants.json` or `root changed`,
+  config signs, until the run is fetched), and for a `pot host` run, whose fetched commits are in none of these,
+  `N bad signatures` and `unknown signer KEY` (one per key, until it is in `gpg.ssh.allowedSignersFile`: [host](#host)), `root: FILE (programs.pot)`, `root: pot/grants.json` or `root changed`,
   `host-run: FILE`, `agent config: FILE` (a clone's [proposal](#protected-paths), v2.19.1), `repo kit: FILE` (only the repo kit's own files: its flake directory, or the top's `flake.nix`
   and `flake.lock`, and only where there is a repo kit), `gitlinks: PATH`, `fetch failed: …`, `N new git metadata paths` and `N denied: HOST`. A fetched
   run with no other finding drops off the list. With nothing to show, it prints
@@ -1723,8 +1745,9 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
   with `next       start it again`; a stopped dispatch's next adds its clone: `next       pot grant flexion-assistant ·
   its clone is kept until 2026-12-02: pot review ID --discard`), `ended      DATE · exit S · DURATION`, or
   `ended      unknown: pot ended without an exit (killed or crashed)`; `clone` (the base, commits, unsigned, size,
-  `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files), a `note` row for each submodule whose own
-  submodules were not cloned, `attention`, and `next` (for review,
+  `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files), for a `pot host` run `commits    N on HEAD
+  · M fetched · pot runs ID --json` (and `note       fetched commits not told apart (no reflog for REF)`), a `note`
+  row for each submodule whose own submodules were not cloned, `attention`, and `next` (for review,
   `pot review ID · pot review ID --fetch`, or after a failed staging with nothing staged `pot review ID · pot review ID --discard (the staging fetch failed: nothing to fetch)`; for stopped, the fix):
 
   ```

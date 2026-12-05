@@ -313,6 +313,45 @@
           "more": {
             "type": "integer"
           },
+          "fetched": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "fetched_more": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "no_reflog": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unknown_signers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "key",
+                "commits"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "commits": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          "bad": {
+            "type": "integer",
+            "minimum": 0
+          },
           "signatures": {
             "type": "array",
             "items": {

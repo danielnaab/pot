@@ -5,6 +5,25 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Changed
+
+- **`pot host`'s after look tells fetched commits apart from the run's own** ([host](docs/reference/pot.md#host)).
+  A forge's merge commits that a `git pull` put on `HEAD` no longer count as the run's: by the remote-tracking
+  reflogs since the start, a commit is fetched when a tip a fetch or pull wrote reaches it, and no start tip and no
+  tip the run pushed does (so a commit the run pushed stays its own once the forge merges it and the run pulls).
+  Fetched commits stay in the `after` event's `commits` and `signatures`, are named in its new `fetched` (and
+  `fetched_more`), and are counted apart on the first line (`3 commits on HEAD · 64 fetched`) and in `pot runs ID`'s
+  new `commits` row; they leave the unsigned count, the signer rows and ATTENTION. When a remote branch moved with no
+  reflog (`core.logAllRefUpdates` off), nothing is told apart, as before, and pot says so (`no_reflog`).
+- **An unknown signer is one finding per key, and a bad signature is a finding** ([host](docs/reference/pot.md#host),
+  [pot review](docs/reference/pot.md#pot-review)). A good signature by a key the signers file doesn't list (`%G?`
+  `U`) is grouped into one row and one ATTENTION item per key (`unknown signer SHA256:…`), which
+  listing the key clears; the per-commit lines leave those commits out. A bad signature (`B`, or `R`) was silent and
+  is now counted on the first line and in ATTENTION (`N bad signatures`). Unsigned (`N`) is unchanged. The `after`
+  event gains `unknown_signers` and `bad`: values that [runs/1](contracts/runs-1.md) adds, so it stays version 1.
+
 ## v0.9.0 - 2026-12-05
 
 ### Added

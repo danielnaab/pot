@@ -57,7 +57,8 @@ def plural(n, word):
 
 def attention(after, fetched=False):
     """The ATTENTION items (design §9): the host's after findings. A commit count alone is not one; unsigned
-    commits are, when the host signs, until they are fetched."""
+    commits are, when the host signs, until they are fetched; so are bad signatures, and each unknown signer's
+    key. Commits a fetch brought during the run (the after event's `fetched`) are in none of these."""
     out = []
     if not after:
         return out
@@ -65,6 +66,11 @@ def attention(after, fetched=False):
         out.append("fetch failed: " + after["fetch_failed"])
     if after.get("unsigned") and after.get("signs") and not fetched:
         out.append(f"{after['unsigned']} unsigned")
+    if after.get("bad"):
+        out.append(plural(after["bad"], "bad signature"))
+    for u in after.get("unknown_signers") or []:
+        # one item per key, never per commit: listing the key in the signers file clears it
+        out.append(f"unknown signer {u.get('key')}")
     if after.get("root_attention"):
         out.append("root: " + ", ".join(after["root_attention"]))
     elif after.get("root_repo_change"):
