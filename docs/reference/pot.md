@@ -1742,7 +1742,7 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
 
 - **`pot runs ID`:** the rows `run`, `command`, `started` (`, by a person` or `, by a script`, and `, in the
   background`), for a run started in a Rex pane `pane       rex BLOCK` (the start event's `rexBlock`, an id `rex` takes
-  with `-b`; none under tmux), then `stopped    exit 125 (grant)` (or `(guarantee)`; `· granted since: start it again` once its kits are granted,
+  with `-b`; none under tmux), for a run that claims a [thread](#threads) `thread     THREAD`, then `stopped    exit 125 (grant)` (or `(guarantee)`; `· granted since: start it again` once its kits are granted,
   with `next       start it again`; a stopped dispatch's next adds its clone: `next       pot grant flexion-assistant ·
   its clone is kept until 2026-12-02: pot review ID --discard`), `ended      DATE · exit S · DURATION`, or
   `ended      unknown: pot ended without an exit (killed or crashed)`; `clone` (the base, commits, unsigned, size,
@@ -1954,6 +1954,17 @@ it is the terminal's foreground (a background job's write would stop it, under `
   | unset or `auto` | in Rex (`REX_BLOCK` set), unless under tmux (`TMUX` set), which drops an OSC it doesn't know |
   | `on` | in any terminal; one that doesn't know OSC 7501 ignores it |
   | `off` | never |
+
+### Threads
+
+A thread is one piece of work that may take many runs. Set `POT_THREAD` where you start pot, to the path of its task
+record (`notebook/tasks/2026-12/axel-trial.md`) or to free text, and each run's log names it, for `pot host` and a
+run stopped at a grant too. An Axel session's `AXEL_THREAD` is kept beside it, as Axel's own id.
+
+- It is a claim (`by: run` in the [log](../../contracts/runs-1.md#the-run-log)): whoever started pot set it. pot never
+  opens the path, and no grant, policy or check reads it.
+- pot keeps one line of at most 512 bytes, without control characters.
+- A sandboxed run's command doesn't get the variable; `pot host`'s does, as it gets the whole environment.
 
 ### Inside a run
 

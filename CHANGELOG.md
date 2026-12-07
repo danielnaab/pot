@@ -19,6 +19,10 @@ v2.14.0's `sandbox` on).
   event gains `rexBlock`, pot's `REX_BLOCK` (`null` outside Rex and under tmux, whose server may hold another pane's),
   for `pot host` too, and `pot runs ID` shows it as `pane       rex BLOCK`. It is a key that
   [runs/1](contracts/runs-1.md) adds to an event, so it stays version 1; the record (`--json`) is unchanged.
+- **A run can name its thread: `POT_THREAD`** ([Threads](docs/reference/pot.md#threads)). Set it to a task record's
+  path, or to free text, and the run's log gains a `thread` event, marked as the run's claim (`by: run`), with
+  `AXEL_THREAD` kept beside it as `external.axel`; `pot runs ID` shows it. An event kind that
+  [runs/1](contracts/runs-1.md) adds, so it stays version 1; the record (`--json`) is unchanged.
 
 ### Changed
 

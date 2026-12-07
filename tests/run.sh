@@ -634,6 +634,23 @@ STUB
   refuse "status: none under tmux" holds $'\e]7501;'
   out=$(st_ POT_STATUS=on host true)
   expect "status: pot host, done" holds $'\e]7501;state=done:id=pot:app=pot:'
+  # the thread a run claims (POT_THREAD): an event by the run, for work and host alike; none without it
+  local how tlog
+  for how in "" host; do
+    # shellcheck disable=SC2016,SC2086 # the command's shell expands it; no word when how is empty
+    ran "pot: POT_THREAD (${how:-work})" env -u AXEL_THREAD -u CLAUDECODE -u CODEX_SANDBOX -u POT POT_QUIET=1 POT_THREAD=notes/tasks/a.md "$work/sbr/bin/pot" $how bash -c 'echo "run=$POT_RUN"'
+    brid=$(sed -n 's/^run=//p' <<<"$out")
+    ran "pot: its log" sb_ runs "$brid" --follow --json
+    tlog=$(jq -r 'select(.ev == "thread") | "\(.by) \(.thread)"' <<<"$out")
+    expect "the run claims its thread" test "$tlog" = "run notes/tasks/a.md"
+    ran "pot: pot runs ID, a run with a thread" sb_ runs "$brid"
+    expect "shows it" holds "thread     notes/tasks/a.md"
+  done
+  # shellcheck disable=SC2016 # the command's shell expands it
+  ran "pot: no thread" env -u AXEL_THREAD -u POT_THREAD -u CLAUDECODE -u CODEX_SANDBOX -u POT POT_QUIET=1 "$work/sbr/bin/pot" bash -c 'echo "run=$POT_RUN"'
+  brid=$(sed -n 's/^run=//p' <<<"$out")
+  ran "pot: its log" sb_ runs "$brid" --follow --json
+  refuse "no thread event" holds '"ev":"thread"'
   # pot host: POT_RUN, the after look, the log's after event
   git_ config hook.pot-trailer.event prepare-commit-msg && git_ config hook.pot-trailer.command "$work/sbr/bin/pot trailer"
   # shellcheck disable=SC2016 # the command's shell expands it
