@@ -211,7 +211,7 @@ pot clones your repository into its state, with no hard links, and mounts the cl
 inside the run. When the run ends, the host reads the clone's branches through a sandboxed `git upload-pack` with
 fsck into staging repositories it owns, and computes what to flag from there; it never opens the clone with host
 git. `--fetch` copies from staging. See [pot: dispatch](../reference/pot.md#dispatch) and
-[runs/1](../../contracts/runs-1.md).
+[runs/2](../../contracts/runs-2.md).
 
 ## Sources
 

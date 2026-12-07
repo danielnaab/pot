@@ -1,6 +1,6 @@
 """v2.21.0 (R0.5, attribution for host-level agents): `pot trailer`, git's prepare-commit-msg hook that writes
 `Pot-Run: ID` from POT_RUN; pot host's after look (the commits a host run left on HEAD, with their signatures); the
-run's gitconfig, which wires the hook; and runs/1's `commits` for a pot host run. Run with the other unit tests
+run's gitconfig, which wires the hook; and runs/2's `commits` for a pot host run. Run with the other unit tests
 (pot-unit); on any system."""
 import json
 import os

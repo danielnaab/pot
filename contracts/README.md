@@ -20,7 +20,7 @@ what graft v2.21.0's pot does ([CHANGELOG](../CHANGELOG.md)).
 **What a contract is.** Prose, a JSON Schema (2020-12) and golden fixtures, all owned by the producer: the prose
 says what the values mean, the schema what this release emits, and the fixtures are what readers test against.
 The producer tests that what it really emits validates; a reader tests against the fixtures, never against the
-producer's live output. `runs/1`, `trailer/1`, `policy.json/1`, `launch.json/1` and `doctor/1` have all three; the others are prose until their next change.
+producer's live output. `runs/2`, `trailer/1`, `policy.json/1`, `launch.json/1` and `doctor/1` have all three; the others are prose until their next change.
 
 | Contract | Version | Producer | Reader | Owner |
 |---|---|---|---|---|
@@ -29,7 +29,7 @@ producer's live output. `runs/1`, `trailer/1`, `policy.json/1`, `launch.json/1` 
 | [`pot-kits`](pot-kits-1.md) | 1 | `pot.lib.pot.kitsFor`, in the repository's evaluation | pot, at run start | pot |
 | [`grants`](grants-1.md) | 1, canonical 1 (frozen) | `pot grant` | pot, on each machine | pot |
 | [`run-env`](run-env-1.md) | 1 | pot's backends | tuteur's check inside a run, kit hooks, any program in a run | pot |
-| [`runs`](runs-1.md) | 1 | pot | workmux, Windmill jobs, later grove | pot |
+| [`runs`](runs-2.md) | 2 (since 0.10.0; [runs/1](runs-1.md) before) | pot | grove, meeting-kit's agent jobs | pot |
 | [`policy.json`](policy-1.md) | 1 | pot, for each run | pot's backends (bubblewrap, Seatbelt, a backend built apart), the run's own pot, pot-kits/1's wrappers | pot |
 | [`launch.json`](launch-1.md) | 1 | pot, for each run (a backend's `prepare` adds its keys) | pot's backends (bubblewrap, Seatbelt, a backend built apart), pot | pot |
 | [`trailer`](trailer-1.md) | 1 | `pot trailer` | tuteur's `ci signers`, later grove, any program that reads commits | pot |

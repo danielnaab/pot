@@ -58,7 +58,7 @@ USAGE = """usage: pot [VERB | CONTEXT] [FLAGS] [--] [CMD [ARGS...]]
   pot dispatch [--from REF] [--detach] --recipe NAME
                                 the same, running a kit recipe's fixed words (no CMD or ARGS)
   pot runs [RUN] [--json] [--follow] [--all]
-                                runs, from their logs (runs/1): running, exited, stopped, review
+                                runs, from their logs (runs/2): running, exited, stopped, review
   pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [--flags] [--json]
                                 what needs a person; one run's commits, fetched into refs/remotes/pot-RUN/*
   pot host --resume RUN CMD     a new host conversation, with run RUN's transcript as data
@@ -1830,7 +1830,7 @@ def now_iso():
 
 
 def proc_facts():
-    """What tells a running pot from a dead one later (runs/1): its pid, start time and boot."""
+    """What tells a running pot from a dead one later (runs/2): its pid, start time and boot."""
     pid = os.getpid()
     return {"pid": pid, "pidStart": R.proc_start(pid), "boot": R.boot_id()}
 
@@ -1877,7 +1877,7 @@ def pane_waiting():
 
 
 def stopped(host, root, rundir, rid, ctx, argv, reason, text, report=None, ws=None, flags=None, kits=(), cinfo=None):
-    """A 125: its start and stop events (runs/1's stopped), and the pane waiting when the run holds it. A dispatch's
+    """A 125: its start and stop events (runs/2's stopped), and the pane waiting when the run holds it. A dispatch's
     clone is recorded in the start event (F2), so --discard, keepDays and maxSize find it."""
     log_start(rundir, start_event(rid, ctx, None, argv, [{"id": k["kit"], "grant": k["status"]} for k in (report or {}).get("kits") or []],
                                   report, ws, flags or {}, cinfo, False, typed=argv))
@@ -4249,7 +4249,7 @@ def grant(host, root, flags, kits_named):
 
 
 def stopped_kits(host, root, context, flags):
-    """The kits that stopped runs (runs/1's stopped) wait for, in any workspace that still exists, each with its
+    """The kits that stopped runs (runs/2's stopped) wait for, in any workspace that still exists, each with its
     status recomputed there (never taken from the record) and still stale; sorted by name, each once."""
     here = os.path.realpath(os.getcwd())
     want = {}
@@ -4322,13 +4322,13 @@ def commit_grants(host, names, verb="pot grant"):
     return f"committed {shown} ({sha}); push it with {C.canon_path(top, host.home)}'s next push"
 
 
-# ---------------------------------------------------------------- runs/1: pot runs, pot review
+# ---------------------------------------------------------------- runs/2: pot runs, pot review
 
 RECOVER_WAIT = 15     # G1: seconds a reader waits for another pot's recovery of a run
 
 
 def load_record(host, rid, rundir, recover=True):
-    """A run's record (runs/1), from its log. A clone run whose pot died before its after event gets that
+    """A run's record (runs/2), from its log. A clone run whose pot died before its after event gets that
     event now: the same sandboxed fetch into staging (ruling 4), before the record is shown."""
     lf = os.path.join(rundir, "log.jsonl")
     ev = R.read_log(lf)
@@ -4538,7 +4538,7 @@ def record_text(rec, ev, rd=None, review=False):
     if rec["attention"]:
         lines.append("attention  " + visible(" · ".join(rec["attention"])))
     nxt = None
-    if rec["state"] == "review" and c and c.get("fetchFailed") and not (c["commits"] or c.get("scionCommits")):
+    if rec["state"] == "review" and c and c.get("fetchFailed") and not (c["commits"] or c.get("submoduleCommits")):
         # N1: nothing was staged, so there is nothing to fetch
         tail = f"pot review {rec['id']} --discard (the staging fetch failed: nothing to fetch)"
         nxt = tail if review else f"pot review {rec['id']} · {tail}"
@@ -4751,7 +4751,7 @@ def fetch_back(host, rec, ev, rd):
     if c.get("discarded"):
         raise C.Refusal(f"pot: run {rid}'s clone was discarded ({c['discarded'][:10]}); its log stays: pot runs {rid}")
     sd = staging_of(rd)
-    if not (c["commits"] or c.get("scionCommits")) or not sd:
+    if not (c["commits"] or c.get("submoduleCommits")) or not sd:
         print(f"pot: run {rid} has no commits to fetch")
         return 0
     src = (rec.get("workspace") or [{}])[0].get("path")
@@ -5264,7 +5264,7 @@ def inner(root, verb, flags, cmd, context=None):
         w = [{"id": x["id"], "path": x["path"]} for x in policy.get("workspace") or []]
         rec = {"version": R.RECORD_VERSION, "id": policy.get("run"), "state": "running", "context": ctxn,
                "mode": policy.get("mode"), "command": None, "argv": [], "workspace": w, "invoker": None, "detached": None,
-               "pane": None, "parent": None, "started": None, "ended": None, "exit": None, "lost": False, "stop": None,
+               "pane": None, "rexBlock": None, "thread": None, "parent": None, "started": None, "ended": None, "exit": None, "lost": False, "stop": None,
                "clone": None, "attention": [], "children": []}
         if flags.get("json"):
             print(json.dumps(rec if cmd else {"version": R.RECORD_VERSION, "runs": [rec]}))

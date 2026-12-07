@@ -17,15 +17,20 @@ v2.14.0's `sandbox` on).
   It is on in Rex outside tmux, and `POT_STATUS` (`auto`, `on`, `off`) changes that.
 - **A run's log names the Rex pane it was started from** ([pot runs](docs/reference/pot.md#pot-runs)). The `start`
   event gains `rexBlock`, pot's `REX_BLOCK` (`null` outside Rex and under tmux, whose server may hold another pane's),
-  for `pot host` too, and `pot runs ID` shows it as `pane       rex BLOCK`. It is a key that
-  [runs/1](contracts/runs-1.md) adds to an event, so it stays version 1; the record (`--json`) is unchanged.
+  for `pot host` too, and `pot runs ID` shows it as `pane       rex BLOCK`. The
+  record (`--json`) has it as `rexBlock` ([runs/2](contracts/runs-2.md)).
 - **A run can name its thread: `POT_THREAD`** ([Threads](docs/reference/pot.md#threads)). Set it to a task record's
   path, or to free text, and the run's log gains a `thread` event, marked as the run's claim (`by: run`), with
-  `AXEL_THREAD` kept beside it as `external.axel`; `pot runs ID` shows it. An event kind that
-  [runs/1](contracts/runs-1.md) adds, so it stays version 1; the record (`--json`) is unchanged.
+  `AXEL_THREAD` kept beside it as `external.axel`; `pot runs ID` shows it. The record
+  (`--json`) has it as `thread`, `{ by, name, external }` ([runs/2](contracts/runs-2.md)).
 
 ### Changed
 
+- **`pot runs --json` and `pot review --json` print [runs/2](contracts/runs-2.md)** (`"version": 2`). A record gains
+  `rexBlock` and `thread`, and `clone.scionCommits` is now `clone.submoduleCommits`
+  ([From runs/1](contracts/runs-2.md#from-runs1)). **Update readers first:** grove up to 0.7.2 refuses version 2, and
+  a script that reads `scionCommits // 0` would count a run with only submodule commits as one with none. Run logs
+  are unchanged, so an older pot still reads this one's state, and the reverse.
 - **serde_json 1.0.157** in the container backend, for two security advisories (one is RUSTSEC-2026-0650: crafted JSON
   could overflow the stack).
 - **`pot host`'s after look tells fetched commits apart from the run's own** ([host](docs/reference/pot.md#host)).
@@ -41,7 +46,7 @@ v2.14.0's `sandbox` on).
   `U`) is grouped into one row and one ATTENTION item per key (`unknown signer SHA256:…`), which
   listing the key clears; the per-commit lines leave those commits out. A bad signature (`B`, or `R`) was silent and
   is now counted on the first line and in ATTENTION (`N bad signatures`). Unsigned (`N`) is unchanged. The `after`
-  event gains `unknown_signers` and `bad`: values that [runs/1](contracts/runs-1.md) adds, so it stays version 1.
+  event gains `unknown_signers` and `bad`: keys that a log's event may gain in any version of [runs](contracts/runs-2.md).
 
 ## v0.9.0 - 2026-12-05
 

@@ -1,5 +1,5 @@
 {
- "version": 1,
+ "version": 2,
  "id": "9b0e",
  "state": "review",
  "context": "dispatch",
@@ -29,6 +29,14 @@
  "invoker": "person",
  "detached": true,
  "pane": "%12",
+ "rexBlock": null,
+ "thread": {
+  "by": "run",
+  "name": "notebook/tasks/2026-11/schema-v3.md",
+  "external": {
+   "axel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+ },
  "via": null,
  "parent": null,
  "started": "2026-11-17T14:02:11",
@@ -40,7 +48,7 @@
   "base": "c9996c5a1b2d",
   "branch": "main",
   "commits": 3,
-  "scionCommits": 0,
+  "submoduleCommits": 0,
   "unsigned": 1,
   "refs": {
    "main": "e91d2c7f3a10"

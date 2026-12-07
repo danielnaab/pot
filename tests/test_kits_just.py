@@ -90,7 +90,7 @@ class KitsJust(Fixture):
         self.kits_just(NEW)
         w = self.accepted()
         self.assertEqual([(m["input"], m["branch"]) for m in w["releaseMoves"]], [("tool", "main")])
-        # the moves alone: kits.just is no pin move (runs/1's accepted is unchanged)
+        # the moves alone: kits.just is no pin move (runs/2's accepted is unchanged)
         self.assertFalse(any("generated" in m for m in w["releaseMoves"]))
 
     def test_a_release_move_with_the_bundles_kits_just(self):
@@ -229,7 +229,7 @@ class KitsJust(Fixture):
 
 class Composed(unittest.TestCase):
     """compose: a source held by moves and a regenerated kits.just is a match; pot explain names the file; the run
-    record's start kits carry the moves alone (runs/1 unchanged)."""
+    record's start kits carry the moves alone (runs/2 unchanged)."""
 
     MOVE = {"input": "pot", "url": "https://github.com/danielnaab/pot.git", "commit": "c" * 40, "tag": "v0.9.0",
             "signer": "daniel@person"}

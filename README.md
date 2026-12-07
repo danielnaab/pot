@@ -110,7 +110,7 @@ and a flake but no `pot-kits` runs with none of its own kits or protections, and
 | [pot](docs/reference/pot.md) | The reference: every option, verb, message and limit |
 | [pot: siblings](docs/reference/pot-siblings.md) | Kit commands as siblings of a run |
 | [pot without Nix](docs/reference/release.md) | The release tarball and the closure image, for CI hosts without Nix (draft) |
-| [Contracts](contracts/README.md) | The formats pot shares: kit/1, pot-lib/1, pot-kits/1, grants/1, run-env/1, runs/1, trailer/1 |
+| [Contracts](contracts/README.md) | The formats pot shares: kit/1, pot-lib/1, pot-kits/1, grants/1, run-env/1, runs/2, trailer/1 |
 | [Decisions](docs/decisions.md) | Why pot works this way |
 | [Development](docs/development.md) | Change pot, test it, release it |
 | [CHANGELOG](CHANGELOG.md) | Releases, from 0.1.0 |

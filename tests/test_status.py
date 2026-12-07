@@ -56,7 +56,7 @@ class Sequence(unittest.TestCase):
 
 
 class Block(unittest.TestCase):
-    """The Rex pane a run was started from (runs/1's start event, rexBlock)."""
+    """The Rex pane a run was started from (runs/2's start event, rexBlock)."""
     def test_in_rex(self):
         self.assertEqual(S.rex_block({"REX_BLOCK": "block:01a2-b"}), "block:01a2-b")
 

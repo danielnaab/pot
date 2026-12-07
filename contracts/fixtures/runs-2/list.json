@@ -1,8 +1,8 @@
 {
- "version": 1,
+ "version": 2,
  "runs": [
   {
-   "version": 1,
+   "version": 2,
    "id": "7d21",
    "state": "exited",
    "context": "work",
@@ -18,6 +18,8 @@
    "invoker": "script",
    "detached": false,
    "pane": null,
+   "rexBlock": null,
+   "thread": null,
    "via": null,
    "parent": null,
    "started": "2026-11-20T16:40:00",
@@ -39,7 +41,7 @@
    ]
   },
   {
-   "version": 1,
+   "version": 2,
    "id": "c0f3",
    "state": "exited",
    "context": "work",
@@ -67,6 +69,8 @@
    "invoker": "run",
    "detached": false,
    "pane": null,
+   "rexBlock": null,
+   "thread": null,
    "via": "sibling",
    "parent": null,
    "started": "2026-11-20T10:05:12",
@@ -80,7 +84,7 @@
    "killed": "caller"
   },
   {
-   "version": 1,
+   "version": 2,
    "id": "41c7",
    "state": "stopped",
    "context": "work",
@@ -106,6 +110,8 @@
    "invoker": "person",
    "detached": false,
    "pane": null,
+   "rexBlock": "block:01a20000-0000-7000-8000-000000000001",
+   "thread": null,
    "via": null,
    "parent": null,
    "started": "2026-11-18T09:12:03",
@@ -130,7 +136,7 @@
    "children": []
   },
   {
-   "version": 1,
+   "version": 2,
    "id": "9b0e",
    "state": "review",
    "context": "dispatch",
@@ -160,6 +166,14 @@
    "invoker": "person",
    "detached": true,
    "pane": "%12",
+   "rexBlock": null,
+   "thread": {
+    "by": "run",
+    "name": "notebook/tasks/2026-11/schema-v3.md",
+    "external": {
+     "axel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+   },
    "via": null,
    "parent": null,
    "started": "2026-11-17T14:02:11",
@@ -171,7 +185,7 @@
     "base": "c9996c5a1b2d",
     "branch": "main",
     "commits": 3,
-    "scionCommits": 0,
+    "submoduleCommits": 0,
     "unsigned": 1,
     "refs": {
      "main": "e91d2c7f3a10"

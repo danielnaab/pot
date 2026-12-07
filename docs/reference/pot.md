@@ -10,7 +10,7 @@ steps, see [Run commands in pot](../guides/run-in-a-sandbox.md). For a move from
 with producers of kits are [pot's contracts](../../contracts/README.md): [kit](../../contracts/kit-1.md),
 [pot-lib](../../contracts/pot-lib-1.md), [pot-kits](../../contracts/pot-kits-1.md),
 [grants](../../contracts/grants-1.md), [run-env](../../contracts/run-env-1.md),
-[runs](../../contracts/runs-1.md) and [doctor](../../contracts/doctor-1.md), and the `Pot-Run:` [trailer](../../contracts/trailer-1.md).
+[runs](../../contracts/runs-2.md) and [doctor](../../contracts/doctor-1.md), and the `Pot-Run:` [trailer](../../contracts/trailer-1.md).
 
 Before 0.1.0, pot shipped inside graft, so a version such as v2.17.0 on this page is graft's release that changed
 pot; [CHANGELOG.md](../../CHANGELOG.md) starts at 0.1.0 and points at graft's for the earlier history.
@@ -64,7 +64,7 @@ Terms built from these:
 A producer's terms keep their meaning. With tuteur (graft before 0.1.0), a provider ships a kit in its provider
 file (`tuteur.nix`, or graft's `graft.nix`), and a consumer's own kit is its repo kit. A submodule at a release tag
 is how a provider's kit enters a workspace; the gitlink is the pin. Field names from graft's vocabulary stay in the
-v1 contracts: the bundle's `scions`, runs/1's `scionCommits`.
+contracts: the bundle's `scions`, and the `scions` key of a run log's `after` event.
 
 **Reach follows the command.** `pot claude` gets Claude's grant, the repo kit's, and the standing reach of the
 root kits that its context includes. **Output is untrusted**: after an in-place run, read the tree as you would
@@ -217,7 +217,7 @@ pot: host run 7f3a · 2 commits on HEAD
   9f8e7d6c5 N -  wip
 ```
 
-and logs them as the run's `after` event ([runs/1](../../contracts/runs-1.md): a `pot host` run's record has
+and logs them as the run's `after` event ([runs/2](../../contracts/runs-2.md): a `pot host` run's record has
 `commits`). A commit elsewhere (another branch left off `HEAD`, another worktree) is not looked at. The look reads
 git only: it is a record of what happened, not a gate.
 
@@ -921,7 +921,7 @@ person granted. The requests are still compared: a kit that asks for more asks, 
   before: it fails closed. The signers file is read at each check, so a key taken out of it stops a cached tag
   from verifying.
 - **Shown:** `pot explain` prints `accepted   release move to tuteur v0.3.0, signed by daniel@person (KIT)` for
-  each move, and the run record's `start` event gives the kit's moves as `accepted` ([runs/1](../../contracts/runs-1.md)).
+  each move, and the run record's `start` event gives the kit's moves as `accepted` ([runs/2](../../contracts/runs-2.md)).
   When a repo kit's changed source asks while `releaseSigners` is set, the diffstat in the prompt and the 125 message
   ends with why it is not a release move: `not a signed release move: flake.lock input nixpkgs moved, and is no
   signed release's`. A regenerated `kits.just` (0.9.0) adds `accepted   .patterns/kits.just regenerated from the
@@ -962,7 +962,7 @@ requests are still compared: a kit that asks for more asks.
 - **Shown:** `pot explain` prints `accepted   edge move to pot main@0123456789ab, signed by agent@host (KIT)` for
   each move, every startup line names it (`· edge move to pot main@0123456789ab, signed by agent@host (KIT) ·`), and
   the run record's `start` event gives it in the kit's `accepted` with `branch` in place of `tag`
-  ([runs/1](../../contracts/runs-1.md)). When a listed repo kit's changed source asks, the diffstat ends with
+  ([runs/2](../../contracts/runs-2.md)). When a listed repo kit's changed source asks, the diffstat ends with
   `not a signed release or edge move: WHY`.
 
 ### What pot checks at start
@@ -1189,7 +1189,7 @@ does; so does the [container backend](container.md#probe) under podman. docker's
 cgroup of its own, so a run under docker has no limits, with a terminal or without. policy.json's `proved` lists
 `resource-limits` only for a run that has them, and `backend.resources` says what the run got: its limits, or why it
 has none (`at a terminal`, `no user systemd`, `the container backend can't keep its run in pot's scope here`). The
-run's `start` event carries the same ([runs/1](../../contracts/runs-1.md)). `pot explain` at a terminal lists
+run's `start` event carries the same ([runs/2](../../contracts/runs-2.md)). `pot explain` at a terminal lists
 `resource-limits` among the backend's lacks; its `resources` row says that a run without a terminal gets the scope. `pot explain` has a
 `resources` row after `backend`:
 
@@ -1660,7 +1660,7 @@ pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [-
 - **Filters:** `--since T` and `--until T` (`2026-11-17`, `2026-11-17T14:00`, or `30m`, `2h`, `3d`; anything else is
   a usage error, `T: a time is 2026-11-17, 2026-11-17T14:00, or 30m, 2h, 3d`), and `--command NAME`. `--flags`
   adds the one-run flags each run used, with each one's permanent form. `--json` prints
-  `{ "version": 1, "runs": [ … ] }`, [runs/1](../../contracts/runs-1.md) records.
+  `{ "version": 2, "runs": [ … ] }`, [runs/2](../../contracts/runs-2.md) records.
 - **`pot review RUN`** prints the run's record ([pot runs](#pot-runs)), then `commits` (up to 40, `<sha> <subject>`)
   and the diffstat, read from the host's staging. Its `next` is `pot review RUN --fetch`. The `command` row, here
   and in `pot runs`, is the command as you typed it (with `@INSTANCE` when its kit has instances), not the program
@@ -1723,7 +1723,7 @@ pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [-
 pot runs [ID] [--json] [--follow] [--all]
 ```
 
-Every run in pot's state, as [runs/1](../../contracts/runs-1.md) records, computed from each run's log. The
+Every run in pot's state, as [runs/2](../../contracts/runs-2.md) records, computed from each run's log. The
 states are `running`, `exited` (also a run whose pot ended without an exit: killed or crashed), `stopped` (exit
 125), `review` (a clone with commits, its own or a submodule's, neither fetched nor discarded) and `pending`
 (reserved).
@@ -1762,7 +1762,7 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
   ```
 
   An unknown id: `pot runs: no run ffff in pot's state (pot runs lists them)` (exit 1).
-- **`--json`** prints one record on one line, or `{ "version": 1, "runs": [ … ] }`.
+- **`--json`** prints one record on one line, or `{ "version": 2, "runs": [ … ] }`.
 - **`--follow`:** `pot runs ID --follow` prints the run's events as they come, as lines `HH:MM:SS start CONTEXT
   ARGV`, `HH:MM:SS exit S`, `after N commits` (`(recovered)` when pot completed it later), `HH:MM:SS stopped (125,
   REASON)` and `denied HOST:PORT (Nx)`, until it ends, and exits with its status: 125 when it stopped, 1 when it was
@@ -1961,7 +1961,7 @@ A thread is one piece of work that may take many runs. Set `POT_THREAD` where yo
 record (`notebook/tasks/2026-12/axel-trial.md`) or to free text, and each run's log names it, for `pot host` and a
 run stopped at a grant too. An Axel session's `AXEL_THREAD` is kept beside it, as Axel's own id.
 
-- It is a claim (`by: run` in the [log](../../contracts/runs-1.md#the-run-log)): whoever started pot set it. pot never
+- It is a claim (`by: run` in the [log](../../contracts/runs-2.md#the-run-log)): whoever started pot set it. pot never
   opens the path, and no grant, policy or check reads it.
 - pot keeps one line of at most 512 bytes, without control characters.
 - A sandboxed run's command doesn't get the variable; `pot host`'s does, as it gets the whole environment.
@@ -2132,7 +2132,7 @@ under agent configuration names in the tree (at the base or a tip: `.pi/ext -> .
 a submodule's `.gitattributes` and the like are host-run too): `pot review` lists
 `agent config: .pi/settings.json` under ATTENTION, `pot review RUN` and `--fetch` print
 `changes agent configuration: .pi/settings.json (loads in agent sessions once merged)`, the exit line says
-`pot: the run changes agent configuration: …`, and runs/1's `clone.agentConfig` lists the paths. In place, nothing changes: agent configuration stays protected (and `.pi` sealed).
+`pot: the run changes agent configuration: …`, and runs/2's `clone.agentConfig` lists the paths. In place, nothing changes: agent configuration stays protected (and `.pi` sealed).
 
 In place, a protected file with a second hard link stops the run. A clone has no hard links to your repository
 (it is made with `--no-hardlinks`), so the check does not apply there. To change a protected file, edit it on the
@@ -2314,7 +2314,7 @@ The message says why. `pot` never runs the command with a weaker policy, a weake
 
 | Path | What |
 |---|---|
-| `runs/<id>/` | Each run's `policy.json`, `log.jsonl` (its record, [runs/1](../../contracts/runs-1.md)), `README.md`, `denials` and its other files. `<id>` is four hex digits. A 125 leaves one too, with its `stop` event. |
+| `runs/<id>/` | Each run's `policy.json`, `log.jsonl` (its record, [runs/2](../../contracts/runs-2.md)), `README.md`, `denials` and its other files. `<id>` is four hex digits. A 125 leaves one too, with its `stop` event. |
 | `runs/<id>/clone/` | A [dispatch](#dispatch) run's clone, with its submodules in `clone/.git/modules/`. Removed by `pot review ID --discard`, or by `keepDays` and `maxSize` once it needs no review. |
 | `runs/<id>/staging/<key>.git` | The host's bare copies of the clone's branches and its detached `HEAD` (`top.git`, or a submodule's path with `/` as `-`), which `--fetch` reads. |
 | `runs/<id>/output.log` | A `--detach` run's output. |
@@ -2690,7 +2690,7 @@ first on `PATH` wins; `command -v pot` says which.
 
 - [core/pot.py](../../core/pot.py): the command line, grants prompt, startup and exit lines, `pot why`, `pot init`
 - [core/seatbelt.py](../../core/seatbelt.py): the Seatbelt backend (macOS)
-- [core/runs.py](../../core/runs.py): runs/1 records from a run's log
+- [core/runs.py](../../core/runs.py): runs/2 records from a run's log
 - [core/status.py](../../core/status.py): the terminal status (OSC 7501)
 - [core/clones.py](../../core/clones.py): making, keeping and fetching dispatch clones
 - [core/compose.py](../../core/compose.py): composition, kit and request checks, grants, `pot explain`, policy.json

@@ -31,7 +31,7 @@ def enabled(env=None):
 
 
 def rex_block(env=None):
-    """The id of the Rex pane pot was started from (REX_BLOCK), for runs/1's start event; None outside Rex, and under
+    """The id of the Rex pane pot was started from (REX_BLOCK), for runs/2's start event; None outside Rex, and under
     tmux, whose server keeps the REX_BLOCK of the pane that started it. Only what looks like an id (a reader may pass
     it to rex)."""
     env = os.environ if env is None else env

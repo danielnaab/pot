@@ -29,7 +29,7 @@ Pot-Run: 7f3a
   lines. Read it with git's own parser, never with a search of the message:
   `git log --format='%(trailers:key=Pot-Run,valueonly)'`, or `git interpret-trailers --parse`. A `Pot-Run:` line
   anywhere else (the subject, the body) is no trailer.
-- **The value** is the run's id: four lowercase hex digits, the `id` of [runs/1](runs-1.md). With `POT_RUN` set to
+- **The value** is the run's id: four lowercase hex digits, the `id` of [runs/2](runs-2.md). With `POT_RUN` set to
   anything else, `pot trailer` writes nothing.
 - **Once.** `pot trailer` adds the trailer only when the message has none (`git interpret-trailers --if-exists
   doNothing`), so an amend keeps the run that made the commit first. A message that another tool edited may hold
@@ -53,7 +53,7 @@ trailer.
 
 - **A claim, not evidence.** The command in the run sets its own environment and its own messages, so it can
   write any `Pot-Run:` it likes, or none. What ties a commit to a run is the run's `after` event, which the host
-  writes ([runs/1](runs-1.md): a clone run's `clone`, a `pot host` run's `commits`). A reader that needs proof
+  writes ([runs/2](runs-2.md): a clone run's `clone`, a `pot host` run's `commits`). A reader that needs proof
   looks the id up with `pot runs ID --json` on the machine that ran it.
 - **Not unique across machines.** An id is unique in one pot state folder, not between machines.
 - **Absent is not "no run".** An editor's commit, a commit under an older git, and a commit made outside pot have

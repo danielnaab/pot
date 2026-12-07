@@ -141,11 +141,11 @@ container_root() {
 # The contracts' schemas are JSON Schema 2020-12, and their golden fixtures (what readers test against) validate.
 # What pot really prints is validated where it prints it: pot, dispatch, sibling, pi.
 sec_contracts() {
-  # runs/1: pot runs --json, and a log's lines
-  local rs=contracts/runs-1.schema.json es=contracts/runs-1.event.schema.json fx=$src/contracts/fixtures/runs-1 f
-  expect "contracts: runs/1's schemas are 2020-12 schemas" quiet jsv --check-metaschema "$src/$rs" "$src/$es"
-  expect "contracts: runs/1's record and list fixtures validate" valid "$rs" "$fx"/*.json
-  expect "contracts: runs/1's log fixtures validate, line by line" valid_lines "$es" "$fx"/*.log.jsonl
+  # runs/2: pot runs --json, and a log's lines
+  local rs=contracts/runs-2.schema.json es=contracts/runs-2.event.schema.json fx=$src/contracts/fixtures/runs-2 f
+  expect "contracts: runs/2's schemas are 2020-12 schemas" quiet jsv --check-metaschema "$src/$rs" "$src/$es"
+  expect "contracts: runs/2's record and list fixtures validate" valid "$rs" "$fx"/*.json
+  expect "contracts: runs/2's log fixtures validate, line by line" valid_lines "$es" "$fx"/*.log.jsonl
   # each record fixture is what pot's own code (core/runs.py) computes from its log, as pot runs does (a
   # stopped run's grantedSince: false, as load_record adds it when no grant covers it since)
   for f in "$fx"/*.log.jsonl; do
@@ -153,17 +153,17 @@ sec_contracts() {
 rid = os.path.basename(sys.argv[2])[:4]; rec = R.record(rid, R.read_log(sys.argv[2]), lambda s: False)
 if rec["state"] == "stopped" and rec["stop"]: rec["stop"]["grantedSince"] = False
 print(json.dumps(rec))' "$src/core" "$f")
-    expect "contracts: runs/1's $(basename "$f" .log.jsonl).record.json is pot's record of its log" \
+    expect "contracts: runs/2's $(basename "$f" .log.jsonl).record.json is pot's record of its log" \
       test "$(jq -cS . <<<"$out")" = "$(jq -cS . "${f%.log.jsonl}.record.json")"
   done
-  expect "contracts: runs/1's list.json holds those records, newest first" \
+  expect "contracts: runs/2's list.json holds those records, newest first" \
     test "$(jq -cS '.runs' "$fx/list.json")" = "$(jq -cS -s 'sort_by(.started) | reverse' "$fx"/[0-9a-f][0-9a-f][0-9a-f][0-9a-f].record.json)"
   out=$(jq '.state = "review" | .clone = null' "$fx/41c7.record.json")
-  refuse "contracts: runs/1 refuses a review with no clone" quiet valid "$rs"
+  refuse "contracts: runs/2 refuses a review with no clone" quiet valid "$rs"
   out=$(jq '.runs[0].owner = "ada"' "$fx/list.json")
-  refuse "contracts: runs/1 refuses a record field it does not define" quiet valid "$rs"
+  refuse "contracts: runs/2 refuses a record field it does not define" quiet valid "$rs"
   printf '%s\n' '{"ev":"exit","by":"host","time":"2026-11-20T10:00:00"}' > "$work/bad.jsonl"
-  refuse "contracts: runs/1 refuses an exit event with no status" quiet valid_lines "$es" "$work/bad.jsonl"
+  refuse "contracts: runs/2 refuses an exit event with no status" quiet valid_lines "$es" "$work/bad.jsonl"
   # trailer/1: the Pot-Run: trailer, read with git's own trailer parser; pot trailer writes each fixture
   local ts=contracts/trailer-1.schema.json tx=$src/contracts/fixtures/trailer-1 v
   expect "contracts: trailer/1's schema is a 2020-12 schema" quiet jsv --check-metaschema "$src/$ts"
@@ -224,17 +224,17 @@ print(json.dumps(rec))' "$src/core" "$f")
   done
 }
 # runs_valid STATE CMD...: every line of every run log under STATE, and CMD's `runs --json --all`, validate against
-# runs/1's schemas (contracts/runs-1*.schema.json): what pot really wrote, in each section that runs it
+# runs/2's schemas (contracts/runs-2*.schema.json): what pot really wrote, in each section that runs it
 runs_valid() {
   local st=$1 logs id; shift
   logs=$(find "$st" -name log.jsonl -size +0 | sort)
   [ -n "$logs" ] || { echo "runs_valid: no logs under $st" >&2; return 1; }
   # shellcheck disable=SC2086 # one path per line, no spaces (the tests' own folders)
-  valid_lines contracts/runs-1.event.schema.json $logs || return 1
-  out=$("$@" runs --json --all 2>/dev/null) && valid contracts/runs-1.schema.json || return 1
+  valid_lines contracts/runs-2.event.schema.json $logs || return 1
+  out=$("$@" runs --json --all 2>/dev/null) && valid contracts/runs-2.schema.json || return 1
   id=$(jq -r '.runs[0].id // empty' <<<"$out")
   [ -n "$id" ] || { echo "runs_valid: pot runs --json --all listed no run" >&2; return 1; }
-  out=$("$@" runs "$id" --json 2>/dev/null) && valid contracts/runs-1.schema.json
+  out=$("$@" runs "$id" --json 2>/dev/null) && valid contracts/runs-2.schema.json
 }
 
 # policies_valid STATE: every policy.json pot wrote under STATE (each run's, a sibling's, a 125's) validates against
@@ -629,6 +629,7 @@ STUB
   ran "pot: pot host in a Rex pane" env -u TMUX -u CLAUDECODE -u CODEX_SANDBOX -u POT POT_QUIET=1 REX_BLOCK=block:test "$work/sbr/bin/pot" host bash -c 'echo "run=$POT_RUN"'
   brid=$(sed -n 's/^run=//p' <<<"$out")
   ran "pot: its log" sb_ runs "$brid" --follow --json
+  expect "the record has it too" test "$(sb_ runs "$brid" --json | jq -r .rexBlock)" = block:test
   expect "a host run's rexBlock too" test "$(jq -r 'select(.ev == "start") | .rexBlock' <<<"$out")" = block:test
   out=$(st_ "REX_BLOCK=block:test TMUX=/tmp/fake,1,0" true)
   refuse "status: none under tmux" holds $'\e]7501;'
@@ -645,6 +646,8 @@ STUB
     expect "the run claims its thread" test "$tlog" = "run notes/tasks/a.md"
     ran "pot: pot runs ID, a run with a thread" sb_ runs "$brid"
     expect "shows it" holds "thread     notes/tasks/a.md"
+    ran "pot: pot runs ID --json, a run with a thread" sb_ runs "$brid" --json
+    expect "the record has it, as a claim" test "$(jq -c '[.version, .thread]' <<<"$out")" = '[2,{"by":"run","name":"notes/tasks/a.md","external":{}}]'
   done
   # shellcheck disable=SC2016 # the command's shell expands it
   ran "pot: no thread" env -u AXEL_THREAD -u POT_THREAD -u CLAUDECODE -u CODEX_SANDBOX -u POT POT_QUIET=1 "$work/sbr/bin/pot" bash -c 'echo "run=$POT_RUN"'
@@ -1402,7 +1405,7 @@ EOF
   expect "pins this pot's release" grep -qF "inputs.pot.url = \"github:danielnaab/pot/v$release\";" "$i2/flake.nix"
   (cd "$i" && quiet nix flake lock)
   ran "pot: the init flake builds" nix build --no-link "path:$i#packages.$sys.pot"
-  expect "pot: runs/1, every log line and record this section's runs wrote validates" runs_valid "$work/sbstate" sb_
+  expect "pot: runs/2, every log line and record this section's runs wrote validates" runs_valid "$work/sbstate" sb_
   expect "pot: policy.json/1, every policy.json this section's runs wrote validates" policies_valid "$work/sbstate"
   expect "pot: launch.json/1, every launch.json this section's runs wrote validates" launches_valid "$work/sbstate"
   # 0.3.0: pot's core resolves an in-place write run's pins once and passes them (bwrap binds what they list)
@@ -1412,7 +1415,7 @@ EOF
   cd "$work"
 }
 
-# dispatch (pot/, v2.17.0): clone mode, fetch-back through staging, the run log as runs/1 (pot runs,
+# dispatch (pot/, v2.17.0): clone mode, fetch-back through staging, the run log as runs/2 (pot runs,
 # pot review), a 125's stopped record and the pane, and the resource scope. Its own test root and workspace.
 # pot_seatbelt CONSUMER: the pot section on macOS, the Seatbelt backend (core/seatbelt.py), with sec_pot's test
 # root ($work/sbr) and consumer. What Seatbelt claims (closure-store no-tiocsti in-place private-proxy), what it
@@ -1629,7 +1632,7 @@ except OSError as e:
   # F1 (fix round 4): the clone's git ran under a profile with the run's last denies, in a session of its own
   expect "pot (seatbelt): F1, git.sb denies TIOCSTI" grep -q '(deny file-ioctl (ioctl-command' "$work/sbstate/runs/$id/git.sb"
   expect "and the fcntls" grep -qF '(deny system-fcntl (fcntl-command 80 110))' "$work/sbstate/runs/$id/git.sb"
-  expect "pot (seatbelt): runs/1, every log line and record validates" runs_valid "$work/sbstate" sb_
+  expect "pot (seatbelt): runs/2, every log line and record validates" runs_valid "$work/sbstate" sb_
   expect "pot (seatbelt): policy.json/1, every policy.json validates" policies_valid "$work/sbstate"
   expect "pot (seatbelt): launch.json/1, every launch.json validates" launches_valid "$work/sbstate"
 }
@@ -1747,7 +1750,7 @@ EOF
   expect "staged at the run's end" test -d "$st/$rid/staging/top.git"
   git_ checkout -q -- notes.md
 
-  # runs/1: the record, pot runs, pot review
+  # runs/2: the record, pot runs, pot review
   ran "dispatch: pot runs ID --json" d_ runs "$rid" --json
   expect "state review" test "$(jq -r .state <<<"$out")" = review
   expect "one commit" test "$(jq -r .clone.commits <<<"$out")" = 1
@@ -2293,7 +2296,7 @@ EOF
   # shellcheck disable=SC2016
   ran "dispatch: pot runs inside a run" d_ bash -c 'pot runs --json; pot dispatch true 2>&1; pot review 2>&1; true'
   expect "shows the run itself" test "$(head -1 <<<"$out" | jq -r '.runs[0].state')" = running
-  expect "runs/1: inside a run, the list validates" valid contracts/runs-1.schema.json <(head -1 <<<"$out")
+  expect "runs/2: inside a run, the list validates" valid contracts/runs-2.schema.json <(head -1 <<<"$out")
   expect "dispatch inside a run: the host's (decision 19, v2.20.0)" holds "pot (work): pot dispatch is the host's: a run starts no clone inside it; run it on the host"
   expect "review is the host's" holds "pot (work): pot review is the host's: a run's output is reviewed outside it"
   (
@@ -2322,7 +2325,7 @@ EOF
   expect "and so does the run's explain" grep -q "scions/nst: its own submodules are not cloned" "$st/$nid/explain.txt"
   # a commit in a scion, on its detached HEAD: back into that scion's own repository
   ran "dispatch: a commit in a scion" d_ dispatch bash -c 'git -C scions/sbd commit -q --allow-empty -m scion-fix'
-  local sr && sr=$(d_ runs --json | jq -r '[.runs[] | select(.clone.scionCommits == 1)][0].id')
+  local sr && sr=$(d_ runs --json | jq -r '[.runs[] | select(.clone.submoduleCommits == 1)][0].id')
   expect "is review" test "$(rec "$sr" .state)" = review
   ran "dispatch: --fetch" dl review "$sr" --fetch
   expect "names the submodule" holds "scions/sbd: its commits are in that submodule's refs/remotes/pot-$sr/*"
@@ -2401,7 +2404,7 @@ EOF
   # shellcheck disable=SC2016 # the inner bash expands them
   ran "dispatch: G4, a dispatch where .gitmodules names a submodule ../../evil" bash -c 'cd "$1" && env -u POT -u CLAUDECODE POT_QUIET=1 "$2" dispatch bash -c "ls -A sub 2>&1; true" </dev/null' _ "$gm" "$work/dr/bin/pot"
   refuse "G4: its submodule is not cloned from the name's path" holds PLANTED
-  expect "dispatch: runs/1, every log line and record validates (clone, review, stop, fetch, discard, recovered)" runs_valid "$work/dstate" d_
+  expect "dispatch: runs/2, every log line and record validates (clone, review, stop, fetch, discard, recovered)" runs_valid "$work/dstate" d_
   expect "dispatch: policy.json/1, every policy.json validates (clones, stops)" policies_valid "$work/dstate"
   expect "dispatch: launch.json/1, every launch.json validates (clones, root repositories)" launches_valid "$work/dstate"
   cd "$work"
@@ -2795,7 +2798,7 @@ EOF
   expect "is the host's" holds "pot (work): pot review is the host's: a run's output is reviewed outside it"
   ran "sibling: pot runs inside a run" nb_ agent -c 'pot runs --json'
   expect "lists the run alone" test "$(grep '^{' <<<"$out" | jq '.runs | length')" = 1
-  expect "runs/1: and validates" valid contracts/runs-1.schema.json <(grep '^{' <<<"$out")
+  expect "runs/2: and validates" valid contracts/runs-2.schema.json <(grep '^{' <<<"$out")
   git_ -c core.hooksPath=/dev/null commit -q -a -m before-dispatch --allow-empty
   ran "sibling: a host dispatch whose commit runs the hook" nb_ dispatch agent -c 'echo x > n.md; git add n.md; git commit -q -m in-clone; echo committed'
   expect "the hook command ran, in the clone (as a sibling)" holds "nk-hook POT=dispatch index=$c/.git/index staged=n.md"
@@ -2861,7 +2864,7 @@ EOF
   # the engines on fd 3: a run in the loop reads its stdin, which would take the next engine's line
   while read -r eng prog <&3; do sibling_container "$eng" "$prog"; done 3< <(engines)
   [ -n "$(engines)" ] || echo "skip sibling: the container backend (POT_TEST_PODMAN and POT_TEST_DOCKER are unset)"
-  expect "sibling: runs/1, every log line and record validates (siblings, wrappers, hooks)" runs_valid "$work/nstate" nb_
+  expect "sibling: runs/2, every log line and record validates (siblings, wrappers, hooks)" runs_valid "$work/nstate" nb_
   expect "sibling: policy.json/1, every policy.json validates (siblings, wrappers, hooks)" policies_valid "$work/nstate"
   expect "sibling: launch.json/1, every launch.json validates (siblings, hooks)" launches_valid "$work/nstate"
 }
@@ -3384,7 +3387,7 @@ PROBE
   cd "$c"
   refused "pi: pot grant under pi's marker" env -u CLAUDECODE -u CODEX_SANDBOX PI_CODING_AGENT=true "$work/pir/bin/pot" grant
   expect "is refused (the kit's agent.markers)" holds "pot grant is for people: PI_CODING_AGENT is set"
-  expect "pi: runs/1, every log line and record validates" runs_valid "$work/pistate" pi_
+  expect "pi: runs/2, every log line and record validates" runs_valid "$work/pistate" pi_
   expect "pi: policy.json/1, every policy.json validates" policies_valid "$work/pistate"
   expect "pi: launch.json/1, every launch.json validates" launches_valid "$work/pistate"
   cd "$work"
