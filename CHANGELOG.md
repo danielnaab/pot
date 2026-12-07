@@ -15,6 +15,10 @@ v2.14.0's `sandbox` on).
   commits), `idle` after ^C, or `error` with the exit status, or with the fix when a grant stops the run. `pot host`
   reports too; siblings, wrapped and hook commands and `--detach` runs don't, nor a pot in the terminal's background.
   It is on in Rex outside tmux, and `POT_STATUS` (`auto`, `on`, `off`) changes that.
+- **A run's log names the Rex pane it was started from** ([pot runs](docs/reference/pot.md#pot-runs)). The `start`
+  event gains `rexBlock`, pot's `REX_BLOCK` (`null` outside Rex and under tmux, whose server may hold another pane's),
+  for `pot host` too, and `pot runs ID` shows it as `pane       rex BLOCK`. It is a key that
+  [runs/1](contracts/runs-1.md) adds to an event, so it stays version 1; the record (`--json`) is unchanged.
 
 ### Changed
 

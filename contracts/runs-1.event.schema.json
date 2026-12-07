@@ -114,6 +114,13 @@
               "null"
             ]
           },
+          "rexBlock": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^block:[0-9A-Za-z_-]{1,64}$"
+          },
           "detached": {
             "type": "boolean"
           },
