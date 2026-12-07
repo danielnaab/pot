@@ -3,6 +3,8 @@ controlling terminal in Rex (or with POT_STATUS=on), never to a run's output. Ru
 (pot-unit)."""
 import base64
 import os
+import signal
+import termios
 import unittest
 
 import status as S
@@ -37,6 +39,12 @@ class Sequence(unittest.TestCase):
         seq = S.sequence("error", msg="exit 1\nsecond\tline\x1b[31m")
         msg = seq.split("msg=")[1].split("\x1b\\")[0]
         self.assertEqual(base64.b64decode(msg).decode(), "exit 1 second line[31m")
+
+    def test_undecodable_argv(self):
+        # a command name from bytes that are not UTF-8 (Python's surrogate escapes) is sent, never an exception
+        seq = S.sequence("done", title="caf\udce9")
+        title = base64.b64decode(seq.split("title=")[1].split("\x1b\\")[0]).decode()
+        self.assertTrue(title.startswith("caf"))
 
     def test_limits(self):
         seq = S.sequence("working", title="t" * 500, msg="é" * 3000)
@@ -92,6 +100,64 @@ class Emit(unittest.TestCase):
     def test_no_terminal_is_quiet(self):
         # no fd and no /dev/tty (a detached run, a builder): nothing raised
         S.emit("done", env={"POT_STATUS": "on"}, tty="/nonexistent/tty")
+
+
+class Foreground(unittest.TestCase):
+    """emit writes to the terminal only from its foreground group: from a background job, under stty tostop, the
+    write would stop pot (SIGTTOU)."""
+
+    def on_pty(self, body):
+        """BODY in a child whose controlling terminal is a new pty: its exit code, and what reached the terminal."""
+        try:
+            pid, master = os.forkpty()
+        except OSError as e:
+            self.skipTest(f"no pty here: {e}")
+        if pid == 0:
+            try:
+                code = body()
+            except BaseException:
+                code = 99
+            os._exit(code)
+        out = b""
+        while True:
+            try:
+                b = os.read(master, 4096)
+            except OSError:         # EIO: every holder of the terminal is gone
+                break
+            if not b:
+                break
+            out += b
+        _, st = os.waitpid(pid, 0)
+        os.close(master)
+        return os.waitstatus_to_exitcode(st), out
+
+    def test_foreground_writes(self):
+        def body():
+            S.emit("done", env={"POT_STATUS": "on"})
+            return 0
+        code, out = self.on_pty(body)
+        self.assertEqual(code, 0)
+        self.assertIn(b"\x1b]7501;state=done:id=pot", out)
+
+    def test_background_writes_nothing_and_never_stops(self):
+        def body():
+            a = termios.tcgetattr(0)
+            a[3] |= termios.TOSTOP
+            termios.tcsetattr(0, termios.TCSANOW, a)
+            pid = os.fork()
+            if pid == 0:
+                os.setpgid(0, 0)    # a background job of this terminal
+                S.emit("done", env={"POT_STATUS": "on"})
+                os._exit(0)
+            _, st = os.waitpid(pid, os.WUNTRACED)
+            if os.WIFSTOPPED(st):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                return 1
+            return os.waitstatus_to_exitcode(st)
+        code, out = self.on_pty(body)
+        self.assertEqual(code, 0, "the background write stopped it (SIGTTOU)")
+        self.assertNotIn(b"7501", out)
 
 
 if __name__ == "__main__":

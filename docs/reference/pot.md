@@ -1926,7 +1926,8 @@ pot: --net pypi.org:443 was for this run.
 pot reports the run's state to its terminal as an OSC 7501 program-status record
 ([Rex's Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)). A terminal that
 shows it, such as Rex, marks the pane or tab; Rex's apps on other devices show it too. It is the state the host saw,
-not what the command claims, and pot writes it only between commands, never while the command runs.
+not what the command claims, and pot writes it only between commands, never while the command runs, and only when
+it is the terminal's foreground (a background job's write would stop it, under `stty tostop`).
 
 | When | Record |
 |---|---|
@@ -1936,6 +1937,7 @@ not what the command claims, and pot writes it only between commands, never whil
 | ^C ends it (exit 130) | `idle` |
 | It exits with another status | `error`, `exit N` |
 | A grant or a guarantee stops it (exit 125) | `error`, with the fix (`stopped: pot grant meeting-kit`) |
+| After a grant prompt, it is refused or its backend fails to prepare | `error`, `not started`; `idle` after ^C |
 | A clone's staging fetch failed | `error`, `fetch failed: pot review ID` |
 
 - There is one record, id `pot` and app `pot`. Its title is the command's name, and its message is the run's id,

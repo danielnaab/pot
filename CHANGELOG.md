@@ -13,8 +13,8 @@ v2.14.0's `sandbox` on).
   pot writes one Program Status record (id and app `pot`) to the run's terminal: `working` when the command starts,
   `blocked` (kind `permission`) while a grant prompt waits, then `done` (with `commits to review` for a clone that has
   commits), `idle` after ^C, or `error` with the exit status, or with the fix when a grant stops the run. `pot host`
-  reports too; siblings, wrapped and hook commands and `--detach` runs don't. It is on in Rex outside tmux, and
-  `POT_STATUS` (`auto`, `on`, `off`) changes that.
+  reports too; siblings, wrapped and hook commands and `--detach` runs don't, nor a pot in the terminal's background.
+  It is on in Rex outside tmux, and `POT_STATUS` (`auto`, `on`, `off`) changes that.
 
 ### Changed
 

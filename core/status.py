@@ -4,7 +4,8 @@ Protocol, https://www.superlogical.com/rex/docs/build/program-status).
 pot writes one record, id `pot` and app `pot`, to the controlling terminal: `working` when the command starts,
 `blocked` (kind `permission`) while a grant prompt waits, then `done`, `idle` (interrupted) or `error` when it ends,
 or when a grant stops it. Each report replaces the last, so a pane holds one pot record whatever ran before. It is
-written only between commands, never while one runs, so it never splits the command's own output.
+written only between commands, never while one runs, so it never splits the command's own output, and only from the
+terminal's foreground: a background job's write would stop it (SIGTTOU, under stty tostop).
 
 Auto (the default) writes it in a Rex terminal (REX_BLOCK set) outside tmux, which drops an OSC it doesn't know.
 POT_STATUS=on writes it in any terminal (one that doesn't know it ignores it), POT_STATUS=off never.
@@ -29,10 +30,11 @@ def enabled(env=None):
 
 
 def clean(text, limit):
-    """One line, no control characters (the spec refuses a report with any), at most limit UTF-8 bytes."""
+    """One line, no control characters (the spec refuses a report with any), at most limit UTF-8 bytes (a byte of a
+    name that is not UTF-8 shows as ?)."""
     s = "".join(" " if c in "\n\t\r" else c for c in str(text)
                 if c in "\n\t\r" or not (ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f))
-    b = s.encode("utf-8")[:limit]
+    b = s.encode("utf-8", "replace")[:limit]
     return b.decode("utf-8", "ignore")
 
 
@@ -58,9 +60,17 @@ def ending(status):
     return "error", f"exit {status}"
 
 
+def foreground(fd):
+    """Whether this process's group is the foreground of the terminal open on fd."""
+    try:
+        return os.tcgetpgrp(fd) == os.getpgrp()
+    except OSError:
+        return False
+
+
 def emit(state, kind=None, title=None, msg=None, env=None, fd=None, tty="/dev/tty"):
-    """Write one report to fd, else to the controlling terminal; quietly nothing when status is off or there is no
-    terminal (a detached run, a builder)."""
+    """Write one report to fd, else to the controlling terminal; quietly nothing when status is off, there is no
+    terminal (a detached run, a builder), or pot is not its foreground (a background job)."""
     if not enabled(env):
         return
     data = sequence(state, kind, title, msg).encode()
@@ -75,7 +85,8 @@ def emit(state, kind=None, title=None, msg=None, env=None, fd=None, tty="/dev/tt
     except OSError:
         return
     try:
-        os.write(t, data)
+        if foreground(t):
+            os.write(t, data)
     except OSError:
         pass
     finally:
