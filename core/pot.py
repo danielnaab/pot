@@ -1280,6 +1280,14 @@ def log(rundir, ev):
         f.write(json.dumps(ev, separators=(",", ":")) + "\n")
 
 
+def log_start(rundir, ev):
+    """The start event, then the thread the run claims (POT_THREAD), when it claims one."""
+    log(rundir, ev)
+    th = R.thread_event()
+    if th:
+        log(rundir, {**th, "time": now_iso()})
+
+
 def backend_cmd(host, name):
     """A backend's name and program by its name (a run's record: its start event, its policy.json); None or auto is the
     root's default. A run's choice is select_backend's."""
@@ -1871,8 +1879,8 @@ def pane_waiting():
 def stopped(host, root, rundir, rid, ctx, argv, reason, text, report=None, ws=None, flags=None, kits=(), cinfo=None):
     """A 125: its start and stop events (runs/1's stopped), and the pane waiting when the run holds it. A dispatch's
     clone is recorded in the start event (F2), so --discard, keepDays and maxSize find it."""
-    log(rundir, start_event(rid, ctx, None, argv, [{"id": k["kit"], "grant": k["status"]} for k in (report or {}).get("kits") or []],
-                            report, ws, flags or {}, cinfo, False, typed=argv))
+    log_start(rundir, start_event(rid, ctx, None, argv, [{"id": k["kit"], "grant": k["status"]} for k in (report or {}).get("kits") or []],
+                                  report, ws, flags or {}, cinfo, False, typed=argv))
     names = list(dict.fromkeys(k["name"] for k in kits))
     log(rundir, {"ev": "stop", "by": "host", "reason": reason,
                  "kits": [{"id": k["kit"], "status": k["status"], "digest": k.get("digest"),
@@ -2514,7 +2522,7 @@ def run(host, root, context, flags, cmd):
             sev["resources"] = policy["backend"]["resources"]   # C1: this run's limits, or why it has none
         if sib:
             sev.update(via="sibling", invoker="run", caller=sib["callerId"], depth=sib["depth"])
-        log(rundir, sev)
+        log_start(rundir, sev)
         show("working", run_label(rid, ctx, ws))
         if detach:
             os.write(wfd, b"1")
@@ -3208,8 +3216,8 @@ def host_run(host, root, ctx, flags, cmd, quiet_line=False, shows=None):
     by = "person" if sys.stdin.isatty() else "script"
     if not quiet_line:
         say(f"pot: host · no sandbox · logged as {rid}")
-    log(rundir, {"ev": "start", "by": "host", "run": rid, "context": ctx["name"], "backend": None, "argv": cmd,
-                 "invoker": by, "time": now_iso(), "mode": "none", **proc_facts(), "rexBlock": ST.rex_block()})
+    log_start(rundir, {"ev": "start", "by": "host", "run": rid, "context": ctx["name"], "backend": None, "argv": cmd,
+                       "invoker": by, "time": now_iso(), "mode": "none", **proc_facts(), "rexBlock": ST.rex_block()})
     before = host_look_before(host, os.getcwd())
     if shows is None:
         shows = not (flags.get("wrapped") or flags.get("hook"))
@@ -4483,6 +4491,10 @@ def record_text(rec, ev, rd=None, review=False):
     block = (R.first(ev or [], "start") or {}).get("rexBlock")
     if block:
         lines.append("pane       rex " + visible(str(block)))
+    th = R.first(ev or [], "thread")
+    if th:
+        ax = (th.get("external") or {}).get("axel")
+        lines.append("thread     " + visible(" · ".join([str(t) for t in [th.get("thread")] if t] + ([f"axel {ax[:12]}"] if ax else []))))
     if rec["state"] == "stopped":
         lines.append(f"stopped    exit 125 ({(rec['stop'] or {}).get('reason')})"
                      + (" · granted since: start it again" if (rec["stop"] or {}).get("grantedSince") else ""))
@@ -4547,6 +4559,8 @@ def follow_line(e):
     k = e.get("ev")
     if k == "start":
         return f"{(e.get('time') or '')[11:19]} start {e.get('context')} {visible(shlex.join(str(a) for a in e.get('argv') or []))}"
+    if k == "thread":
+        return f"{(e.get('time') or '')[11:19]} thread " + visible(str(e.get("thread") or "axel " + str((e.get("external") or {}).get("axel"))[:12]))
     if k == "exit":
         return f"{(e.get('time') or '')[11:19]} exit {e.get('status')}"
     if k == "after":

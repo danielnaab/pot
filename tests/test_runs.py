@@ -25,6 +25,41 @@ def dead(_start):
     return False
 
 
+class Thread(unittest.TestCase):
+    """The thread a run claims (POT_THREAD): its own event, by the run, never in a host line."""
+    AXEL = "ea1e74f9" * 8
+
+    def test_none(self):
+        self.assertIsNone(R.thread_event({}))
+        self.assertIsNone(R.thread_event({"POT_THREAD": " "}))
+
+    def test_a_claim(self):
+        self.assertEqual(R.thread_event({"POT_THREAD": "notebook/tasks/2026-12/axel-trial.md"}),
+                         {"ev": "thread", "by": "run", "thread": "notebook/tasks/2026-12/axel-trial.md"})
+
+    def test_axel_beside_it(self):
+        self.assertEqual(R.thread_event({"POT_THREAD": "fix the docs", "AXEL_THREAD": self.AXEL}),
+                         {"ev": "thread", "by": "run", "thread": "fix the docs", "external": {"axel": self.AXEL}})
+
+    def test_axel_alone(self):
+        self.assertEqual(R.thread_event({"AXEL_THREAD": self.AXEL}),
+                         {"ev": "thread", "by": "run", "thread": None, "external": {"axel": self.AXEL}})
+
+    def test_axel_not_an_id(self):
+        for v in ("x", "--help", self.AXEL + "\n", self.AXEL.upper()):
+            self.assertIsNone(R.thread_event({"AXEL_THREAD": v}), v)
+
+    def test_one_bounded_line(self):
+        t = R.thread_event({"POT_THREAD": "a\nb\x1b[31m\udce9" + "é" * 900})["thread"]
+        self.assertTrue(t.startswith("a b[31m?"))
+        self.assertLessEqual(len(t.encode()), 512)
+
+    def test_the_record_is_unchanged(self):
+        # a record's fields are closed (runs/1): the claim is in the log alone
+        th = R.thread_event({"POT_THREAD": "t"})
+        self.assertEqual(R.record("9b0e", [START, th, EXIT], dead), R.record("9b0e", [START, EXIT], dead))
+
+
 class States(unittest.TestCase):
     def test_running(self):
         self.assertEqual(R.record("9b0e", [START], alive)["state"], "running")

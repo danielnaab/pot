@@ -186,6 +186,42 @@
       "if": {
         "properties": {
           "ev": {
+            "const": "thread"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "thread",
+          "time"
+        ],
+        "properties": {
+          "by": {
+            "const": "run"
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          },
+          "external": {
+            "type": "object",
+            "properties": {
+              "axel": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ev": {
             "const": "stop"
           }
         }

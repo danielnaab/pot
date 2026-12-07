@@ -11,7 +11,10 @@ import re
 import struct
 import sys
 
+import status as ST
+
 RECORD_VERSION = 1
+THREAD_MAX = 512     # UTF-8 bytes
 
 
 def read_log(path):
@@ -37,6 +40,19 @@ def first(events, ev):
 
 def last(events, ev):
     return next((e for e in reversed(events) if e.get("ev") == ev), None)
+
+
+def thread_event(env=None):
+    """The thread a run claims, as a runs/1 event by the run, or None: POT_THREAD (a task record's path, or free
+    text; pot reads nothing from it), and an orchestrator's own id beside it (AXEL_THREAD). Whoever started pot set
+    them, so they are data, never evidence."""
+    env = os.environ if env is None else env
+    thread = ST.clean(env.get("POT_THREAD") or "", THREAD_MAX).strip() or None
+    axel = env.get("AXEL_THREAD") or ""
+    external = {"axel": axel} if re.fullmatch(r"[0-9a-f]{64}", axel) else None
+    if not thread and not external:
+        return None
+    return {"ev": "thread", "by": "run", "thread": thread, **({"external": external} if external else {})}
 
 
 def ended(events):
