@@ -606,6 +606,21 @@ STUB
   else
     expect "an older git: no trailer, and the commit is made" test -z "$(tail -1 <<<"$out" | grep -v '^run=')"
   fi
+  # terminal status (status.py): OSC 7501 on the run's terminal; auto writes it in Rex (REX_BLOCK) outside tmux
+  # st_ ENV CMD: pot at a terminal, quiet, with ENV, outside Rex and tmux unless ENV says otherwise
+  # shellcheck disable=SC2317
+  st_() { local e=$1; shift; script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u REX_BLOCK -u TMUX -u POT_STATUS POT_QUIET=1 $e $work/sbr/bin/pot $*" /dev/null </dev/null || true; }
+  out=$(st_ POT_STATUS=on bash -c "'exit 3'")
+  expect "status: working at the start" holds $'\e]7501;state=working:id=pot:app=pot:'
+  expect "status: error at a failed exit" holds $'\e]7501;state=error:id=pot:app=pot:'
+  out=$(st_ "" true)
+  refuse "status: none outside Rex" holds $'\e]7501;'
+  out=$(st_ REX_BLOCK=block:test true)
+  expect "status: auto in Rex, done at exit 0" holds $'\e]7501;state=done:id=pot:app=pot:'
+  out=$(st_ "REX_BLOCK=block:test TMUX=/tmp/fake,1,0" true)
+  refuse "status: none under tmux" holds $'\e]7501;'
+  out=$(st_ POT_STATUS=on host true)
+  expect "status: pot host, done" holds $'\e]7501;state=done:id=pot:app=pot:'
   # pot host: POT_RUN, the after look, the log's after event
   git_ config hook.pot-trailer.event prepare-commit-msg && git_ config hook.pot-trailer.command "$work/sbr/bin/pot trailer"
   # shellcheck disable=SC2016 # the command's shell expands it

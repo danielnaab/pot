@@ -1921,6 +1921,37 @@ pot: --net pypi.org:443 was for this run.
   review 1ac1 --discard`. Unsigned commits and new git metadata are not on a clone's exit line: `pot review` shows
   them, and `--fetch` offers to sign.
 
+### Terminal status
+
+pot reports the run's state to its terminal as an OSC 7501 program-status record
+([Rex's Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)). A terminal that
+shows it, such as Rex, marks the pane or tab; Rex's apps on other devices show it too. It is the state the host saw,
+not what the command claims, and pot writes it only between commands, never while the command runs.
+
+| When | Record |
+|---|---|
+| The command starts | `working` |
+| A grant prompt waits ([What pot checks at start](#what-pot-checks-at-start)) | `blocked`, kind `permission`, naming the kits |
+| The command exits 0 | `done`; a clone with commits adds `commits to review: pot review ID` |
+| ^C ends it (exit 130) | `idle` |
+| It exits with another status | `error`, `exit N` |
+| A grant or a guarantee stops it (exit 125) | `error`, with the fix (`stopped: pot grant meeting-kit`) |
+| A clone's staging fetch failed | `error`, `fetch failed: pot review ID` |
+
+- There is one record, id `pot` and app `pot`. Its title is the command's name, and its message is the run's id,
+  context and repositories (`run 7f3a · work · team-kb`). Each report replaces the last, so the pane shows the newest
+  run. The command's own records, such as Claude Code's, are separate.
+- `pot host` reports `working` and its end too (`run 7f3a · host`).
+- A sibling, a wrapped kit command, a hook command and a `--detach` run report nothing: they have no terminal of
+  their own, or would only add noise.
+- `POT_STATUS` on the host decides where it is written:
+
+  | `POT_STATUS` | Writes |
+  |---|---|
+  | unset or `auto` | in Rex (`REX_BLOCK` set), unless under tmux (`TMUX` set), which drops an OSC it doesn't know |
+  | `on` | in any terminal; one that doesn't know OSC 7501 ignores it |
+  | `off` | never |
+
 ### Inside a run
 
 - The prompt is `(pot:work) ~/src/team-kb $`, and the run's hostname is `pot`.
@@ -2646,6 +2677,7 @@ first on `PATH` wins; `command -v pot` says which.
 - [core/pot.py](../../core/pot.py): the command line, grants prompt, startup and exit lines, `pot why`, `pot init`
 - [core/seatbelt.py](../../core/seatbelt.py): the Seatbelt backend (macOS)
 - [core/runs.py](../../core/runs.py): runs/1 records from a run's log
+- [core/status.py](../../core/status.py): the terminal status (OSC 7501)
 - [core/clones.py](../../core/clones.py): making, keeping and fetching dispatch clones
 - [core/compose.py](../../core/compose.py): composition, kit and request checks, grants, `pot explain`, policy.json
 - [core/bwrap.py](../../core/bwrap.py): the bubblewrap backend, guarantees, the run's environment

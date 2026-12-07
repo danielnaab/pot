@@ -30,6 +30,7 @@ import compose as C  # noqa: E402
 import clones as CL  # noqa: E402
 import runs as R  # noqa: E402
 import pins as P  # noqa: E402
+import status as ST  # noqa: E402
 import fg as F  # noqa: E402
 
 # pot's version, set here alone (CHANGELOG.md names it; pot doctor prints it; pot init pins it), and the flake
@@ -1882,6 +1883,11 @@ def stopped(host, root, rundir, rid, ctx, argv, reason, text, report=None, ws=No
         pane_waiting()
 
 
+def run_label(rid, ctx, ws):
+    """The terminal status's message for a run: its id, context and repositories."""
+    return " · ".join([f"run {rid}", ctx["name"]] + [C.repo_short_name(w) for w in ws or []])
+
+
 def scope_for(host, root, ctx, flags, detach):
     """§11: runs without a terminal (and --detach, and a context that requires resource-limits) run in a user
     systemd scope with the root's limits. {argv, env} when it applies and works; {note} when it would apply
@@ -2332,6 +2338,8 @@ def run(host, root, context, flags, cmd):
     tidy_lost(host)
     rid, rundir = new_run_id(host)
     argv0 = cmd or [root.get("shell", "bash")]
+    # terminal status (status.py): a run started at a terminal; never a sibling, a wrapper's or a hook's, or --detach
+    shows = not (sib or detach or flags.get("wrapped") or flags.get("hook"))
     background = False
     cinfo = None
     bprog = used_fd = None
@@ -2349,6 +2357,8 @@ def run(host, root, context, flags, cmd):
         except C.Refusal as e:
             if e.status == C.EXIT_GRANT:
                 stopped(host, root, rundir, rid, ctx, argv0, "guarantee", e.message, cinfo=cinfo)
+                if shows:
+                    ST.emit("error", title=argv0[0], msg=f"run {rid} · stopped: a guarantee is missing")
             raise
         clone_notes(report, cinfo)
         if sib:
@@ -2372,6 +2382,9 @@ def run(host, root, context, flags, cmd):
             ids = {s["kit"] for s in stale if s["status"] != "unverified"}
             todo = [s for s in all_kit_status(host, root, context, flags) if s["kit"] in ids]
             grants, _ = load_grants(host)
+            if todo and shows:
+                ST.emit("blocked", kind="permission", title=argv0[0],
+                        msg="grant: " + ", ".join(dict.fromkeys(s.get("name") or s["kit"] for s in todo)))
             if todo and grant_flow(host, root, grants, todo, inline=True):
                 inp, policy, report, bprog, ws = gather(host, root, context, flags, argv0, rundir, rid, clones_map, scope)
                 clone_notes(report, cinfo)
@@ -2387,8 +2400,12 @@ def run(host, root, context, flags, cmd):
                         source_diff(host, w, s)
                 texts.append(C.stale_message(ctx["name"], s, C.canon_path(grant_workspace(ws, s), host.home)))
                 err(texts[-1])
+            stale_kits = [s for s in stale if s["status"] != "unverified"]
             stopped(host, root, rundir, rid, ctx, argv0, "grant", "\n".join(texts), report, ws, flags, cinfo=cinfo, kits=
-                    [s for s in stale if s["status"] != "unverified"])
+                    stale_kits)
+            if shows:
+                names = list(dict.fromkeys(k["name"] for k in stale_kits))
+                ST.emit("error", title=argv0[0], msg=f"run {rid} · stopped: pot grant {' '.join(names)}".rstrip())
             return C.EXIT_GRANT
         launch = launch_facts(host, root, policy, ws, flags, report["argv"])
         launch["netFix"] = C.permanent_fix("--net", "", report, root)
@@ -2493,6 +2510,8 @@ def run(host, root, context, flags, cmd):
         if sib:
             sev.update(via="sibling", invoker="run", caller=sib["callerId"], depth=sib["depth"])
         log(rundir, sev)
+        if shows:
+            ST.emit("working", title=argv0[0], msg=run_label(rid, ctx, ws))
         if detach:
             os.write(wfd, b"1")
             os.close(wfd)
@@ -2554,6 +2573,14 @@ def run(host, root, context, flags, cmd):
             say(f"pot: run {rid}" + (f" · exit {status}" if status else ""))
         for line in lines:
             err(line)
+        if shows:
+            end, why = ST.ending(status)
+            if cinfo and ev.get("fetch_failed"):
+                end, why = "error", f"fetch failed: pot review {rid}"
+            elif cinfo and ((ev.get("refCommits") or {}) and any((ev.get("refCommits") or {}).values())
+                            or any((v.get("commits") for v in (ev.get("scions") or {}).values()))):
+                why = (why + " · " if why else "") + f"commits to review: pot review {rid}"
+            ST.emit(end, title=argv0[0], msg=run_label(rid, ctx, ws) + (f" · {why}" if why else ""))
         if detach:
             cleanup_run(host, bprog, rundir)
             sys.stdout.flush()
@@ -3177,15 +3204,23 @@ def host_run(host, root, ctx, flags, cmd, quiet_line=False):
     log(rundir, {"ev": "start", "by": "host", "run": rid, "context": ctx["name"], "backend": None, "argv": cmd,
                  "invoker": by, "time": now_iso(), "mode": "none", **proc_facts()})
     before = host_look_before(host, os.getcwd())
+    shows = not (flags.get("wrapped") or flags.get("hook"))
+    if shows:
+        ST.emit("working", title=os.path.basename(cmd[0]), msg=f"run {rid} · host")
     try:
         status = host_wait(cmd, {**os.environ, "POT_RUN": rid})
     except FileNotFoundError:
         err(f"pot: {cmd[0]}: not found")
         log(rundir, {"ev": "exit", "by": "host", "status": 127, "time": now_iso()})
+        if shows:
+            ST.emit("error", title=os.path.basename(cmd[0]), msg=f"run {rid} · host · not found")
         return 127
     if status < 0:
         status = 128 - status
     log(rundir, {"ev": "exit", "by": "host", "status": status, "time": now_iso()})
+    if shows:
+        end, why = ST.ending(status)
+        ST.emit(end, title=os.path.basename(cmd[0]), msg=f"run {rid} · host" + (f" · {why}" if why else ""))
     if before:
         ev = host_look_after(host, before)
         log(rundir, ev)

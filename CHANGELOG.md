@@ -7,6 +7,15 @@ v2.14.0's `sandbox` on).
 
 ## Unreleased
 
+### Added
+
+- **Terminal status: a run's state on its pane, as OSC 7501** ([Terminal status](docs/reference/pot.md#terminal-status)).
+  pot writes one Program Status record (id and app `pot`) to the run's terminal: `working` when the command starts,
+  `blocked` (kind `permission`) while a grant prompt waits, then `done` (with `commits to review` for a clone that has
+  commits), `idle` after ^C, or `error` with the exit status, or with the fix when a grant stops the run. `pot host`
+  reports too; siblings, wrapped and hook commands and `--detach` runs don't. It is on in Rex outside tmux, and
+  `POT_STATUS` (`auto`, `on`, `off`) changes that.
+
 ### Changed
 
 - **`pot host`'s after look tells fetched commits apart from the run's own** ([host](docs/reference/pot.md#host)).
