@@ -25,8 +25,8 @@ jobs:
           path: .pot
       - uses: danielnaab/pot-action@v0
         with:
-          pot-version: 0.9.0
-          pot-sha256: c01e03043ac8e4ea2dfdeb5b803653ccb79026cda2ea170b6e23e6091f63fce0
+          pot-version: 0.10.0
+          pot-sha256: db0ebd5e48ab1fce188a6c87a9c157124053caa8dd01249bbe9324f69650bf19
           command: |
             triage
           variables: |
@@ -57,7 +57,7 @@ are blocked).
 - **No GitHub run.** The composite wiring (`$GITHUB_ACTION_PATH`, `$GITHUB_OUTPUT`, the inputs' `env:`) is untested
   on GitHub.
 - **The release asset.** v0.9.0 is the first pot release to attach `pot-release`; the example's `pot-sha256` is
-  its `pot-0.9.0-x86_64-linux.tar.gz`, checked against the release's signed `.sha256` once it is attached.
+  v0.10.0's `pot-0.10.0-x86_64-linux.tar.gz`, checked against the release's signed `.sha256` once it is attached.
 - **`pot dispatch`** under the closure image is exercised on a workstation only (2026-12-03, [pot without
   Nix](../../docs/reference/release.md#exercised-end-to-end)); it needs an export built with this release or later
   (its `runGit`).
