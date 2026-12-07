@@ -617,6 +617,19 @@ STUB
   refuse "status: none outside Rex" holds $'\e]7501;'
   out=$(st_ REX_BLOCK=block:test true)
   expect "status: auto in Rex, done at exit 0" holds $'\e]7501;state=done:id=pot:app=pot:'
+  # the start event names the Rex pane the run was started from (work and host alike), null outside Rex
+  # shellcheck disable=SC2016 # the command's shell expands it
+  ran "pot: a run in a Rex pane" env -u TMUX -u CLAUDECODE -u CODEX_SANDBOX -u POT POT_QUIET=1 REX_BLOCK=block:test "$work/sbr/bin/pot" bash -c 'echo "run=$POT_RUN"'
+  local brid && brid=$(sed -n 's/^run=//p' <<<"$out")
+  ran "pot: its log" sb_ runs "$brid" --follow --json
+  expect "rexBlock is the pane's id" test "$(jq -r 'select(.ev == "start") | .rexBlock' <<<"$out")" = block:test
+  ran "pot: pot runs ID, a run in a Rex pane" sb_ runs "$brid"
+  expect "names the pane" holds "pane       rex block:test"
+  # shellcheck disable=SC2016 # the command's shell expands it
+  ran "pot: pot host in a Rex pane" env -u TMUX -u CLAUDECODE -u CODEX_SANDBOX -u POT POT_QUIET=1 REX_BLOCK=block:test "$work/sbr/bin/pot" host bash -c 'echo "run=$POT_RUN"'
+  brid=$(sed -n 's/^run=//p' <<<"$out")
+  ran "pot: its log" sb_ runs "$brid" --follow --json
+  expect "a host run's rexBlock too" test "$(jq -r 'select(.ev == "start") | .rexBlock' <<<"$out")" = block:test
   out=$(st_ "REX_BLOCK=block:test TMUX=/tmp/fake,1,0" true)
   refuse "status: none under tmux" holds $'\e]7501;'
   out=$(st_ POT_STATUS=on host true)

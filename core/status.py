@@ -12,6 +12,7 @@ POT_STATUS=on writes it in any terminal (one that doesn't know it ignores it), P
 """
 import base64
 import os
+import re
 
 STATES = ("idle", "working", "done", "blocked", "error", "clear")
 KINDS = ("permission", "question", "auth")
@@ -27,6 +28,15 @@ def enabled(env=None):
     if v in ("off", "0", "no"):
         return False
     return bool(env.get("REX_BLOCK")) and not env.get("TMUX")
+
+
+def rex_block(env=None):
+    """The id of the Rex pane pot was started from (REX_BLOCK), for runs/1's start event; None outside Rex, and under
+    tmux, whose server keeps the REX_BLOCK of the pane that started it. Only what looks like an id (a reader may pass
+    it to rex)."""
+    env = os.environ if env is None else env
+    v = env.get("REX_BLOCK") or ""
+    return v if not env.get("TMUX") and re.fullmatch(r"block:[0-9A-Za-z_-]{1,64}", v) else None
 
 
 def clean(text, limit):

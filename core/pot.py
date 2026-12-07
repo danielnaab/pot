@@ -1837,7 +1837,7 @@ def start_event(rid, ctx, policy_backend, argv, kits, report, ws, flags, clone_i
             "workspace": [{"id": w["id"], "path": w["top"], "name": C.repo_short_name(w)} for w in ws or []],
             "command": command,
             **proc_facts(), "pane": os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None,
-            "detached": detached, "parent": None,
+            "rexBlock": ST.rex_block(), "detached": detached, "parent": None,
             **({"via": "wrapper"} if (flags or {}).get("wrapped") else {}),
             **({"hook": (flags or {})["hook"]} if (flags or {}).get("hook") else {}),
             "oneRun": [list(x) for x in (report or {}).get("oneRun") or []],
@@ -3209,7 +3209,7 @@ def host_run(host, root, ctx, flags, cmd, quiet_line=False, shows=None):
     if not quiet_line:
         say(f"pot: host · no sandbox · logged as {rid}")
     log(rundir, {"ev": "start", "by": "host", "run": rid, "context": ctx["name"], "backend": None, "argv": cmd,
-                 "invoker": by, "time": now_iso(), "mode": "none", **proc_facts()})
+                 "invoker": by, "time": now_iso(), "mode": "none", **proc_facts(), "rexBlock": ST.rex_block()})
     before = host_look_before(host, os.getcwd())
     if shows is None:
         shows = not (flags.get("wrapped") or flags.get("hook"))
@@ -4480,6 +4480,9 @@ def record_text(rec, ev, rd=None, review=False):
     if rec.get("detached"):
         how.append("in the background")
     lines.append(f"started    {(rec['started'] or '-').replace('T', ' ')[:16]}" + (", " + ", ".join(how) if how else ""))
+    block = (R.first(ev or [], "start") or {}).get("rexBlock")
+    if block:
+        lines.append("pane       rex " + visible(str(block)))
     if rec["state"] == "stopped":
         lines.append(f"stopped    exit 125 ({(rec['stop'] or {}).get('reason')})"
                      + (" · granted since: start it again" if (rec["stop"] or {}).get("grantedSince") else ""))

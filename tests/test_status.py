@@ -55,6 +55,28 @@ class Sequence(unittest.TestCase):
         self.assertLess(len(seq.encode()), 4096)
 
 
+class Block(unittest.TestCase):
+    """The Rex pane a run was started from (runs/1's start event, rexBlock)."""
+    def test_in_rex(self):
+        self.assertEqual(S.rex_block({"REX_BLOCK": "block:01a2-b"}), "block:01a2-b")
+
+    def test_outside_rex(self):
+        self.assertIsNone(S.rex_block({}))
+        self.assertIsNone(S.rex_block({"REX_BLOCK": ""}))
+
+    def test_none_under_tmux(self):
+        # a tmux server keeps the REX_BLOCK of the pane that started it: not the pane the run is in
+        self.assertIsNone(S.rex_block({"REX_BLOCK": "block:01", "TMUX": "/tmp/tmux-1000/default,1,0"}))
+
+    def test_whatever_status_says(self):
+        self.assertEqual(S.rex_block({"REX_BLOCK": "block:01", "POT_STATUS": "off"}), "block:01")
+
+    def test_not_a_block_id(self):
+        # later a program passes it to rex: only an id's own characters, at a bounded length
+        for v in ("--help", "block:01 x", "block:01\n", "block:", "block:\x1b[31m", "block:" + "a" * 200, "caf\udce9"):
+            self.assertIsNone(S.rex_block({"REX_BLOCK": v}), v)
+
+
 class Enabled(unittest.TestCase):
     def test_auto_in_rex(self):
         self.assertTrue(S.enabled({"REX_BLOCK": "block:01"}))

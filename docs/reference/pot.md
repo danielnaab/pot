@@ -1741,7 +1741,8 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
   ```
 
 - **`pot runs ID`:** the rows `run`, `command`, `started` (`, by a person` or `, by a script`, and `, in the
-  background`), then `stopped    exit 125 (grant)` (or `(guarantee)`; `· granted since: start it again` once its kits are granted,
+  background`), for a run started in a Rex pane `pane       rex BLOCK` (the start event's `rexBlock`, an id `rex` takes
+  with `-b`; none under tmux), then `stopped    exit 125 (grant)` (or `(guarantee)`; `· granted since: start it again` once its kits are granted,
   with `next       start it again`; a stopped dispatch's next adds its clone: `next       pot grant flexion-assistant ·
   its clone is kept until 2026-12-02: pot review ID --discard`), `ended      DATE · exit S · DURATION`, or
   `ended      unknown: pot ended without an exit (killed or crashed)`; `clone` (the base, commits, unsigned, size,
