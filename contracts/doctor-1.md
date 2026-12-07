@@ -41,7 +41,7 @@ fields.
 | `bindings` | the root's bindings, `{ capability, selector, via, file, present, mode, fix, text, marked }`: a file by its absolute path, its presence and its mode (`"0600"`), never its contents; `fix` is what makes a marked one right (its `refresh` command, `chmod 600 PATH`). A binding whose source is a variable of the shell doctor runs in, not of the host (`git.fetch`'s ssh agent, `SSH_AUTH_SOCK`), is never marked: unset there, its `text` is a note naming the binding, and `ok` stays `true` |
 | `instances` | `{ kit, instances, default, selects }` for each agent kit with instances; `selects` is the instance this shell's variables select (`null` for none, or a tie) |
 | `workspace` | the repository around the current directory, `{ path, name, id, repoKit, scions, text, marked }` (`repoKit` its flake directory, `.` for the top, or `null`; `scions` `{ name, tag }`, `tag: null` unverified); `null` outside a repository |
-| `state` | `{ path, runs, states, clones, clonesSize, maxSize, keepDays, overMaxSize, text, marked }`: pot's state folder, its runs (`states`: a count per [runs/1](runs-1.md#states) state) and its clones' size (bytes) against `clones.maxSize` |
+| `state` | `{ path, runs, states, clones, clonesSize, maxSize, keepDays, overMaxSize, text, marked }`: pot's state folder, its runs (`states`: a count per [runs/2](runs-2.md#states) state) and its clones' size (bytes) against `clones.maxSize` |
 | `launcher` | `{ path, present, target, thisPot, text, marked }` |
 
 Paths are absolute (the text shortens them to `~`). Like the text, it reads no secret, and probes nothing beyond

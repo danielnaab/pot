@@ -56,7 +56,7 @@ says so once at each start.
 
 ## What a run leaves
 
-Each run has a record computed from its log on the host ([runs/1](../contracts/runs-1.md)): `pot runs` lists runs,
+Each run has a record computed from its log on the host ([runs/2](../contracts/runs-2.md)): `pot runs` lists runs,
 and `pot review` shows those that need a person, such as a dispatch with commits to fetch. A run's commits carry a
 `Pot-Run:` trailer ([trailer/1](../contracts/trailer-1.md)), a claim that readers such as tuteur's `ci signers`
 check; the run's log is the evidence. **Output is untrusted:** read the tree after a run, or a fetched dispatch

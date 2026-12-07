@@ -1,4 +1,4 @@
-"""pot: runs/1, a run's record, computed from its run log (runs/<id>/log.jsonl) alone.
+"""pot: runs/2, a run's record, computed from its run log (runs/<id>/log.jsonl) alone.
 
 The log is host-written; the record is never stored, so it always agrees with the events. States:
 running, exited, stopped (exit 125), review (a clone's commits, neither fetched nor discarded) and pending
@@ -13,7 +13,7 @@ import sys
 
 import status as ST
 
-RECORD_VERSION = 1
+RECORD_VERSION = 2
 THREAD_MAX = 512     # UTF-8 bytes
 
 
@@ -43,7 +43,7 @@ def last(events, ev):
 
 
 def thread_event(env=None):
-    """The thread a run claims, as a runs/1 event by the run, or None: POT_THREAD (a task record's path, or free
+    """The thread a run claims, as a runs/2 event by the run, or None: POT_THREAD (a task record's path, or free
     text; pot reads nothing from it), and an orchestrator's own id beside it (AXEL_THREAD). Whoever started pot set
     them, so they are data, never evidence."""
     env = os.environ if env is None else env
@@ -53,6 +53,12 @@ def thread_event(env=None):
     if not thread and not external:
         return None
     return {"ev": "thread", "by": "run", "thread": thread, **({"external": external} if external else {})}
+
+
+def claimed_thread(events):
+    """A record's `thread`: the claim, marked as one (`by`), with both keys always there; None without one."""
+    e = first(events, "thread")
+    return {"by": "run", "name": e.get("thread"), "external": e.get("external") or {}} if e else None
 
 
 def ended(events):
@@ -117,10 +123,10 @@ def note(rec):
     c = rec.get("clone") or {}
     if rec.get("recovering"):
         return f"recovering · pot runs {rec['id']} again"
-    if rec["state"] == "review" and not (c.get("commits", 0) + c.get("scionCommits", 0)):
+    if rec["state"] == "review" and not (c.get("commits", 0) + c.get("submoduleCommits", 0)):
         return f"fetch failed · pot review {rec['id']}"
     if rec["state"] == "review":
-        n = c.get("commits", 0) + c.get("scionCommits", 0)
+        n = c.get("commits", 0) + c.get("submoduleCommits", 0)
         return f"{plural(n, 'commit')} · pot review {rec['id']}"
     if rec["state"] == "stopped":
         if (rec.get("stop") or {}).get("grantedSince"):
@@ -145,7 +151,7 @@ def workspace_name(rec):
 
 
 def record(rid, events, alive):
-    """The runs/1 record of run RID. alive(start event) says whether its process still runs."""
+    """The runs/2 record of run RID. alive(start event) says whether its process still runs."""
     s = first(events, "start") or {}
     ex = last(events, "exit")
     stop = last(events, "stop")
@@ -158,7 +164,7 @@ def record(rid, events, alive):
         c = s.get("clone") or {}
         commits = (af or {}).get("commits") or []
         clone = {"base": c.get("base") or (af or {}).get("base"), "branch": c.get("branch"),
-                 "commits": len(commits), "scionCommits": sum(len(v.get("commits") or []) for v in ((af or {}).get("scions") or {}).values()),
+                 "commits": len(commits), "submoduleCommits": sum(len(v.get("commits") or []) for v in ((af or {}).get("scions") or {}).values()),
                  "unsigned": (af or {}).get("unsigned", 0),
                  "refs": (af or {}).get("refs") or {}, "uncommitted": (af or {}).get("uncommitted"),
                  "nested": c.get("nested") or [],
@@ -171,7 +177,7 @@ def record(rid, events, alive):
         state = "stopped"
     elif not ended(events) and s and alive(s):
         state = "running"
-    elif clone and (clone["commits"] or clone["scionCommits"] or (af or {}).get("fetch_failed")) and not fetch and not disc:
+    elif clone and (clone["commits"] or clone["submoduleCommits"] or (af or {}).get("fetch_failed")) and not fetch and not disc:
         state = "review"
     else:
         state = "exited"
@@ -180,6 +186,8 @@ def record(rid, events, alive):
         "version": RECORD_VERSION, "id": rid, "state": state, "context": s.get("context"), "mode": mode,
         "command": s.get("command"), "argv": s.get("argv") or [], "workspace": s.get("workspace") or [],
         "invoker": s.get("invoker"), "detached": bool(s.get("detached")), "pane": s.get("pane"),
+        # runs/2 (0.10.0): the Rex pane it was started from, and the thread it claims (data, never evidence)
+        "rexBlock": s.get("rexBlock"), "thread": claimed_thread(events),
         "via": s.get("via"),
         "parent": s.get("parent"), "started": s.get("time"), "ended": (ex or stop or {}).get("time"),
         "exit": (125 if stop else (ex or {}).get("status")), "lost": lost,

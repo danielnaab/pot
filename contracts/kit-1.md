@@ -243,7 +243,7 @@ identity.
   still reads `packages` as `tools`, with no warning, in a bundle that graft v2.16.x built, so a consumer that has
   not moved its producer keeps working under a newer root. Giving both is an error.
 - **The last planned change.** 1.2 adds every field that v2.18.0's wrapped commands, generated recipes, hook
-  commands and children table read. Nesting is in [runs/1](runs-1.md) and [run-env/1](run-env-1.md), and the
+  commands and children table read. Nesting is in [runs/2](runs-2.md) and [run-env/1](run-env-1.md), and the
   `pi` kit is written in 1.1's fields, so neither changes kit/1. This is what lets v2.18.0 and v2.19.0 be the two
   releases with `kit/1` unchanged that pot's split waits for ([pot's contracts](README.md#how-a-contract-changes)).
   v2.18.0 left it unchanged.

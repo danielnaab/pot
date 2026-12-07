@@ -1,5 +1,5 @@
 {
- "version": 1,
+ "version": 2,
  "id": "41c7",
  "state": "stopped",
  "context": "work",
@@ -25,6 +25,8 @@
  "invoker": "person",
  "detached": false,
  "pane": null,
+ "rexBlock": "block:01a20000-0000-7000-8000-000000000001",
+ "thread": null,
  "via": null,
  "parent": null,
  "started": "2026-11-18T09:12:03",

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/danielnaab/graft/blob/v2/pot/contracts/runs-1.event.schema.json",
-  "title": "runs/1: one line of a run's log.jsonl",
-  "description": "One event of a run's log (runs/<id>/log.jsonl, and pot runs ID --follow --json), as pot/contracts/runs-1.md defines it. Every event has ev and by; the known kinds' keys have the types below. Events are open: a release may add an event kind or a key to an event (values, not fields), so a reader ignores what it does not know.",
+  "$id": "https://github.com/danielnaab/pot/blob/main/contracts/runs-2.event.schema.json",
+  "title": "runs/2: one line of a run's log.jsonl",
+  "description": "One event of a run's log (runs/<id>/log.jsonl, and pot runs ID --follow --json), as pot/contracts/runs-2.md defines it. Every event has ev and by; the known kinds' keys have the types below. Events are open: a release may add an event kind or a key to an event (values, not fields), so a reader ignores what it does not know.",
   "type": "object",
   "required": [
     "ev",

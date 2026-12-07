@@ -142,7 +142,9 @@ How the seams fall (Daniel, 2026-11-21):
    pot reads it, and [pot-kits/1](../contracts/pot-kits-1.md) is what lets the two be pinned apart.
 3. **pot-kits/1 and runs/1 keep the field `scions`** (and runs/1 `scionCommits`) until each has another reason to
    reach /2: values, not fields, change within a version. pot's prose and messages say "submodule kit", because
-   a git submodule at a release tag is pot's own git fact, not a tuteur concept.
+   a git submodule at a release tag is pot's own git fact, not a tuteur concept. (2026-12-07: runs reached /2 for the
+   Rex pane and the thread, and its record says `submoduleCommits`; the log's `after` event keeps `scions`, since
+   older and newer pots share a state folder.)
 4. **The `Pot-Run:` trailer is a contract,** [trailer/1](../contracts/trailer-1.md), because tuteur's `ci signers`
    reads it (an `agent@` signature needs one). `ci signers` stays in tuteur for now.
 5. **knowledge-base-kit is a development input only** (`dev/flake.nix`), as it was in graft. pot's own flake then

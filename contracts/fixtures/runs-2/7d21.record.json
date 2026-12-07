@@ -1,5 +1,5 @@
 {
- "version": 1,
+ "version": 2,
  "id": "7d21",
  "state": "exited",
  "context": "work",
@@ -15,6 +15,8 @@
  "invoker": "script",
  "detached": false,
  "pane": null,
+ "rexBlock": null,
+ "thread": null,
  "via": null,
  "parent": null,
  "started": "2026-11-20T16:40:00",

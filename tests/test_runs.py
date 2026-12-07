@@ -1,4 +1,4 @@
-"""runs/1: a run's record, computed from its log.jsonl alone (states, crash detection, review). Run with the
+"""runs/2: a run's record, computed from its log.jsonl alone (states, crash detection, review). Run with the
 other unit tests (pot-unit)."""
 import unittest
 
@@ -27,7 +27,7 @@ def dead(_start):
 
 class Thread(unittest.TestCase):
     """The thread a run claims (POT_THREAD): its own event, by the run, never in a host line."""
-    AXEL = "ea1e74f9" * 8
+    AXEL = "0123456789abcdef" * 4
 
     def test_none(self):
         self.assertIsNone(R.thread_event({}))
@@ -54,10 +54,20 @@ class Thread(unittest.TestCase):
         self.assertTrue(t.startswith("a b[31m?"))
         self.assertLessEqual(len(t.encode()), 512)
 
-    def test_the_record_is_unchanged(self):
-        # a record's fields are closed (runs/1): the claim is in the log alone
-        th = R.thread_event({"POT_THREAD": "t"})
-        self.assertEqual(R.record("9b0e", [START, th, EXIT], dead), R.record("9b0e", [START, EXIT], dead))
+    def test_the_record(self):
+        ev = R.thread_event({"POT_THREAD": "t", "AXEL_THREAD": self.AXEL})
+        self.assertEqual(R.record("9b0e", [START, ev, EXIT], dead)["thread"],
+                         {"by": "run", "name": "t", "external": {"axel": self.AXEL}})
+        self.assertEqual(R.record("9b0e", [START, R.thread_event({"POT_THREAD": "t"})], alive)["thread"],
+                         {"by": "run", "name": "t", "external": {}})
+
+    def test_the_record_without_one(self):
+        # a log an older pot wrote has neither
+        r = R.record("9b0e", [START, EXIT], dead)
+        self.assertEqual((r["version"], r["thread"], r["rexBlock"]), (2, None, None))
+
+    def test_the_rex_pane(self):
+        self.assertEqual(R.record("9b0e", [dict(START, rexBlock="block:01")], alive)["rexBlock"], "block:01")
 
 
 class States(unittest.TestCase):
@@ -98,7 +108,7 @@ class States(unittest.TestCase):
     def test_scion_commits_need_review(self):
         a = dict(AFTER, commits=[], refs={}, scions={"scions/sbd": {"commits": ["abc"]}})
         r = R.record("9b0e", [CLONE, EXIT, a], dead)
-        self.assertEqual((r["state"], r["clone"]["scionCommits"]), ("review", 1))
+        self.assertEqual((r["state"], r["clone"]["submoduleCommits"]), ("review", 1))
 
     def test_fetch_failed(self):
         # S2: a failed staging fetch is an attention item, and the run stays in review (never pruned as empty)
@@ -166,9 +176,9 @@ class States(unittest.TestCase):
     def test_record_fields(self):
         r = R.record("9b0e", [CLONE, EXIT, AFTER], dead)
         self.assertEqual(sorted(r), sorted(["version", "id", "state", "context", "mode", "command", "argv", "workspace",
-                                            "invoker", "detached", "pane", "parent", "started", "ended", "exit", "lost",
+                                            "invoker", "detached", "pane", "rexBlock", "thread", "parent", "started", "ended", "exit", "lost",
                                             "stop", "clone", "attention", "children", "via"]))
-        self.assertEqual(r["version"], 1)
+        self.assertEqual(r["version"], 2)
         self.assertEqual(r["children"], [])
 
     def test_old_log(self):
