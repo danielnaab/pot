@@ -606,6 +606,21 @@ STUB
   else
     expect "an older git: no trailer, and the commit is made" test -z "$(tail -1 <<<"$out" | grep -v '^run=')"
   fi
+  # terminal status (status.py): OSC 7501 on the run's terminal; auto writes it in Rex (REX_BLOCK) outside tmux
+  # st_ ENV CMD: pot at a terminal, quiet, with ENV, outside Rex and tmux unless ENV says otherwise
+  # shellcheck disable=SC2317
+  st_() { local e=$1; shift; script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u REX_BLOCK -u TMUX -u POT_STATUS POT_QUIET=1 $e $work/sbr/bin/pot $*" /dev/null </dev/null || true; }
+  out=$(st_ POT_STATUS=on bash -c "'exit 3'")
+  expect "status: working at the start" holds $'\e]7501;state=working:id=pot:app=pot:'
+  expect "status: error at a failed exit" holds $'\e]7501;state=error:id=pot:app=pot:'
+  out=$(st_ "" true)
+  refuse "status: none outside Rex" holds $'\e]7501;'
+  out=$(st_ REX_BLOCK=block:test true)
+  expect "status: auto in Rex, done at exit 0" holds $'\e]7501;state=done:id=pot:app=pot:'
+  out=$(st_ "REX_BLOCK=block:test TMUX=/tmp/fake,1,0" true)
+  refuse "status: none under tmux" holds $'\e]7501;'
+  out=$(st_ POT_STATUS=on host true)
+  expect "status: pot host, done" holds $'\e]7501;state=done:id=pot:app=pot:'
   # pot host: POT_RUN, the after look, the log's after event
   git_ config hook.pot-trailer.event prepare-commit-msg && git_ config hook.pot-trailer.command "$work/sbr/bin/pot trailer"
   # shellcheck disable=SC2016 # the command's shell expands it
@@ -1896,6 +1911,27 @@ EOF
   sid=$(d_ runs --json | jq -r '[.runs[] | select(.state == "stopped" and .context == "strict")][0].id')
   expect "a stopped record (guarantee)" test "$(rec "$sid" .stop.reason)" = guarantee
   expect "no pane: the run holds none (no status.relay)" test "$(wc -l < "$work/dworkmux.log")" = 1
+  # terminal status (status.py) at a terminal, POT_STATUS=on outside Rex and tmux
+  # dst_ ANSWERS ARGS: pot ARGS on a terminal, its prompts answered from ANSWERS
+  # shellcheck disable=SC2317
+  dst_() { local a=$1; shift; (sleep 2; printf '%s' "$a") | script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE -u REX_BLOCK POT_STATUS=on POT_QUIET=1 $work/dr/bin/pot $*" /dev/null || true; }
+  # stlast: the state of $out's last record; stmsg STATE: the message of its last STATE record, decoded
+  # shellcheck disable=SC2317
+  stlast() { grep -ao $'\e]7501;state=[a-z]*' <<<"$out" | tail -1 | cut -d= -f2; }
+  # shellcheck disable=SC2317
+  stmsg() { grep -ao $'\e]7501;state='"$1"':[A-Za-z0-9_.,+/=:-]*' <<<"$out" | tail -1 | sed -n 's/.*:msg=\([A-Za-z0-9+/=]*\).*/\1/p' | base64 -d; }
+  out=$(dst_ $'n\nn\n' needtest -c true)
+  expect "status: blocked at the grant prompt, naming the kit" test "$(stmsg blocked)" = "grant: needs"
+  expect "status: a grant declined is error, with the fix" grep -qE '^run [0-9a-f]{4} · stopped: pot grant needs$' <<<"$(stmsg error)"
+  expect "status: its last record" test "$(stlast)" = "error"
+  out=$(dst_ '' strict true)
+  expect "status: a missing guarantee is error" grep -qE '^run [0-9a-f]{4} · stopped: a guarantee is missing$' <<<"$(stmsg error)"
+  out=$(dst_ '' dispatch bash -c "'git commit -q --allow-empty -m status'")
+  expect "status: a dispatch is working at its start" grep -qE '^run [0-9a-f]{4} · dispatch · dc' <<<"$(stmsg working)"
+  expect "status: done, with its commits to review" grep -qE '^run [0-9a-f]{4} · dispatch · dc.* · commits to review: pot review [0-9a-f]{4}$' <<<"$(stmsg "done")"
+  expect "status: its last record" test "$(stlast)" = "done"
+  sid=$(stmsg "done" | grep -o '[0-9a-f]\{4\}$')
+  ran "dispatch: status, --discard of it" dl review "$sid" --discard
 
   # the resource scope: runs without a terminal, in a user systemd scope with the root's limits
   if systemd-run --user --scope --quiet true 2>/dev/null; then
