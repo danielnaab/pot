@@ -26,6 +26,8 @@ v2.14.0's `sandbox` on).
 
 ### Changed
 
+- **serde_json 1.0.157** in the container backend, for two security advisories (one is RUSTSEC-2026-0650: crafted JSON
+  could overflow the stack).
 - **`pot host`'s after look tells fetched commits apart from the run's own** ([host](docs/reference/pot.md#host)).
   A forge's merge commits that a `git pull` put on `HEAD` no longer count as the run's: by the remote-tracking
   reflogs since the start, a commit is fetched when a tip a fetch or pull wrote reaches it, and no start tip and no
