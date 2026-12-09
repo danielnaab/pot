@@ -901,11 +901,51 @@ person granted. The requests are still compared: a kit that asks for more asks, 
     pin (`nixos-25.05`, `main`), a commit pin, an unsigned or person-less tag, or a new input still asks.
   - `flake.nix`: differs in release tag literals (`v0.3.0` to `v0.4.0`, as in `github:o/r/v0.3.0`) alone.
   - a gitlink in the flake directory moved to a release tag signed by a release signer at the submodule's URL (from
-    `.gitmodules` at `HEAD`), with the submodule checked out at that commit. The gitlink is the tree's, the one being
-    committed: in a commit hook the index's, so a move staged with `git add` is judged before its commit, as after
-    it. A gitlink whose submodule is checked out elsewhere, or not at all, asks: the bundle is built from the
-    checkout. Up to 0.11.0 the gitlink had to be `HEAD`'s, so a commit hook run through pot asked for every
+    `.gitmodules` at `HEAD`; a `.gitmodules` change not yet committed is not read). The gitlink is the tree's, the
+    one being committed: in a commit hook the index's, so a move staged with `git add` is judged before its commit,
+    as after it. Up to 0.11.0 the gitlink had to be `HEAD`'s, so a commit hook run through pot asked for every
     staged move (`the gitlink is not the committed submodule`).
+  - **What binds the submodule:** the files the bundle was built from, not its `HEAD`. pot copies the flake
+    directory into the store once (`nix flake metadata`, as a `path:` flake copies it), builds the bundle from that
+    copy, and judges the copy, so what is judged is what runs: a file changed on disk during or after the build
+    changes nothing. If that copy is gone (collected since the build), a move asks
+    (`the store copy the bundle was built from is gone (collected): start again, which builds it anew`) and is
+    never judged on the disk; pot keeps each repository's latest copy and bundle from the collector with indirect
+    roots in `cache/kits/roots/`, best effort. Because the bundle is built from that copy, a flake whose inputs
+    climb out of its directory (`path:../x`, `git+file:../..`) does not build: such a path has no meaning inside the
+    copy. Point the input at a URL, or move what it names into the flake directory (a submodule, as tuteur's
+    patterns are). The submodule's files there must be exactly the moved commit's tree: every file, ignored and
+    untracked ones included, with its bytes and executable bit, and every symbolic link with its target; nothing
+    else but `.git` and folders with no files. A folder of the tree that is missing asks. A nested submodule is held
+    to its own gitlink in that tree the same way, or is absent or empty (not checked out). The commit and its trees
+    are read from the submodule's own repository on disk with replace refs off, and each object is hashed and
+    checked against its id, so the submodule's `HEAD`, refs, index, replace refs, alternates or a loose object file
+    decide nothing. The submodule's folder must not be a symbolic link, and a file or folder pot can't read asks.
+    Otherwise it asks: `not a signed release move: .patterns/kit: the submodule's files are not its gitlink's commit
+    (evil.nix is not in the commit)`. The check reads each file once (about 0.07 s for a 2 MB, 400-file kit), only
+    when a gitlink move is judged: in the commit's hook, and at each start after it until a grant records the new
+    tree. A dispatch clone is checked the same way, in the clone's copy.
+  - **The rest of the flake directory as built:** with any move accepted, every tracked file of the judged tree
+    must be, in the store copy, that tree's (bytes, executable bit, link), or it asks: `flake.nix, as the bundle was
+    built from it, is not the tree's (a change not staged, or made during the build)`. So a commit's hook with
+    unstaged changes in the flake directory asks; stage them or stash them. Untracked files are copied and built but
+    are never part of a source, as before. Every other submodule checked out there is held to its own gitlink the
+    same way (one not checked out builds nothing of it): `sub: the submodule's files are not its gitlink's commit
+    (evil.nix is not in the commit), and the bundle was built from them`.
+  - **Checkouts that ask though nothing is wrong.** The comparison is byte for byte with the commit, so a checkout
+    git writes differently from the commit's bytes asks, and so does anything left in the submodule's folder:
+    - line endings or filters: `core.autocrlf`, `core.eol` or `text`/`eol` attributes, `ident`, git-lfs or another
+      smudge filter;
+    - ignored build output and caches in the submodule: `__pycache__`, `result`, `.direnv`, `node_modules`;
+    - an executable bit added or dropped by hand (`core.fileMode=false` hides it from git), and a commit whose
+      tree holds the legacy mode 100664 (from very old git), which pot does not map to a checkout: only a provider
+      release that rewrites the mode fixes that one;
+    - on macOS, a name the file system stores in another Unicode normalization (NFD) than the commit's.
+
+    To fix one, make the submodule a clean checkout of its gitlink with no transforms: remove what isn't the
+    commit's (`git -C SUB clean -ffdx` after checking what it lists), and check it out with
+    `git -C SUB -c core.autocrlf=false checkout -f GITLINK`; for a filter, disable it for that repository. Then
+    start again: a changed submodule rebuilds the bundle.
   - `kits.just` (0.9.0), in the flake directory or one folder of it (the patterns folder, such as
     `.patterns/kits.just`): a regular file whose new bytes are the bundle's own `kits.just`, the text pot's
     `kitsFor` generated from the moved pins ([pot-kits/1](../../contracts/pot-kits-1.md)), with one final newline as
@@ -951,7 +991,8 @@ requests are still compared: a kit that asks for more asks.
     An input with no `ref` follows the provider's default branch, which the provider chooses: it asks.
   - `flake.nix`: unchanged, byte for byte, unless a release moved too (then it may differ in release tag
     literals). So the one-time switch of an input from a tag to a branch (`?ref=v0.3.0` to `?ref=main`) asks once.
-  - a gitlink in the flake directory moved, with its submodule checked out there (as for a release move, above): a
+  - a gitlink in the flake directory moved, with its submodule's files on disk that commit's (as for a release move,
+    above): a
     signed release tag, or a commit on a branch the root pairs with the submodule's URL that an edge signer signed.
     `.gitmodules`' `branch` is not read.
   - `kits.just` (0.9.0): regenerated by the move, under the release move's rule (above): the bundle's own bytes,
@@ -2328,7 +2369,7 @@ The message says why. `pot` never runs the command with a weaker policy, a weake
 | `runs/<id>/output.log` | A `--detach` run's output. |
 | `trees/<id>/slot-N` | The siblings' slots of the tree whose top run is `<id>` (16 files, each held with `flock` by a sibling's broker while it runs); removed when that run ends. |
 | `state/<hash>/<name>` | A `state` request's directory, one per kit, workspace (or `none`) and context; or per kit for `shared`. |
-| `cache/kits/` | The built `pot-kits`, or that the flake has none, by the flake directory's tree hash. |
+| `cache/kits/` | The built `pot-kits`, or that the flake has none, by the flake directory's tree hash. The hash covers each submodule's files by their inode, mode, size and change times, so a bundle built from other bytes in a submodule (which `git status` shows only as modified) is never reused for these; a file pot can't read makes the hash one no other start gets. Each entry also names the store copy of the flake directory the bundle was built from, which a move is judged on; an entry whose copy is gone (collected) is built again. `cache/kits/roots/` holds indirect garbage-collector roots for each repository's latest copy and bundle (`<key>-src`, `<key>-out`); safe to delete. |
 | `cache/releases/` | 0.6.0: the release tags fetched to check [release moves](#release-moves), one bare repository per URL. Safe to delete: the next check fetches again. |
 | `cache/edges/` | 0.8.0: the branches fetched to check [edge moves](#edge-moves), one bare repository per URL. Safe to delete: the next check fetches again. |
 | `cache/sources/` | For each repo kit, the hash of the kit as built for each granted tree: what lets a grant hold across a change outside the kit's defining files ([The grants file](#the-grants-file)). |
