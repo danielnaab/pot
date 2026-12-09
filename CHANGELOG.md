@@ -5,6 +5,20 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **A staged gitlink move keeps its grant in the commit's hook.** A release or edge move of a submodule in the flake
+  directory ([Release moves](docs/reference/pot.md#release-moves)) was compared with the gitlink at `HEAD`, while the
+  repo kit's source is the tree being committed (in a commit hook, the index's). So before its commit every staged
+  move asked, and a pre-commit hook run through pot failed with exit 125 (`not a signed release move:
+  .patterns/knowledge-base-kit: the gitlink is not the committed submodule`), which blocked committing a
+  `tuteur upgrade` that moved patterns. The moved gitlink is now the tree's, and the submodule must be checked out at
+  it (the bundle is built from the checkout), its URL still `.gitmodules`' at `HEAD`: `the gitlink is not the
+  checked-out submodule` asks otherwise. The move must still be to a signed release tag or a signed edge commit. A
+  submodule not checked out at all now asks where it was accepted after the commit.
+
 ## v0.11.0 - 2026-12-09
 
 ### Added

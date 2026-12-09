@@ -17,7 +17,7 @@ import compose as C
 import pot
 import releases as RL
 import test_output as T
-from test_v060 import KEYGEN, NIXPKGS, lock, node, write
+from test_v060 import KEYGEN, NIXPKGS, check_out, lock, node, write
 from test_v2210 import GIT, Env, git
 
 CONSUMER = "forge.example/daniel/consumer"
@@ -261,7 +261,7 @@ class RepoKit(Fixture):
                          [("lib", "v0.2.0", None), ("tool", None, "main")])
 
     def test_a_gitlink_edge_move(self):
-        git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['c1']},ws/sub")
+        check_out(self.top, "ws/sub", self.url, self.rev["c1"])
         git(self.top, "commit", "-qm", "sub")
         sc = {"path": "ws/sub", "url": self.url, "commit": self.rev["c1"], "tag": None, "verified": False,
               "identity": "git:" + self.url}
@@ -272,7 +272,7 @@ class RepoKit(Fixture):
         self.assertEqual(sc["sourceAccepts"], [])
 
     def test_a_gitlink_not_on_the_branch_asks(self):
-        git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['s1']},ws/sub")
+        check_out(self.top, "ws/sub", self.url, self.rev["s1"])
         git(self.top, "commit", "-qm", "sub")
         sc = {"path": "ws/sub", "url": self.url, "commit": self.rev["s1"], "tag": None, "verified": False,
               "identity": "git:" + self.url}
