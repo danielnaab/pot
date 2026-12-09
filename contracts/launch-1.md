@@ -34,7 +34,7 @@ built as its own binary reads it across the same seam as policy.json, so it is w
   "depth": 0, "repoKitPaths": { "/home/u/src/r": [ "flake.nix", "flake.lock" ] },
   "pins": [ { "top": "/home/u/src/r", "common": "/home/u/src/r/.git", "dirs": [ "/home/u/src/r/.git" ],
               "ro": [ { "path": "/home/u/src/r/.git/config", "kind": "file" }, { "path": "/home/u/src/r/flake.nix", "kind": "file" } ],
-              "placeholders": [ { "path": "/home/u/src/r/.git/commondir", "kind": "file", "text": ".\n" } ],
+              "placeholders": [ { "path": "/home/u/src/r/.git/commondir", "kind": "file", "text": "./\n" } ],
               "dotgits": [ "/home/u/src/r/.git" ], "named": [ "/home/u/src/r/flake.nix" ], "sealed": [ ] } ],
   "policyDigest": "sha256-…",
   "closureCount": 158, "sealed": [ ], "notes": [ ]

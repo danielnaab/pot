@@ -23,8 +23,9 @@ import sys
 GITFILES = ["config", "config.worktree", "hooks", "info", "commondir", "gitdir"]
 # S1: names host git reads in a git directory that a run could create when they are absent (commondir would point
 # host git at a run-written config). pot puts a neutral placeholder at each absent one, read-only in the run, and
-# removes it after: commondir "." (the directory itself), the others empty (host git verified to work with each).
-PLACEHOLDERS = {"commondir": ".\n", "config.worktree": "", "gitdir": ""}
+# removes it after: commondir "./" (the directory itself), the others empty (host git verified to work with each).
+# Not ".": Nix's libgit2 then fails to open the repository ("could not find repository"), worktrees and all.
+PLACEHOLDERS = {"commondir": "./\n", "config.worktree": "", "gitdir": ""}
 PLACED = []   # every placeholder this backend made, written to <run dir>/placeholders.json even when prepare stops
 # §9: changed host-run files the after event reports, beyond the protect list
 HOST_RUN_EXTRA = [".gitmodules", ".lfsconfig", ".gitattributes", ".github/workflows", ".forgejo/workflows",

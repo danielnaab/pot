@@ -382,7 +382,7 @@
     {
      "path": "/tmp/pot-test/sbc/.git/commondir",
      "kind": "file",
-     "text": ".\n"
+     "text": "./\n"
     },
     {
      "path": "/tmp/pot-test/sbc/.git/config.worktree",
@@ -397,7 +397,7 @@
     {
      "path": "/tmp/pot-test/sbc/.git/modules/scions/sbk/commondir",
      "kind": "file",
-     "text": ".\n"
+     "text": "./\n"
     },
     {
      "path": "/tmp/pot-test/sbc/.git/modules/scions/sbk/config.worktree",

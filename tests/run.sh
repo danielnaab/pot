@@ -967,6 +967,9 @@ while True:
   p1=$!
   for _ in $(seq 120); do pgrep -f '^sleep 3301' >/dev/null && break; sleep 0.5; done
   expect "pot: a run in a worktree has its placeholder" test -f "$c/.git/commondir"
+  # Nix's libgit2 reads commondir too: a "." one made it fail on the main checkout ("could not find repository")
+  ran "and Nix's libgit2 opens the main checkout while it is there" \
+    nix eval --impure --raw --expr "(builtins.fetchGit { url = \"file://$c\"; }).shortRev"
   kill -KILL -- "-$p1" 2>/dev/null || true
   pkill -KILL -f '^sleep 3301' || true
   wait "$p1" 2>/dev/null || true

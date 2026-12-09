@@ -2066,8 +2066,9 @@ depth: the tree after a run is untrusted output.
 - In every git directory (the top `.git`, each submodule's, each worktree's, a clone's and its modules'): `config`,
   `config.worktree`, `hooks/`, `info/`, `commondir` and `gitdir`; and every `.git` file. When `commondir`,
   `config.worktree` or `gitdir` is absent at start, pot puts a neutral read-only placeholder there for the run
-  (`commondir` holding `.`, the others empty), so a run cannot create one and point host git at a config it wrote; pot
-  removes each placeholder after the run, if it still holds what pot wrote. Runs in worktrees of one repository share
+  (`commondir` holding `./`, the others empty; host git and Nix's libgit2 both read the repository with them), so a
+  run cannot create one and point host git at a config it wrote; pot removes each placeholder after the run, if it
+  still holds what pot wrote. Runs in worktrees of one repository share
   its git directory, and so its placeholders: a run that starts while another holds one takes it on instead of placing
   it again, and the last run out removes it, or a start that found it places it again if the last run out removed it
   meanwhile (each run lists the placeholders it relies on in its run folder, `pins-used.json`, held while its pot

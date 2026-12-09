@@ -5,6 +5,17 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **Nix opens a repository while a run in one of its worktrees lives.** The `commondir` placeholder pot puts in
+  a git directory for a run ([Protected paths](docs/reference/pot.md#protected-paths)) held `.`; Nix's libgit2 then
+  failed on that repository, its main checkout and its worktrees ("could not find repository", libgit2 error code
+  6) until the last run out removed it, or until the next pot start after a run was killed. It now holds `./`, the
+  same directory, which host git and libgit2 both read. A placeholder an earlier pot placed is still taken on and
+  removed by what it holds.
+
 ## v0.10.0 - 2026-12-07
 
 ### Added

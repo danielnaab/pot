@@ -386,7 +386,7 @@
     {
      "path": "/tmp/pot-test/nc/.git/commondir",
      "kind": "file",
-     "text": ".\n"
+     "text": "./\n"
     },
     {
      "path": "/tmp/pot-test/nc/.git/config.worktree",
@@ -401,7 +401,7 @@
     {
      "path": "/tmp/pot-test/nc/.git/modules/scions/nkp/commondir",
      "kind": "file",
-     "text": ".\n"
+     "text": "./\n"
     },
     {
      "path": "/tmp/pot-test/nc/.git/modules/scions/nkp/config.worktree",
