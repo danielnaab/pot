@@ -3462,7 +3462,7 @@ mod tests {
                 .map(|p| (p.path.as_str(), p.kind, p.text.as_deref()))
                 .collect::<Vec<_>>(),
             [
-                (n(".git/commondir").as_str(), Kind::File, Some(".\n")),
+                (n(".git/commondir").as_str(), Kind::File, Some("./\n")),
                 (n(".git/config.worktree").as_str(), Kind::File, Some("")),
                 (n(".git/gitdir").as_str(), Kind::File, Some("")),
             ]
@@ -4237,7 +4237,7 @@ mod tests {
             "dirs": [format!("{c}/.git")],
             "ro": [{ "path": format!("{c}/.git/config"), "kind": "file" }, { "path": format!("{c}/.git/hooks"), "kind": "folder" },
                    { "path": format!("{c}/flake.nix"), "kind": "file" }, { "path": format!("{c}/.git/commondir"), "kind": "file" }],
-            "placeholders": [{ "path": format!("{c}/.git/commondir"), "kind": "file", "text": ".\n" }],
+            "placeholders": [{ "path": format!("{c}/.git/commondir"), "kind": "file", "text": "./\n" }],
             "dotgits": [format!("{c}/.git")], "named": [format!("{c}/flake.nix")], "sealed": [] }))
         .unwrap();
         (policy::parse(&v.to_string()).unwrap(), l, vec![pins])

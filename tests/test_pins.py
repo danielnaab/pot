@@ -53,8 +53,8 @@ GIT_RO = [".git/config", ".git/config.worktree", ".git/hooks", ".git/info", ".gi
           ".git/worktrees/wt/config.worktree", ".git/worktrees/wt/commondir", ".git/worktrees/wt/gitdir",
           ".git/modules/scions/sbk/config", ".git/modules/scions/sbk/config.worktree", ".git/modules/scions/sbk/hooks",
           ".git/modules/scions/sbk/commondir", ".git/modules/scions/sbk/gitdir"]
-GIT_PLACED = [(".git/commondir", ".\n"), (".git/config.worktree", ""), (".git/gitdir", ""), (".git/worktrees/wt/config.worktree", ""),
-              (".git/modules/scions/sbk/commondir", ".\n"), (".git/modules/scions/sbk/config.worktree", ""),
+GIT_PLACED = [(".git/commondir", "./\n"), (".git/config.worktree", ""), (".git/gitdir", ""), (".git/worktrees/wt/config.worktree", ""),
+              (".git/modules/scions/sbk/commondir", "./\n"), (".git/modules/scions/sbk/config.worktree", ""),
               (".git/modules/scions/sbk/gitdir", "")]
 # what Pins.compute bound before 0.3.0 (pot 0.2.0's bwrap.py, on these workspaces), relative to the test's folder
 TOP = {"dirs": ["ws/" + g for g in GITDIRS] + ["ws/scions", "ws/scions/sbk", "ws/sub", "ws/sub/deep"],
@@ -123,7 +123,7 @@ class Resolve(unittest.TestCase):
         self.assertEqual([(f[len(self.d) + 1:], t) for f, t in p.placeholders], TOP["placed"])
         self.assertEqual([(f[len(self.d) + 1:], t) for f, t in P.PLACED], TOP["placed"])
         with open(os.path.join(self.common, "commondir")) as f:
-            self.assertEqual(f.read(), ".\n")
+            self.assertEqual(f.read(), "./\n")
         self.assertTrue(os.path.isdir(os.path.join(self.common, "modules/scions/sbk/hooks")))
         self.assertIs(B.Pins, P.Pins)
         self.assertIs(B.Stop, P.Stop)
@@ -133,7 +133,7 @@ class Resolve(unittest.TestCase):
         P.place(data)
         self.assertEqual([(f[len(self.d) + 1:], t) for f, t in P.PLACED], TOP["placed"])
         with open(os.path.join(self.common, "modules/scions/sbk/commondir")) as f:
-            self.assertEqual(f.read(), ".\n")
+            self.assertEqual(f.read(), "./\n")
         self.assertTrue(os.path.isdir(os.path.join(self.common, "modules/scions/sbk/hooks")))
         # the same data as Pins.compute on the same workspace, and the same before-look fingerprint
         q = P.Pins(self.top, self.common, PROTECT, {})

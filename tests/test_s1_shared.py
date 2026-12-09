@@ -89,8 +89,8 @@ class Shared(unittest.TestCase):
         self.end(a, fa)
         self.assertFalse(os.path.exists(self.ph))
         fb = self.start(b, lb)
-        self.assertTrue(pot.holds_placeholder(self.ph, ".\n"))
-        self.assertIn([self.ph, ".\n"], pot.read_list(os.path.join(b, pot.PINS_USED)))
+        self.assertTrue(pot.holds_placeholder(self.ph, "./\n"))
+        self.assertIn([self.ph, "./\n"], pot.read_list(os.path.join(b, pot.PINS_USED)))
         self.end(b, fb)
         self.assertFalse(os.path.exists(self.ph))
 

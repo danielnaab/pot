@@ -3213,7 +3213,7 @@ echo "commondir: $($c/cat .git/commondir)"
         let config_before = fs::read(ws.join(".git/config")).unwrap();
         prepare(&top, &run);
         // the placeholders are there for the run, read-only in it
-        assert_eq!(fs::read_to_string(ws.join(".git/commondir")).unwrap(), ".\n");
+        assert_eq!(fs::read_to_string(ws.join(".git/commondir")).unwrap(), "./\n");
         let out = verb(&top, &run, "run").stdin(Stdio::null()).output().unwrap();
         ok(&out);
         let got: Vec<String> = String::from_utf8_lossy(&out.stdout)
@@ -3251,7 +3251,7 @@ echo "commondir: $($c/cat .git/commondir)"
             "mkdir outside: refused",
             "missing.md: ok",
             "git commit: ok",
-            "commondir: .",
+            "commondir: ./",
         ];
         assert_eq!(got, want, "{engine}: {}", String::from_utf8_lossy(&out.stderr));
         // on the host: what the run wrote in the workspace is there; every pin is as it was; nothing outside
