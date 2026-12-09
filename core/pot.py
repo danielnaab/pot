@@ -818,7 +818,7 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
             s = scion_at(w, full)
             if s is None:
                 return None, f"{path}: the gitlink is no submodule .gitmodules names at HEAD"
-            store = w.get("flakeStore")
+            store = flake_store(host, w)
             why = submodule_why(host.git, w.get("clone") or w["top"], full, no,
                                 os.path.join(store, path) if store else None)
             if why:
@@ -879,19 +879,34 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
         why = generated_why(host, w, g, env, generated, blob)
         if why:
             return None, why
-    why = built_why(g, env, w)
+    why = built_why(g, env, w, flake_store(host, w))
     if why:
         return None, why
     w["releaseGenerated"] = [p for p, _ in generated]
     return moves, None
 
 
-def built_why(g, env, w):
+def flake_store(host, w):
+    """The store copy of the flake directory the repo kit's bundle was built from (repo_kit), by its cache entry
+    (w["tree"], the key; launch.json/1 carries the key, not the copy, so a wrapped child finds it too); or
+    w["flakeStore"] (tests); else None (an exported root: no copy, the disk is judged)."""
+    if w.get("flakeStore"):
+        return w["flakeStore"]
+    if not w.get("tree"):
+        return None
+    try:
+        with open(os.path.join(host.state, "cache", "kits", w["tree"].replace("/", "_") + ".json")) as f:
+            src = json.load(f).get("src")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return src if isinstance(src, str) and os.path.isdir(src) else None
+
+
+def built_why(g, env, w, store):
     """None when every tracked file of the source tree (the one judged; submodules apart, submodule_why) is, in the
     flake source's store copy the bundle was built from, that tree's: its bytes, executable bit or link. So an
     unstaged change in a commit's hook, or a file swapped while Nix copied it, is never built under a judged tree.
     Untracked files are not compared (they never are in a source). No store copy (an exported root): None."""
-    store = w.get("flakeStore")
     if not store:
         return None
     r = subprocess.run(g + ["ls-tree", "-r", "-z", "--full-tree", w["source"]], capture_output=True, env=env)
@@ -1107,7 +1122,6 @@ def repo_kit(host, w, rel, ctxname="work"):
             return None, None
         if os.path.isfile(os.path.join(c["out"], "kit.json")) and c.get("bundle", "pot-kits") == "pot-kits" \
                 and isinstance(c.get("src"), str) and os.path.isdir(c["src"]):
-            w["flakeStore"] = c["src"]
             return c["out"], "pot-kits"
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -1127,7 +1141,6 @@ def repo_kit(host, w, rel, ctxname="work"):
     if not isinstance(src, str) or not src.startswith("/") or not os.path.isdir(src):
         raise C.Refusal(f"pot ({ctxname}): the flake at {C.canon_path(fdir, host.home)} could not be copied into the store "
                         "(nix flake metadata, above): fix it, or run pot host CMD")
-    w["flakeStore"] = src
     flake = path_ref(src)
     names = json.dumps(list(BUNDLES))
     r = subprocess.run([nix, "eval", "--json", "--no-write-lock-file", f"{flake}#packages",
@@ -1209,7 +1222,7 @@ def workspace_facts(host, paths, ctx, cache, clones=None):
         out = None
         if rel is not None:
             out, bundle = repo_kit(host, rc, rel, ctx["name"])
-            r["tree"], r["source"], r["flakeStore"] = rc.get("tree"), rc.get("source"), rc.get("flakeStore")
+            r["tree"], r["source"] = rc.get("tree"), rc.get("source")
             if out is None:
                 no_bundle_warning(host, os.path.join(r["top"], rel) if rel else r["top"], ctx["name"])
         if out is not None:

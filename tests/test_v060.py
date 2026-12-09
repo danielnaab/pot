@@ -623,6 +623,22 @@ class StagedGitlink(Fixture):
         write(os.path.join(self.top, "ws", "notes.txt"), "untracked\n")
         self.assertEqual(self.w_built(self.store_copy("store2"))["sourceAccepts"], [{"tree": self.old}])
 
+    def test_the_copy_is_found_by_the_bundles_cache_entry(self):
+        # production: the copy is never in the facts (launch.json/1 carries them); the kits cache names it by the key
+        self.checkout("v0.2.0")
+        write(os.path.join(self.sub, "evil.nix"), "unsigned\n")
+        store = self.store_copy()
+        os.unlink(os.path.join(self.sub, "evil.nix"))
+        os.makedirs(os.path.join(self.state, "cache", "kits"))
+        with open(os.path.join(self.state, "cache", "kits", "sha256-k.json"), "w") as f:
+            json.dump({"out": "/x", "flake": "ws", "bundle": "pot-kits", "src": store}, f)
+        self.hook()
+        w = {"id": "repo:x", "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}}, "tree": "sha256-k",
+             "source": pot.source_tree(self.host, self.top, "ws"), "scions": pot.scions_of(self.host, self.top)}
+        self.assertEqual(pot.flake_store(self.host, w), store)
+        pot.narrowed(self.host, w, self.grants)
+        self.assertIn("(evil.nix is not in the commit)", w["sourceWhy"]["release"])
+
     def test_a_link_in_the_copy_for_the_submodule_asks(self):
         self.checkout("v0.2.0")
         store = self.store_copy()
