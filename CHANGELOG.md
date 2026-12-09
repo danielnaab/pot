@@ -7,6 +7,19 @@ v2.14.0's `sandbox` on).
 
 ## Unreleased
 
+### Added
+
+- **pot's Rex module** ([Use pot from Rex](docs/guides/rex.md)): `rex/pot.lua`, installed with pot's package as
+  `share/rex/pot.lua`, adds five actions to Rex's palette under **pot**, for the repository or run in the focused
+  pane. **Start…** picks an agent (the root's agent kits in `pot explain --json`) and a context, and opens a split
+  that shows `pot explain CONTEXT CMD` and starts it on Enter; **Recipe…** picks a recipe of the repository's kits
+  (the pot-kits bundle's `kit.json`) and runs `pot dispatch --recipe NAME --detach` in a focused split, where a grant prompt is answered;
+  **Review this run** finds the pane's run by runs/2's `rexBlock` (else the repository's newest in review, else a
+  picker) and opens `pot review RUN`, the two commands, and a shell; **Grant** focuses the pane whose terminal status
+  is `blocked`, kind `permission`, or opens `pot grant`; **Why?** asks for a host, path or URL and shows `pot why`
+  in a floating pane. Grants, starts, `--fetch` and `--discard` stay in the terminal. The module reads only pot's
+  JSON and binds no keys; its tests run under Lua 5.1.
+
 ### Fixed
 
 - **Nix opens a repository while a run in one of its worktrees lives.** The `commondir` placeholder pot puts in

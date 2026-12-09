@@ -4,3 +4,5 @@ result
 result-*
 # cargo's build folder (pot's Rust code, backends/)
 /target
+# Claude Code session state (a scheduled-task lock), never committed
+/.claude/scheduled_tasks.lock
