@@ -16,18 +16,26 @@ v2.14.0's `sandbox` on).
   .patterns/knowledge-base-kit: the gitlink is not the committed submodule`), which blocked committing a
   `tuteur upgrade` that moved patterns. The moved gitlink is now the tree's, its URL still `.gitmodules`' at
   `HEAD`, and the move must still be to a signed release tag or a signed edge commit.
-- **A gitlink move binds the submodule's files, not its HEAD.** The bundle is a `path:` build of what is on disk, but
-  a move was accepted for a submodule whose `HEAD` named the signed commit, whatever its files held: a modified or
-  added file, a `HEAD` written by hand with the commit's objects absent, or a replace ref that made another commit's
-  checkout look clean even to `git submodule status`. Its files must now be exactly the moved commit's tree (bytes,
-  executable bits, links; ignored and untracked files count; nested submodules at their own gitlinks), read from
-  objects each checked against its id, with replace refs off; a symbolic link for the submodule's folder asks too.
-  Otherwise it asks: `the submodule on disk is not its gitlink's commit (evil.nix is not in the commit)`. This holds
-  in a commit's hook, after the commit, and in a dispatch clone. A submodule not checked out now asks where it was
-  accepted after the commit. The check reads each file of a moved submodule once (about 0.07 s for a 2 MB kit).
+- **A gitlink move binds the submodule's files as built, not its HEAD.** The bundle is a `path:` build of what is on
+  disk, but a move was accepted for a submodule whose `HEAD` named the signed commit, whatever its files held: a
+  modified or added file, a `HEAD` written by hand with the commit's objects absent, or a replace ref that made
+  another commit's checkout look clean even to `git submodule status`. pot now copies the flake directory into the
+  store once, builds the bundle from that copy, and judges the copy, so nothing written to disk during or after the
+  build is what runs. The submodule's files there must be exactly the moved commit's tree (bytes, executable bits,
+  links; ignored and untracked files count; a missing folder asks; nested submodules at their own gitlinks or not
+  checked out), read from objects each checked against its id, with replace refs off; a symbolic link for the
+  submodule's folder, or a file pot can't read, asks too. Otherwise it asks: `the submodule's files are not its
+  gitlink's commit (evil.nix is not in the commit)`. With a move accepted, the flake directory's other tracked files
+  as built must also be the judged tree's, so a commit's hook with unstaged changes there asks. This holds in a
+  commit's hook, after the commit, and in a dispatch clone. A checkout git writes other than the commit's bytes
+  (line-ending conversion, filters, ignored build output in the submodule) asks; [Release
+  moves](docs/reference/pot.md#release-moves) lists the cases and how to clean them. A submodule not checked out
+  now asks where it was accepted after the commit. The check reads each file of a moved submodule once (about
+  0.07 s for a 2 MB kit). The first start after upgrading builds each repo kit's bundle again.
 - **A cached bundle follows a submodule's files.** The repo kit's bundle cache key held each submodule's status line,
   which says only "modified" for any change inside it, so a bundle built from one set of edits was reused for
-  another. The key now covers each submodule file's inode, mode, size and change times.
+  another. The key now covers each submodule file's inode, mode, size and change times, and a file pot can't read
+  makes it a key no other start gets.
 
 ## v0.11.0 - 2026-12-09
 

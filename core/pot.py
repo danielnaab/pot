@@ -353,15 +353,19 @@ def tree_hash(host, top, rel):
 
 
 def stat_digest(where):
-    """WHERE's files (recursively, no .git, links not followed) by path, inode, mode, size and change time."""
+    """WHERE's files (recursively, no .git, links not followed) by path, inode, mode, size and change time. A folder
+    or file it can't read makes a digest no other call gives (fails closed: never a cached bundle); WHERE absent
+    (a submodule not checked out) is one."""
     h = hashlib.sha256()
+    if not os.path.lexists(where):
+        return h.digest()
     stack = [where]
     while stack:
         d = stack.pop()
         try:
             es = sorted(os.scandir(d), key=lambda e: e.name)
         except OSError:
-            h.update(b"?" + os.fsencode(d) + b"\0")
+            h.update(secrets.token_bytes(16))
             continue
         for e in es:
             if e.name == ".git":
@@ -369,6 +373,7 @@ def stat_digest(where):
             try:
                 st = e.stat(follow_symlinks=False)
             except OSError:
+                h.update(secrets.token_bytes(16))
                 continue
             h.update(os.fsencode(os.path.relpath(e.path, where)) + b"\0" +
                      f"{st.st_ino} {st.st_mode} {st.st_size} {st.st_mtime_ns} {st.st_ctime_ns}\n".encode())
@@ -581,7 +586,10 @@ GIT_HOOK_VARS = ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX", "GI
 class Objects:
     """A repository's objects, each checked against its id as read (git trusts a loose object's file name, and a
     replace ref swaps one: both are off here), through one git cat-file --batch. Never a commit hook's git
-    variables (the superproject's)."""
+    variables (the superproject's). Commits and trees only: content is streamed into the hash, and one larger than
+    MAX_OBJECT is never kept."""
+
+    MAX_OBJECT = 64 << 20
 
     def __init__(self, git, repo):
         env = {k: v for k, v in os.environ.items() if k not in GIT_HOOK_VARS}
@@ -589,30 +597,44 @@ class Objects:
         self.p = subprocess.Popen([git, "-c", "core.fsmonitor=false", "-c", "safe.directory=*", "-C", repo,
                                    "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, env=env, cwd="/")
+        self.broken = False
 
     def read(self, oid, kind):
         """OID's content when it is a KIND whose bytes hash to OID, else None."""
         algo = {40: "sha1", 64: "sha256"}.get(len(oid))
-        if algo is None or not all(c in "0123456789abcdef" for c in oid):
+        if self.broken or algo is None or not all(c in "0123456789abcdef" for c in oid):
             return None
         try:
             self.p.stdin.write(oid.encode() + b"\n")
             self.p.stdin.flush()
             head = self.p.stdout.readline().split()
             if len(head) != 3:
-                return None
-            data = self.p.stdout.read(int(head[2]) + 1)[:-1]
+                return None      # "<oid> missing"
+            typ, size = head[1].decode(), int(head[2])
+            h = hashlib.new(algo, f"{typ} {size}\0".encode())
+            keep, left, parts = size <= self.MAX_OBJECT, size, []
+            while left:
+                b = self.p.stdout.read(min(left, 1 << 20))
+                if not b:
+                    raise OSError("cat-file ended")
+                h.update(b)
+                if keep:
+                    parts.append(b)
+                left -= len(b)
+            self.p.stdout.read(1)
         except (OSError, ValueError):
+            self.broken = True
             return None
-        if head[1].decode() != kind or hashlib.new(algo, f"{kind} {len(data)}\0".encode() + data).hexdigest() != oid:
+        if typ != kind or not keep or h.hexdigest() != oid:
             return None
-        return data
+        return b"".join(parts)
 
     def close(self):
-        try:
-            self.p.stdin.close()
-        except OSError:
-            pass
+        for f in (self.p.stdin, self.p.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
         self.p.wait()
 
 
@@ -627,45 +649,62 @@ def tree_entries(data, width):
 
 
 def has_files(d):
-    """Whether folder D holds anything but folders (recursively)."""
-    for root, dirs, files in os.walk(d):
-        if files or any(os.path.islink(os.path.join(root, x)) for x in dirs):
-            return True
+    """Whether folder D holds anything but folders (recursively); a folder it can't read counts as one that does."""
+    def fail(e):
+        raise e
+    try:
+        for root, dirs, files in os.walk(d, onerror=fail):
+            if files or any(os.path.islink(os.path.join(root, x)) for x in dirs):
+                return True
+    except OSError:
+        return True
     return False
 
 
-def submodule_why(git, top, path, commit):
-    """None when the submodule at PATH (from TOP) holds on disk exactly COMMIT's tree, which a path: build copies
-    and the run uses: every file (ignored ones too) with its executable bit, every symbolic link, and nothing else
-    but .git and empty folders; a nested submodule likewise at its own gitlink (or empty, not checked out). The
-    objects are read from the submodule's own repository and each is checked against its id, so its HEAD, refs,
-    index, replace refs and loose objects decide nothing. Else why not."""
+def submodule_why(git, top, path, commit, files=None):
+    """None when the submodule at PATH (from TOP) holds exactly COMMIT's tree in FILES, the folder the bundle was
+    built from (the flake source's store copy of it; else the submodule on disk): every file (ignored ones too) with
+    its bytes and executable bit, every symbolic link with its target, and nothing else but .git and folders with
+    no files; a nested submodule likewise at its own gitlink (or empty, not checked out). The objects are read from
+    the submodule's own repository on disk and each is checked against its id, so its HEAD, refs, index, replace refs
+    and loose objects decide nothing. Else why not."""
     sub = os.path.join(top, path)
     if os.path.realpath(sub) != os.path.join(os.path.realpath(top), path):
         return "its folder is a symbolic link, or under one"
-    if not os.path.isdir(sub):
-        return "it is not checked out"
+    files = files or sub
+    if os.path.islink(files) or not os.path.isdir(files):
+        return "it is not checked out" if not os.path.lexists(files) else "its folder is not a folder"
     algo = {40: "sha1", 64: "sha256"}.get(len(commit))
     if algo is None:
         return "its gitlink is no commit id"
     width = len(commit) // 2
 
-    def blob_id(data):
-        return hashlib.new(algo, f"blob {len(data)}\0".encode() + data).hexdigest()
+    def file_id(fd, size):
+        h = hashlib.new(algo, f"blob {size}\0".encode())
+        n = 0
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            h.update(b)
+            n += len(b)
+        return h.hexdigest() if n == size else None
 
-    def repo(d, rev, shown):
-        objs = Objects(git, d)
+    def repo(objs_dir, d, rev, shown):
+        objs = Objects(git, objs_dir)
         try:
             c = objs.read(rev, "commit")
             if c is None:
                 return f"{shown + ': ' if shown else ''}its commit {rev[:12]} is not in its repository as that commit"
             head = c.partition(b"\n\n")[0].split(b"\n")
             tree = next((l[5:].decode() for l in head if l.startswith(b"tree ")), None)
-            return walk(objs, d, tree, shown, True) if tree else f"{shown + ': ' if shown else ''}its commit names no tree"
+            if not tree:
+                return f"{shown + ': ' if shown else ''}its commit names no tree"
+            return walk(objs, objs_dir, d, tree, shown, True)
         finally:
             objs.close()
 
-    def walk(objs, d, tree, shown, top_of_repo):
+    def walk(objs, objs_dir, d, tree, shown, top_of_repo):
         data = objs.read(tree, "tree")
         if data is None:
             return f"{shown or 'its root'}: a tree of its commit is not in its repository as that tree"
@@ -685,35 +724,43 @@ def submodule_why(git, top, path, commit):
                 return f"{p} is not in the commit"
             mode, oid = want[name]
             if e is None:
-                if mode == "160000" or mode == "40000":
-                    continue          # a folder git doesn't make (a nested submodule not checked out): no code
+                if mode == "160000":
+                    continue          # a nested submodule not checked out: no code
                 return f"{p} is missing"
-            st = e.stat(follow_symlinks=False)
-            if mode == "40000":
-                if not stat.S_ISDIR(st.st_mode):
-                    return f"{p} is not a folder"
-                why = walk(objs, e.path, oid, p, False)
-            elif mode == "160000":
-                if not stat.S_ISDIR(st.st_mode):
-                    return f"{p} is not a folder"
-                why = repo(e.path, oid, p) if has_files(e.path) or os.path.exists(os.path.join(e.path, ".git")) else None
-            elif mode == "120000":
-                why = None if stat.S_ISLNK(st.st_mode) and blob_id(os.fsencode(os.readlink(e.path))) == oid else \
-                    f"{p} differs"
-            elif mode in ("100644", "100755"):
-                if not stat.S_ISREG(st.st_mode):
-                    return f"{p} is not a regular file"
-                if bool(st.st_mode & stat.S_IXUSR) != (mode == "100755"):
-                    return f"{p} differs in its executable bit"
-                with open(e.path, "rb") as f:
-                    why = None if blob_id(f.read()) == oid else f"{p} differs"
-            else:
-                why = f"{p} has a mode git does not check out ({mode})"
+            try:
+                st = e.stat(follow_symlinks=False)
+                if mode == "40000":
+                    if not stat.S_ISDIR(st.st_mode):
+                        return f"{p} is not a folder"
+                    why = walk(objs, objs_dir, e.path, oid, p, False)
+                elif mode == "160000":
+                    if not stat.S_ISDIR(st.st_mode):
+                        return f"{p} is not a folder"
+                    nested = os.path.join(sub, os.path.relpath(e.path, files))     # its repository, on disk
+                    why = repo(nested, e.path, oid, p) if has_files(e.path) else None
+                elif mode == "120000":
+                    why = None if stat.S_ISLNK(st.st_mode) and \
+                        hashlib.new(algo, b"blob %d\0" % len(os.readlink(os.fsencode(e.path))) +
+                                    os.readlink(os.fsencode(e.path))).hexdigest() == oid else f"{p} differs"
+                elif mode in ("100644", "100755"):
+                    if not stat.S_ISREG(st.st_mode):
+                        return f"{p} is not a regular file"
+                    if bool(st.st_mode & stat.S_IXUSR) != (mode == "100755"):
+                        return f"{p} differs in its executable bit"
+                    fd = os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW)
+                    try:
+                        why = None if file_id(fd, os.fstat(fd).st_size) == oid else f"{p} differs"
+                    finally:
+                        os.close(fd)
+                else:
+                    why = f"{p} has a mode git does not check out ({mode})"
+            except OSError:
+                why = f"{p} is unreadable"
             if why:
                 return why
         return None
 
-    return repo(sub, commit, "")
+    return repo(sub, files, commit, "")
 
 
 def release_moves(host, w, old, g, env, rel, pairs=None):
@@ -765,14 +812,17 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
         if om == nm == "160000":
             full = f"{rel_dir}/{path}" if rel_dir else path
             # the gitlink the tree holds is the one being committed (in a commit hook, the index's); never HEAD's,
-            # which a commit not yet made still holds at the old commit. Its URL is HEAD's. The submodule's files on
-            # disk, which the bundle is built from and the run uses, must be that commit's (submodule_why).
+            # which a commit not yet made still holds at the old commit. Its URL is HEAD's. The submodule's files
+            # the bundle was built from (the flake source's store copy: what runs, never the disk after the build)
+            # must be that commit's (submodule_why).
             s = scion_at(w, full)
             if s is None:
                 return None, f"{path}: the gitlink is no submodule .gitmodules names at HEAD"
-            why = submodule_why(host.git, w.get("clone") or w["top"], full, no)
+            store = w.get("flakeStore")
+            why = submodule_why(host.git, w.get("clone") or w["top"], full, no,
+                                os.path.join(store, path) if store else None)
             if why:
-                return None, f"{path}: the submodule on disk is not its gitlink's commit ({why})"
+                return None, f"{path}: the submodule's files are not its gitlink's commit ({why})"
             branches = edge_branches(pairs, s["url"]) if edges else []
             hint = s.get("tag") if s["commit"] == no else None
             got = rel.signed(s["url"], no, hint) if rel is not None else None
@@ -829,8 +879,51 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
         why = generated_why(host, w, g, env, generated, blob)
         if why:
             return None, why
+    why = built_why(g, env, w)
+    if why:
+        return None, why
     w["releaseGenerated"] = [p for p, _ in generated]
     return moves, None
+
+
+def built_why(g, env, w):
+    """None when every tracked file of the source tree (the one judged; submodules apart, submodule_why) is, in the
+    flake source's store copy the bundle was built from, that tree's: its bytes, executable bit or link. So an
+    unstaged change in a commit's hook, or a file swapped while Nix copied it, is never built under a judged tree.
+    Untracked files are not compared (they never are in a source). No store copy (an exported root): None."""
+    store = w.get("flakeStore")
+    if not store:
+        return None
+    r = subprocess.run(g + ["ls-tree", "-r", "-z", "--full-tree", w["source"]], capture_output=True, env=env)
+    if r.returncode != 0:
+        return "the judged tree is unreadable"
+    for e in r.stdout.split(b"\0"):
+        meta, _, name = e.partition(b"\t")
+        parts = meta.split()
+        if len(parts) != 3 or parts[0] == b"160000":
+            continue
+        mode, oid, path = parts[0].decode(), parts[2].decode(), os.fsdecode(name)
+        algo = {40: "sha1", 64: "sha256"}.get(len(oid))
+        f = os.path.join(store, path)
+        why = f"{path}, as the bundle was built from it, is not the tree's (a change not staged, or made during the build)"
+        try:
+            st = os.lstat(f)
+            if mode == "120000":
+                t = os.readlink(os.fsencode(f)) if stat.S_ISLNK(st.st_mode) else None
+                if t is None or hashlib.new(algo, b"blob %d\0" % len(t) + t).hexdigest() != oid:
+                    return why
+                continue
+            if not stat.S_ISREG(st.st_mode) or bool(st.st_mode & stat.S_IXUSR) != (mode == "100755"):
+                return why
+            h = hashlib.new(algo, f"blob {st.st_size}\0".encode())
+            with open(f, "rb") as fh:
+                for b in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(b)
+            if h.hexdigest() != oid:
+                return why
+        except (OSError, TypeError, ValueError):
+            return why
+    return None
 
 
 KITS_JUST = "kits.just"
@@ -1012,16 +1105,30 @@ def repo_kit(host, w, rel, ctxname="work"):
             c = json.load(f)
         if c["out"] is None:
             return None, None
-        if os.path.isfile(os.path.join(c["out"], "kit.json")) and c.get("bundle", "pot-kits") == "pot-kits":
+        if os.path.isfile(os.path.join(c["out"], "kit.json")) and c.get("bundle", "pot-kits") == "pot-kits" \
+                and isinstance(c.get("src"), str) and os.path.isdir(c["src"]):
+            w["flakeStore"] = c["src"]
             return c["out"], "pot-kits"
     except (OSError, ValueError, KeyError, TypeError):
         pass
     nix = host.root.get("nix") or "nix"
     system = host.root["system"]
-    flake = path_ref(fdir)
     if not os.path.isfile(os.path.join(fdir, "flake.lock")):
         raise C.Refusal(f"pot ({ctxname}): {C.canon_path(fdir, host.home)}/flake.lock is missing, and pot never writes one into a "
                         "workspace: run nix flake lock there, on the host, and commit it")
+    # the flake directory copied into the store once, as a path: flake copies it, and built from that copy: what a
+    # gitlink move is judged on (release_moves) is then the bytes the bundle was built from, never the disk after
+    r = subprocess.run([nix, "flake", "metadata", "--json", "--no-write-lock-file", path_ref(fdir)], stdout=subprocess.PIPE,
+                       text=True)
+    try:
+        src = json.loads(r.stdout)["path"] if r.returncode == 0 else None
+    except (ValueError, KeyError, TypeError):
+        src = None
+    if not isinstance(src, str) or not src.startswith("/") or not os.path.isdir(src):
+        raise C.Refusal(f"pot ({ctxname}): the flake at {C.canon_path(fdir, host.home)} could not be copied into the store "
+                        "(nix flake metadata, above): fix it, or run pot host CMD")
+    w["flakeStore"] = src
+    flake = path_ref(src)
     names = json.dumps(list(BUNDLES))
     r = subprocess.run([nix, "eval", "--json", "--no-write-lock-file", f"{flake}#packages",
                         "--apply", f"ps: builtins.filter (n: (ps.{system} or {{ }}) ? ${{n}}) (builtins.fromJSON ''{names}'')"],
@@ -1041,17 +1148,17 @@ def repo_kit(host, w, rel, ctxname="work"):
     os.makedirs(cdir, exist_ok=True)
     if bundle is None:
         with open(cfile, "w") as f:
-            json.dump({"out": None, "flake": fdir}, f)
+            json.dump({"out": None, "flake": fdir, "src": src}, f)
         return None, None
     attr = f"{flake}#packages.{system}.{bundle}"
-    say(f"pot: building the repo kit ({attr})")
+    say(f"pot: building the repo kit ({path_ref(fdir)}#packages.{system}.{bundle}, copied to {src})")
     r = subprocess.run([nix, "build", "--no-link", "--no-write-lock-file", "--print-out-paths", attr], stdout=subprocess.PIPE, text=True)
     if r.returncode != 0:
         raise C.Refusal(f"pot ({ctxname}): the repo kit did not build (nix build {attr}, above), and a path: flake "
                         "directory holds no sockets or other special files; fix it, or run pot host CMD")
     out = r.stdout.strip().splitlines()[-1]
     with open(cfile, "w") as f:
-        json.dump({"out": out, "flake": fdir, "bundle": bundle}, f)
+        json.dump({"out": out, "flake": fdir, "bundle": bundle, "src": src}, f)
     return out, bundle
 
 
@@ -1102,7 +1209,7 @@ def workspace_facts(host, paths, ctx, cache, clones=None):
         out = None
         if rel is not None:
             out, bundle = repo_kit(host, rc, rel, ctx["name"])
-            r["tree"], r["source"] = rc.get("tree"), rc.get("source")
+            r["tree"], r["source"], r["flakeStore"] = rc.get("tree"), rc.get("source"), rc.get("flakeStore")
             if out is None:
                 no_bundle_warning(host, os.path.join(r["top"], rel) if rel else r["top"], ctx["name"])
         if out is not None:

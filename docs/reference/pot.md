@@ -905,17 +905,40 @@ person granted. The requests are still compared: a kit that asks for more asks, 
     one being committed: in a commit hook the index's, so a move staged with `git add` is judged before its commit,
     as after it. Up to 0.11.0 the gitlink had to be `HEAD`'s, so a commit hook run through pot asked for every
     staged move (`the gitlink is not the committed submodule`).
-  - **What binds the submodule:** its files on disk, which the bundle's `path:` build copies and the run uses, not
-    its `HEAD`. They must be exactly the moved commit's tree: every file, ignored and untracked ones included, with
-    its bytes and executable bit, and every symbolic link with its target; nothing else but `.git` and folders with
-    no files. A nested submodule is held to its own gitlink in that tree the same way (or is an empty folder, not
-    checked out). The commit and its trees are read from the submodule's own repository with replace refs off, and
-    each object is hashed and checked against its id, so the submodule's `HEAD`, refs, index, replace refs or a
-    loose object file decide nothing. The submodule's folder must not be a symbolic link. Otherwise it asks:
-    `not a signed release move: .patterns/kit: the submodule on disk is not its gitlink's commit (evil.nix is not
-    in the commit)`. The check reads each file once (about 0.07 s for a 2 MB, 400-file kit), only when a gitlink
-    move is judged: in the commit's hook, and at each start after it until a grant records the new tree. A dispatch
-    clone is checked the same way, in the clone.
+  - **What binds the submodule:** the files the bundle was built from, not its `HEAD`. pot copies the flake
+    directory into the store once (`nix flake metadata`, as a `path:` flake copies it), builds the bundle from that
+    copy, and judges the copy, so what is judged is what runs: a file changed on disk during or after the build
+    changes nothing. The submodule's files there must be exactly the moved commit's tree: every file, ignored and
+    untracked ones included, with its bytes and executable bit, and every symbolic link with its target; nothing
+    else but `.git` and folders with no files. A folder of the tree that is missing asks. A nested submodule is held
+    to its own gitlink in that tree the same way, or is absent or empty (not checked out). The commit and its trees
+    are read from the submodule's own repository on disk with replace refs off, and each object is hashed and
+    checked against its id, so the submodule's `HEAD`, refs, index, replace refs, alternates or a loose object file
+    decide nothing. The submodule's folder must not be a symbolic link, and a file or folder pot can't read asks.
+    Otherwise it asks: `not a signed release move: .patterns/kit: the submodule's files are not its gitlink's commit
+    (evil.nix is not in the commit)`. The check reads each file once (about 0.07 s for a 2 MB, 400-file kit), only
+    when a gitlink move is judged: in the commit's hook, and at each start after it until a grant records the new
+    tree. A dispatch clone is checked the same way, in the clone's copy.
+  - **The rest of the flake directory as built:** with any move accepted, every tracked file of the judged tree
+    must be, in the store copy, that tree's (bytes, executable bit, link), or it asks: `flake.nix, as the bundle was
+    built from it, is not the tree's (a change not staged, or made during the build)`. So a commit's hook with
+    unstaged changes in the flake directory asks; stage them or stash them. Untracked files are copied and built but
+    are never part of a source, as before. A submodule whose gitlink did not move is not compared: its grant is its
+    gitlink, as before.
+  - **Checkouts that ask though nothing is wrong.** The comparison is byte for byte with the commit, so a checkout
+    git writes differently from the commit's bytes asks, and so does anything left in the submodule's folder:
+    - line endings or filters: `core.autocrlf`, `core.eol` or `text`/`eol` attributes, `ident`, git-lfs or another
+      smudge filter;
+    - ignored build output and caches in the submodule: `__pycache__`, `result`, `.direnv`, `node_modules`;
+    - an executable bit added or dropped by hand (`core.fileMode=false` hides it from git), and a commit whose
+      tree holds the legacy mode 100664 (from very old git), which pot does not map to a checkout: only a provider
+      release that rewrites the mode fixes that one;
+    - on macOS, a name the file system stores in another Unicode normalization (NFD) than the commit's.
+
+    To fix one, make the submodule a clean checkout of its gitlink with no transforms: remove what isn't the
+    commit's (`git -C SUB clean -ffdx` after checking what it lists), and check it out with
+    `git -C SUB -c core.autocrlf=false checkout -f GITLINK`; for a filter, disable it for that repository. Then
+    start again: a changed submodule rebuilds the bundle.
   - `kits.just` (0.9.0), in the flake directory or one folder of it (the patterns folder, such as
     `.patterns/kits.just`): a regular file whose new bytes are the bundle's own `kits.just`, the text pot's
     `kitsFor` generated from the moved pins ([pot-kits/1](../../contracts/pot-kits-1.md)), with one final newline as
@@ -2339,7 +2362,7 @@ The message says why. `pot` never runs the command with a weaker policy, a weake
 | `runs/<id>/output.log` | A `--detach` run's output. |
 | `trees/<id>/slot-N` | The siblings' slots of the tree whose top run is `<id>` (16 files, each held with `flock` by a sibling's broker while it runs); removed when that run ends. |
 | `state/<hash>/<name>` | A `state` request's directory, one per kit, workspace (or `none`) and context; or per kit for `shared`. |
-| `cache/kits/` | The built `pot-kits`, or that the flake has none, by the flake directory's tree hash. The hash covers each submodule's files by their inode, mode, size and change times, so a bundle built from other bytes in a submodule (which `git status` shows only as modified) is never reused for these. |
+| `cache/kits/` | The built `pot-kits`, or that the flake has none, by the flake directory's tree hash. The hash covers each submodule's files by their inode, mode, size and change times, so a bundle built from other bytes in a submodule (which `git status` shows only as modified) is never reused for these; a file pot can't read makes the hash one no other start gets. Each entry also names the store copy of the flake directory the bundle was built from, which a gitlink move is judged on; an entry whose copy is gone (collected) is built again. |
 | `cache/releases/` | 0.6.0: the release tags fetched to check [release moves](#release-moves), one bare repository per URL. Safe to delete: the next check fetches again. |
 | `cache/edges/` | 0.8.0: the branches fetched to check [edge moves](#edge-moves), one bare repository per URL. Safe to delete: the next check fetches again. |
 | `cache/sources/` | For each repo kit, the hash of the kit as built for each granted tree: what lets a grant hold across a change outside the kit's defining files ([The grants file](#the-grants-file)). |

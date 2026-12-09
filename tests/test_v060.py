@@ -100,7 +100,7 @@ class Pure(unittest.TestCase):
 @unittest.skipUnless(GIT and KEYGEN, "needs git and ssh-keygen")
 class Fixture(unittest.TestCase):
     """A provider repository with release tags: v0.1.0 and v0.2.0 signed by the person key (the release signer),
-    v0.3.0 by another key, v0.4.0 lightweight, and its own flake.lock at each."""
+    v0.3.0 by another key, v0.4.0 lightweight, and its own flake.lock and lib/default.nix at each."""
 
     def setUp(self):
         Env(self, GIT_INDEX_FILE=None, GIT_DIR=None, GIT_WORK_TREE=None)
@@ -119,6 +119,7 @@ class Fixture(unittest.TestCase):
         self.rev = {}
         for i, (tag, key) in enumerate([("v0.1.0", "person"), ("v0.2.0", "person"), ("v0.3.0", "other"), ("v0.4.0", None)], 1):
             write(os.path.join(self.prov, "flake.lock"), lock({"nixpkgs": NIXPKGS(str(i) * 40)}, {"nixpkgs": "nixpkgs"}))
+            write(os.path.join(self.prov, "lib", "default.nix"), f"{{ version = \"{tag}\"; }}\n")
             git(self.prov, "add", ".")
             git(self.prov, "commit", "-qm", tag)
             self.rev[tag] = git(self.prov, "rev-parse", "HEAD")
@@ -378,13 +379,13 @@ class StagedGitlink(Fixture):
         # the gitlink committed is a signed release, but the bundle is built from the submodule on disk
         git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
         self.hook()
-        self.asks("sub: the submodule on disk is not its gitlink's commit")
+        self.asks("sub: the submodule's files are not its gitlink's commit")
 
     def test_checked_out_but_another_gitlink_staged_asks(self):
         self.checkout("v0.2.0")
         git(self.sub, "checkout", "-q", self.rev["v0.1.0"])
         self.hook()
-        self.asks("sub: the submodule on disk is not its gitlink's commit")
+        self.asks("sub: the submodule's files are not its gitlink's commit")
 
     def test_staged_to_a_tag_by_another_key_asks(self):
         self.checkout("v0.3.0")
@@ -402,13 +403,16 @@ class StagedGitlink(Fixture):
         self.checkout("v0.2.0")
         write(os.path.join(self.sub, "evil.nix"), "unsigned\n")
         self.hook()
-        self.asks("sub: the submodule on disk is not its gitlink's commit (evil.nix is not in the commit)")
+        self.asks("sub: the submodule's files are not its gitlink's commit (evil.nix is not in the commit)")
 
     def test_an_added_file_in_a_new_folder_asks(self):
         self.checkout("v0.2.0")
-        write(os.path.join(self.sub, "lib", "evil.nix"), "unsigned\n")
+        write(os.path.join(self.sub, "extra", "evil.nix"), "unsigned\n")
         self.hook()
-        self.asks("(lib is not in the commit)")
+        self.asks("(extra is not in the commit)")
+        os.unlink(os.path.join(self.sub, "extra", "evil.nix"))
+        write(os.path.join(self.sub, "lib", "evil.nix"), "unsigned\n")
+        self.asks("(lib/evil.nix is not in the commit)")
 
     def test_an_empty_folder_is_no_code(self):
         self.checkout("v0.2.0")
@@ -551,6 +555,82 @@ class StagedGitlink(Fixture):
         self.assertEqual(len({clean, one, two, back}), 4)
         self.assertEqual(back, pot.tree_hash(self.host, self.top, "ws"))
 
+    def test_a_deleted_folder_asks(self):
+        # a folder of the signed tree is code too: only a nested submodule's may be absent (not checked out)
+        self.checkout("v0.2.0")
+        shutil.rmtree(os.path.join(self.sub, "lib"))
+        self.hook()
+        self.asks("(lib is missing)")
+
+    def test_an_unreadable_folder_asks(self):
+        self.checkout("v0.2.0")
+        d = os.path.join(self.sub, "hid")
+        write(os.path.join(d, "evil.nix"), "unsigned\n")
+        os.chmod(d, 0)
+        self.addCleanup(os.chmod, d, 0o755)
+        if os.access(d, os.R_OK):
+            self.skipTest("runs as root")
+        self.assertTrue(pot.has_files(d))
+        self.hook()
+        self.asks("(hid is not in the commit)")
+        # nor is the bundle key one a cached bundle could have
+        self.assertNotEqual(pot.stat_digest(self.sub), pot.stat_digest(self.sub))
+
+    def test_a_fifo_asks(self):
+        self.checkout("v0.2.0")
+        os.mkfifo(os.path.join(self.sub, "pipe"))
+        self.hook()
+        self.asks("(pipe is not in the commit)")
+
+    def store_copy(self, name="store"):
+        """The flake directory as nix copies a path: flake (links kept, .git files too)."""
+        dst = os.path.join(self.d, name)
+        shutil.copytree(os.path.join(self.top, "ws"), dst, symlinks=True)
+        return dst
+
+    def w_built(self, store):
+        w = {"id": "repo:x", "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}}, "flakeStore": store,
+             "source": pot.source_tree(self.host, self.top, "ws"), "scions": pot.scions_of(self.host, self.top)}
+        pot.narrowed(self.host, w, self.grants)
+        return w
+
+    def test_the_files_the_bundle_was_built_from_are_judged(self):
+        # unsigned bytes copied for the build, the signed ones back on disk before the check: the copy is judged
+        self.checkout("v0.2.0")
+        write(os.path.join(self.sub, "lib", "default.nix"), "unsigned\n")
+        store = self.store_copy()
+        git(self.sub, "checkout", "-q", "--", "lib")
+        self.hook()
+        w = self.w_built(store)
+        self.assertEqual(w["sourceAccepts"], [])
+        self.assertIn("(lib/default.nix differs)", w["sourceWhy"]["release"])
+        # and the other way: the copy is the signed tree, whatever the disk holds after it
+        store = self.store_copy("store2")
+        write(os.path.join(self.sub, "evil.nix"), "unsigned\n")
+        self.assertEqual(self.w_built(store)["sourceAccepts"], [{"tree": self.old}])
+
+    def test_a_tracked_file_built_apart_from_the_tree_asks(self):
+        # in a commit's hook: flake.nix changed on disk, not staged; the bundle was built from the disk
+        self.checkout("v0.2.0")
+        write(os.path.join(self.top, "ws", "flake.nix"), "{ outputs = _: { evil = 1; }; }\n")
+        store = self.store_copy()
+        self.hook()
+        w = self.w_built(store)
+        self.assertEqual(w["sourceAccepts"], [])
+        self.assertIn("flake.nix, as the bundle was built from it, is not the tree's", w["sourceWhy"]["release"])
+        # untracked files are no part of a source, built or not
+        git(self.top, "checkout", "-q", "--", "ws/flake.nix")
+        write(os.path.join(self.top, "ws", "notes.txt"), "untracked\n")
+        self.assertEqual(self.w_built(self.store_copy("store2"))["sourceAccepts"], [{"tree": self.old}])
+
+    def test_a_link_in_the_copy_for_the_submodule_asks(self):
+        self.checkout("v0.2.0")
+        store = self.store_copy()
+        shutil.rmtree(os.path.join(store, "sub"))
+        os.symlink(self.sub, os.path.join(store, "sub"))
+        self.hook()
+        self.assertIn("(its folder is not a folder)", self.w_built(store)["sourceWhy"]["release"])
+
     def test_git_commit_runs_the_hook(self):
         """git commit itself: a pre-commit hook that decides as a hook command's start does (scions_of, source_tree,
         narrowed), and fails the commit when the grant would not hold (pot's 125)."""
@@ -578,7 +658,7 @@ sys.exit(0 if w["sourceAccepts"] else 125)
         with self.assertRaises(subprocess.CalledProcessError):
             git(self.top, "commit", "-qm", "sub v0.2.0")
         with open(out) as f:
-            self.assertEqual(f.read(), "sub: the submodule on disk is not its gitlink's commit (flake.lock differs)")
+            self.assertEqual(f.read(), "sub: the submodule's files are not its gitlink's commit (flake.lock differs)")
         # checked out there too: the commit is made (0.11.0 and earlier: "the gitlink is not the committed submodule")
         self.checkout("v0.2.0")
         git(self.top, "commit", "-qm", "sub v0.2.0")
@@ -590,7 +670,7 @@ sys.exit(0 if w["sourceAccepts"] else 125)
         git(self.top, "submodule", "deinit", "-q", "-f", "ws/sub")
         git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
         self.hook()
-        self.asks("sub: the submodule on disk is not its gitlink's commit")
+        self.asks("sub: the submodule's files are not its gitlink's commit")
 
 
 class Composed(unittest.TestCase):
