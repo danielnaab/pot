@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -26,6 +27,16 @@ def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
+
+
+def check_out(top, path, url, rev):
+    """The submodule at PATH (its gitlink already in TOP's index) checked out at REV and staged, as `git submodule
+    update` then `git add` leave it: release_moves compares the gitlink with the checked-out commit (after 0.11.0)."""
+    sub = os.path.join(top, path)
+    if not os.path.isdir(os.path.join(sub, ".git")):
+        git(top, "clone", "-q", url, path)
+    git(sub, "checkout", "-q", rev)
+    git(top, "add", path)
 
 
 def node(url, rev, ref, narhash="sha256-x", inputs=None):
@@ -269,14 +280,14 @@ class RepoKit(Fixture):
         self.assertEqual(self.w()["sourceAccepts"], [])
 
     def test_a_gitlink_release_move(self):
-        git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
+        check_out(self.top, "ws/sub", self.url, self.rev["v0.2.0"])
         git(self.top, "commit", "-qm", "sub")
         sc = {"path": "ws/sub", "url": self.url, "commit": self.rev["v0.2.0"], "tag": "v0.2.0", "verified": True,
               "identity": "scion:x/sub"}
         w = self.w([sc])
         self.assertEqual([m.get("submodule") for m in w["releaseMoves"]], ["ws/sub"])
         # to an unsigned tag: asks
-        git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.4.0']},ws/sub")
+        check_out(self.top, "ws/sub", self.url, self.rev["v0.4.0"])
         git(self.top, "commit", "-qm", "sub")
         self.assertEqual(self.w([dict(sc, commit=self.rev["v0.4.0"], tag="v0.4.0")])["sourceAccepts"], [])
 
@@ -291,6 +302,135 @@ class RepoKit(Fixture):
         sc3 = dict(sc, commit=self.rev["v0.3.0"], tag="v0.3.0")
         self.w([sc3])
         self.assertEqual(sc3["sourceAccepts"], [])
+
+
+
+class StagedGitlink(Fixture):
+    """A gitlink move before its commit (after 0.11.0). A consumer whose flake directory ws/ holds the provider as a
+    submodule (ws/sub, checked out at v0.1.0, granted there); its scions as pot reads them (scions_of: .gitmodules
+    and gitlinks at HEAD). In a pre-commit hook the tree is the index's, so the moved gitlink is the one being
+    committed, compared with the submodule as checked out (what the bundle is built from), never HEAD's gitlink."""
+
+    def setUp(self):
+        super().setUp()
+        self.top = os.path.join(self.d, "r")
+        git(self.d, "init", "-q", "r")
+        git(self.top, "config", "commit.gpgsign", "false")
+        write(os.path.join(self.top, "ws", "flake.nix"), "{ outputs = _: { }; }\n")
+        git(self.top, "-c", "protocol.file.allow=always", "submodule", "add", "-q", self.url, "ws/sub")
+        self.sub = os.path.join(self.top, "ws", "sub")
+        git(self.sub, "checkout", "-q", self.rev["v0.1.0"])
+        git(self.top, "add", ".")
+        git(self.top, "commit", "-qm", "init")
+        self.host = types.SimpleNamespace(git=GIT, state=self.state, machine="m", home=self.d,
+                                          root={"releaseSigners": self.signers, "sshKeygen": KEYGEN})
+        self.old = pot.source_tree(self.host, self.top, "ws")
+        self.grants = {"grants": {"repo:x": {"requests": ["capability nix"], "digest": C.digest(["capability nix"]),
+                                             "source": {"tree": self.old}}}, "machines": {}}
+
+    def checkout(self, tag, stage=True):
+        git(self.sub, "checkout", "-q", self.rev[tag])
+        if stage:
+            git(self.top, "add", "ws/sub")
+
+    def hook(self):
+        """As git runs a pre-commit hook: the index git gives it."""
+        Env(self, GIT_INDEX_FILE=os.path.join(self.top, ".git", "index"))
+
+    def w(self):
+        w = {"id": "repo:x", "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}},
+             "source": pot.source_tree(self.host, self.top, "ws"), "scions": pot.scions_of(self.host, self.top)}
+        pot.narrowed(self.host, w, self.grants)
+        return w
+
+    def accepted(self, tag):
+        w = self.w()
+        self.assertEqual(w["sourceAccepts"], [{"tree": self.old}], (w.get("sourceWhy") or {}).get("release"))
+        self.assertEqual(w["releaseMoves"], [{"submodule": "ws/sub", "url": self.url, "commit": self.rev[tag], "tag": tag,
+                                              "signer": "daniel@person"}])
+
+    def asks(self, why):
+        w = self.w()
+        self.assertEqual(w["sourceAccepts"], [])
+        self.assertIn(why, w["sourceWhy"]["release"])
+
+    def test_staged_in_a_commit_hook(self):
+        self.checkout("v0.2.0")
+        self.hook()
+        self.accepted("v0.2.0")
+
+    def test_before_the_commit_unstaged(self):
+        # the tree is the next commit's (git add -u takes the checked-out submodule's commit)
+        self.checkout("v0.2.0", stage=False)
+        self.accepted("v0.2.0")
+
+    def test_after_the_commit(self):
+        self.checkout("v0.2.0")
+        git(self.top, "commit", "-qm", "sub")
+        self.accepted("v0.2.0")
+
+    def test_staged_but_not_checked_out_asks(self):
+        # the gitlink committed is a signed release, but the bundle is built from the submodule on disk
+        git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
+        self.hook()
+        self.asks("sub: the gitlink is not the checked-out submodule")
+
+    def test_checked_out_but_another_gitlink_staged_asks(self):
+        self.checkout("v0.2.0")
+        git(self.sub, "checkout", "-q", self.rev["v0.1.0"])
+        self.hook()
+        self.asks("sub: the gitlink is not the checked-out submodule")
+
+    def test_staged_to_a_tag_by_another_key_asks(self):
+        self.checkout("v0.3.0")
+        self.hook()
+        self.asks("not signed by a release signer")
+
+    def test_staged_to_a_lightweight_tag_asks(self):
+        self.checkout("v0.4.0")
+        self.hook()
+        self.assertEqual(self.w()["sourceAccepts"], [])
+
+    def test_git_commit_runs_the_hook(self):
+        """git commit itself: a pre-commit hook that decides as a hook command's start does (scions_of, source_tree,
+        narrowed), and fails the commit when the grant would not hold (pot's 125)."""
+        out, cfg = os.path.join(self.d, "hook-why"), os.path.join(self.d, "hook.json")
+        with open(cfg, "w") as f:
+            json.dump({"top": self.top, "state": self.state, "signers": self.signers, "keygen": KEYGEN, "git": GIT,
+                       "grants": self.grants, "out": out}, f)
+        code = os.path.join(self.d, "hook.py")
+        write(code, f"""import json, sys, types
+sys.path.insert(0, {os.path.dirname(os.path.abspath(pot.__file__))!r})
+import pot
+c = json.load(open({cfg!r}))
+host = types.SimpleNamespace(git=c["git"], state=c["state"], machine="m", home="/",
+                             root={{"releaseSigners": c["signers"], "sshKeygen": c["keygen"]}})
+w = {{"id": "repo:x", "top": c["top"], "flakeDir": "ws", "repoKit": {{"manifest": {{}}}},
+     "source": pot.source_tree(host, c["top"], "ws"), "scions": pot.scions_of(host, c["top"])}}
+pot.narrowed(host, w, c["grants"])
+open(c["out"], "w").write((w.get("sourceWhy") or {{}}).get("release") or "accepted")
+sys.exit(0 if w["sourceAccepts"] else 125)
+""")
+        write(os.path.join(self.top, ".git", "hooks", "pre-commit"), f"#!/bin/sh\nexec {sys.executable} -I {code}\n")
+        os.chmod(os.path.join(self.top, ".git", "hooks", "pre-commit"), 0o755)
+        # a signed release staged with the submodule still checked out at the old one fails the commit
+        git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(self.top, "commit", "-qm", "sub v0.2.0")
+        with open(out) as f:
+            self.assertEqual(f.read(), "sub: the gitlink is not the checked-out submodule")
+        # checked out there too: the commit is made (0.11.0 and earlier: "the gitlink is not the committed submodule")
+        self.checkout("v0.2.0")
+        git(self.top, "commit", "-qm", "sub v0.2.0")
+        with open(out) as f:
+            self.assertEqual(f.read(), "accepted")
+        self.assertEqual(git(self.top, "rev-parse", "HEAD:ws/sub"), self.rev["v0.2.0"])
+
+    def test_a_submodule_not_checked_out_asks(self):
+        git(self.top, "submodule", "deinit", "-q", "-f", "ws/sub")
+        git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
+        self.hook()
+        self.asks("sub: the gitlink is not the checked-out submodule")
 
 
 class Composed(unittest.TestCase):

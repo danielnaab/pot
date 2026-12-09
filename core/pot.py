@@ -537,8 +537,24 @@ def edge_branches(pairs, url):
     return [p["branch"] for p in pairs or [] if k is not None and edge_key(p.get("url")) == k]
 
 
-def scion_of(w, path, commit):
-    return next((s for s in w.get("scions") or [] if s["path"].rstrip("/") == path and s["commit"] == commit), None)
+def scion_at(w, path):
+    """The scion at PATH, as .gitmodules at HEAD names it (its URL), or None."""
+    return next((s for s in w.get("scions") or [] if s["path"].rstrip("/") == path), None)
+
+
+def checked_out(g, top, path):
+    """The commit the submodule at PATH (from TOP) has checked out, or None (not checked out, unreadable). G is
+    the git command without -C. Its own repository: never a commit hook's GIT_INDEX_FILE or GIT_DIR (the
+    superproject's), and never the superproject's HEAD through an empty folder."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX", "GIT_COMMON_DIR")}
+    sub = os.path.join(top, path)
+    r = subprocess.run(g + ["-C", sub, "rev-parse", "--show-toplevel", "--verify", "HEAD"], capture_output=True,
+                       text=True, env=env)
+    out = r.stdout.split("\n")
+    if r.returncode != 0 or len(out) < 2 or os.path.realpath(out[0]) != os.path.realpath(sub):
+        return None
+    return out[1].strip() or None
 
 
 def release_moves(host, w, old, g, env, rel, pairs=None):
@@ -589,11 +605,17 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
             return None, f"{path} was {'added' if st == 'A' else 'deleted' if st == 'D' else 'changed'}"
         if om == nm == "160000":
             full = f"{rel_dir}/{path}" if rel_dir else path
-            s = scion_of(w, full, no)
+            # the gitlink the tree holds is the one being committed (in a commit hook, the index's), so it
+            # is compared with the submodule as checked out, which the bundle is built from and the run uses; never
+            # with HEAD's gitlink, which a commit not yet made still holds at the old commit. Its URL is HEAD's.
+            s = scion_at(w, full)
             if s is None:
-                return None, f"{path}: the gitlink is not the committed submodule"
+                return None, f"{path}: the gitlink is no submodule .gitmodules names at HEAD"
+            if checked_out(g[:-2], w.get("clone") or w["top"], full) != no:
+                return None, f"{path}: the gitlink is not the checked-out submodule"
             branches = edge_branches(pairs, s["url"]) if edges else []
-            got = rel.signed(s["url"], no, s.get("tag")) if rel is not None else None
+            hint = s.get("tag") if s["commit"] == no else None
+            got = rel.signed(s["url"], no, hint) if rel is not None else None
             if (got is None or "why" in got) and branches:
                 got = edge(s["url"], no, branches)     # its why, when both fail: the root paired this URL
             if got is None:
