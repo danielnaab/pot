@@ -802,6 +802,11 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
         return got
 
     rel_dir = w.get("flakeDir") or ""
+    # what is judged is the store copy the bundle was built from; gone (collected since), it asks, never the disk.
+    # An exported root has no copy (its kits were built elsewhere, from a clean commit: exported_kit): the disk.
+    store = flake_store(host, w)
+    if store is None and not host.root.get("export"):
+        return None, "the store copy the bundle was built from is gone (collected): start again, which builds it anew"
     moves, flake_nix, generated = [], False, []
     for om, nm, oo, no, st, path in changes:
         if st == "M" and om == nm == "100644" and path.rsplit("/", 1)[-1] == KITS_JUST and path.count("/") <= 1:
@@ -818,7 +823,6 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
             s = scion_at(w, full)
             if s is None:
                 return None, f"{path}: the gitlink is no submodule .gitmodules names at HEAD"
-            store = flake_store(host, w)
             why = submodule_why(host.git, w.get("clone") or w["top"], full, no,
                                 os.path.join(store, path) if store else None)
             if why:
@@ -879,7 +883,7 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
         why = generated_why(host, w, g, env, generated, blob)
         if why:
             return None, why
-    why = built_why(g, env, w, flake_store(host, w))
+    why = built_why(host.git, g, env, w, store, {m["submodule"] for m in moves if "submodule" in m})
     if why:
         return None, why
     w["releaseGenerated"] = [p for p, _ in generated]
@@ -902,24 +906,35 @@ def flake_store(host, w):
     return src if isinstance(src, str) and os.path.isdir(src) else None
 
 
-def built_why(g, env, w, store):
-    """None when every tracked file of the source tree (the one judged; submodules apart, submodule_why) is, in the
-    flake source's store copy the bundle was built from, that tree's: its bytes, executable bit or link. So an
-    unstaged change in a commit's hook, or a file swapped while Nix copied it, is never built under a judged tree.
-    Untracked files are not compared (they never are in a source). No store copy (an exported root): None."""
+def built_why(git, g, env, w, store, moved):
+    """None when every tracked file of the source tree (the one judged) is, in the flake source's store copy the
+    bundle was built from, that tree's: its bytes, executable bit or link; and every submodule there that a move did
+    not check (MOVED: their paths from the top) holds its gitlink's tree (submodule_why), or nothing (not checked
+    out). So an unstaged change in a commit's hook, a file swapped while Nix copied it, or an unmoved submodule's
+    edits are never built under a judged tree. Untracked files of the flake directory are not compared (they never
+    are in a source). No store copy (an exported root): None."""
     if not store:
         return None
+    rel_dir = w.get("flakeDir") or ""
     r = subprocess.run(g + ["ls-tree", "-r", "-z", "--full-tree", w["source"]], capture_output=True, env=env)
     if r.returncode != 0:
         return "the judged tree is unreadable"
     for e in r.stdout.split(b"\0"):
         meta, _, name = e.partition(b"\t")
         parts = meta.split()
-        if len(parts) != 3 or parts[0] == b"160000":
+        if len(parts) != 3:
             continue
         mode, oid, path = parts[0].decode(), parts[2].decode(), os.fsdecode(name)
         algo = {40: "sha1", 64: "sha256"}.get(len(oid))
         f = os.path.join(store, path)
+        if mode == "160000":
+            full = f"{rel_dir}/{path}" if rel_dir else path
+            if full in moved or not os.path.isdir(f) or not has_files(f):
+                continue          # checked with its move; or not checked out: nothing of it is built
+            sw = submodule_why(git, w.get("clone") or w["top"], full, oid, f)
+            if sw:
+                return f"{path}: the submodule's files are not its gitlink's commit ({sw}), and the bundle was built from them"
+            continue
         why = f"{path}, as the bundle was built from it, is not the tree's (a change not staged, or made during the build)"
         try:
             st = os.lstat(f)
@@ -1170,9 +1185,22 @@ def repo_kit(host, w, rel, ctxname="work"):
         raise C.Refusal(f"pot ({ctxname}): the repo kit did not build (nix build {attr}, above), and a path: flake "
                         "directory holds no sockets or other special files; fix it, or run pot host CMD")
     out = r.stdout.strip().splitlines()[-1]
+    keep_roots(nix, host.state, w.get("id") or fdir, src, out)
     with open(cfile, "w") as f:
         json.dump({"out": out, "flake": fdir, "bundle": bundle, "src": src}, f)
     return out, bundle
+
+
+def keep_roots(nix, state, ident, src, out):
+    """Best effort: the latest bundle of each repository and the store copy it was built from, kept from the garbage
+    collector by indirect roots in pot's state (cache/kits/roots/, one pair per repository, replaced by its next
+    build). A copy collected anyway makes a gitlink move ask (release_moves), never judge the disk."""
+    d = os.path.join(state, "cache", "kits", "roots")
+    os.makedirs(d, exist_ok=True)
+    key = hashlib.sha256(str(ident).encode()).hexdigest()[:16]
+    for kind, p in (("src", src), ("out", out)):
+        link = os.path.join(d, f"{key}-{kind}")
+        subprocess.run([nix, "build", "--out-link", link, p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 NO_BUNDLE_WARNED = set()

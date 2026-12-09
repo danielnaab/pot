@@ -26,7 +26,11 @@ v2.14.0's `sandbox` on).
   checked out), read from objects each checked against its id, with replace refs off; a symbolic link for the
   submodule's folder, or a file pot can't read, asks too. Otherwise it asks: `the submodule's files are not its
   gitlink's commit (evil.nix is not in the commit)`. With a move accepted, the flake directory's other tracked files
-  as built must also be the judged tree's, so a commit's hook with unstaged changes there asks. This holds in a
+  as built must also be the judged tree's, so a commit's hook with unstaged changes there asks, and every other
+  submodule checked out there must hold its own gitlink's tree. A copy collected since the build makes a move ask,
+  never judge the disk; each repository's latest copy and bundle are kept by indirect roots in
+  `cache/kits/roots/`. A flake whose inputs climb out of its directory (`path:../x`) no longer builds as a repo
+  kit, since the copy holds only that directory. This holds in a
   commit's hook, after the commit, and in a dispatch clone. A checkout git writes other than the commit's bytes
   (line-ending conversion, filters, ignored build output in the submodule) asks; [Release
   moves](docs/reference/pot.md#release-moves) lists the cases and how to clean them. A submodule not checked out

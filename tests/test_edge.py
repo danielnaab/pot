@@ -17,7 +17,7 @@ import compose as C
 import pot
 import releases as RL
 import test_output as T
-from test_v060 import KEYGEN, NIXPKGS, check_out, lock, node, write
+from test_v060 import KEYGEN, NIXPKGS, built, check_out, lock, node, write
 from test_v2210 import GIT, Env, git
 
 CONSUMER = "forge.example/daniel/consumer"
@@ -155,7 +155,8 @@ class RepoKit(Fixture):
 
     def w(self, scions=()):
         w = {"id": "repo:" + CONSUMER, "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}},
-             "source": pot.source_tree(self.host, self.top, "ws"), "scions": list(scions)}
+             "source": pot.source_tree(self.host, self.top, "ws"), "scions": list(scions),
+             "flakeStore": built(os.path.join(self.top, "ws"))}
         pot.narrowed(self.host, w, self.grants)
         return w
 

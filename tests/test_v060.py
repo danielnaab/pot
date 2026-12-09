@@ -3,6 +3,7 @@ source changed only by moving pins (flake.lock inputs, flake.nix's release tag l
 that a release signer signed keeps its grant; anything else asks, as before, and so does every change with no
 releaseSigners. The tags come from each input's URL into pot's state; a fetch that fails asks. Throwaway SSH keys,
 made here. Run with the other unit tests (pot-unit), on any system with git and ssh-keygen."""
+import atexit
 import copy
 import json
 import os
@@ -28,6 +29,16 @@ def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
+
+
+def built(src):
+    """The flake directory SRC as a path: flake's store copy holds it, which the bundle is built from (repo_kit):
+    links and .git files kept."""
+    d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
+    dst = os.path.join(d, "source")
+    shutil.copytree(src, dst, symlinks=True)
+    return dst
 
 
 def check_out(top, path, url, rev):
@@ -222,7 +233,8 @@ class RepoKit(Fixture):
 
     def w(self, scions=()):
         w = {"id": "repo:x", "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}},
-             "source": pot.source_tree(self.host, self.top, "ws"), "scions": list(scions)}
+             "source": pot.source_tree(self.host, self.top, "ws"), "scions": list(scions),
+             "flakeStore": built(os.path.join(self.top, "ws"))}
         pot.narrowed(self.host, w, self.grants)
         return w
 
@@ -280,6 +292,33 @@ class RepoKit(Fixture):
         self.move()
         os.rename(self.prov, self.prov + ".away")
         self.assertEqual(self.w()["sourceAccepts"], [])
+
+    def test_an_unmoved_submodules_files_as_built_are_its_gitlinks(self):
+        # a flake.lock move with ws/sub checked out at its unmoved gitlink: its files are built too
+        check_out(self.top, "ws/sub", self.url, self.rev["v0.1.0"])
+        self.move()
+        self.assertEqual(self.w()["sourceAccepts"], [{"tree": self.old}])
+        write(os.path.join(self.top, "ws", "sub", "evil.nix"), "unsigned\n")
+        w = self.w()
+        self.assertEqual(w["sourceAccepts"], [])
+        self.assertIn("sub: the submodule's files are not its gitlink's commit (evil.nix is not in the commit), and the "
+                      "bundle was built from them", w["sourceWhy"]["release"])
+
+    def test_the_copy_gone_asks(self):
+        # collected since the build: never the disk instead
+        self.move()
+        w = {"id": "repo:x", "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}}, "tree": "sha256-gone",
+             "source": pot.source_tree(self.host, self.top, "ws"), "scions": []}
+        os.makedirs(os.path.join(self.state, "cache", "kits"), exist_ok=True)
+        with open(os.path.join(self.state, "cache", "kits", "sha256-gone.json"), "w") as f:
+            json.dump({"out": "/x", "flake": "ws", "bundle": "pot-kits", "src": os.path.join(self.d, "collected")}, f)
+        pot.narrowed(self.host, w, self.grants)
+        self.assertEqual(w["sourceAccepts"], [])
+        self.assertIn("the store copy the bundle was built from is gone", w["sourceWhy"]["release"])
+        # an exported root has no copy: its kits were built elsewhere from a clean commit, and the disk is judged
+        self.host.root["export"] = {"kits": "/x"}
+        pot.narrowed(self.host, w, self.grants)
+        self.assertEqual(w["sourceAccepts"], [{"tree": self.old}])
 
     def test_a_gitlink_release_move(self):
         check_out(self.top, "ws/sub", self.url, self.rev["v0.2.0"])
@@ -343,7 +382,8 @@ class StagedGitlink(Fixture):
     def w(self, clone=None):
         at = clone or self.top
         w = {"id": "repo:x", "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}},
-             "source": pot.source_tree(self.host, at, "ws", worktree=not clone), "scions": pot.scions_of(self.host, at)}
+             "source": pot.source_tree(self.host, at, "ws", worktree=not clone), "scions": pot.scions_of(self.host, at),
+             "flakeStore": built(os.path.join(at, "ws"))}
         if clone:
             w["clone"] = clone
         pot.narrowed(self.host, w, self.grants)
@@ -572,15 +612,21 @@ class StagedGitlink(Fixture):
             self.skipTest("runs as root")
         self.assertTrue(pot.has_files(d))
         self.hook()
-        self.asks("(hid is not in the commit)")
+        os.chmod(d, 0o755)
+        store = self.store_copy()
+        os.chmod(os.path.join(store, "sub", "hid"), 0)
+        self.addCleanup(os.chmod, os.path.join(store, "sub", "hid"), 0o755)
+        os.chmod(d, 0)
+        self.assertIn("(hid is not in the commit)", self.w_built(store)["sourceWhy"]["release"])
         # nor is the bundle key one a cached bundle could have
         self.assertNotEqual(pot.stat_digest(self.sub), pot.stat_digest(self.sub))
 
     def test_a_fifo_asks(self):
         self.checkout("v0.2.0")
-        os.mkfifo(os.path.join(self.sub, "pipe"))
+        store = self.store_copy()
+        os.mkfifo(os.path.join(store, "sub", "pipe"))
         self.hook()
-        self.asks("(pipe is not in the commit)")
+        self.assertIn("(pipe is not in the commit)", self.w_built(store)["sourceWhy"]["release"])
 
     def store_copy(self, name="store"):
         """The flake directory as nix copies a path: flake (links kept, .git files too)."""
@@ -655,7 +701,7 @@ class StagedGitlink(Fixture):
             json.dump({"top": self.top, "state": self.state, "signers": self.signers, "keygen": KEYGEN, "git": GIT,
                        "grants": self.grants, "out": out}, f)
         code = os.path.join(self.d, "hook.py")
-        write(code, f"""import json, sys, types
+        write(code, f"""import json, os, shutil, sys, tempfile, types
 sys.path.insert(0, {os.path.dirname(os.path.abspath(pot.__file__))!r})
 import pot
 c = json.load(open({cfg!r}))
@@ -663,6 +709,8 @@ host = types.SimpleNamespace(git=c["git"], state=c["state"], machine="m", home="
                              root={{"releaseSigners": c["signers"], "sshKeygen": c["keygen"]}})
 w = {{"id": "repo:x", "top": c["top"], "flakeDir": "ws", "repoKit": {{"manifest": {{}}}},
      "source": pot.source_tree(host, c["top"], "ws"), "scions": pot.scions_of(host, c["top"])}}
+w["flakeStore"] = os.path.join(tempfile.mkdtemp(), "source")
+shutil.copytree(os.path.join(c["top"], "ws"), w["flakeStore"], symlinks=True)
 pot.narrowed(host, w, c["grants"])
 open(c["out"], "w").write((w.get("sourceWhy") or {{}}).get("release") or "accepted")
 sys.exit(0 if w["sourceAccepts"] else 125)

@@ -13,7 +13,7 @@ import compose as C
 import pot
 import test_output as T
 from test_edge import CONSUMER, Fixture
-from test_v060 import KEYGEN, NIXPKGS, lock, node, write
+from test_v060 import KEYGEN, NIXPKGS, built, lock, node, write
 from test_v2210 import GIT, Env, git
 
 OLD = ("# Generated from the kits' recipes (pot-kits/1) by the bundle's producer, which writes and compares it:\n"
@@ -66,7 +66,8 @@ class KitsJust(Fixture):
 
     def w(self, scions=()):
         w = {"id": "repo:" + CONSUMER, "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}},
-             "source": pot.source_tree(self.host, self.top, "ws"), "scions": list(scions), "closure": os.path.join(self.bundle, "closure")}
+             "source": pot.source_tree(self.host, self.top, "ws"), "scions": list(scions), "closure": os.path.join(self.bundle, "closure"),
+             "flakeStore": built(os.path.join(self.top, "ws"))}
         pot.narrowed(self.host, w, self.grants)
         return w
 
