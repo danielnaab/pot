@@ -342,7 +342,39 @@ def tree_hash(host, top, rel):
                     h.update(hashlib.sha256(f.read()).digest())
     sm = run_git(host, top, "submodule", "status", "--recursive", *sel).stdout
     h.update(sm.encode())
+    # the submodules' files as they are on disk, which a path: build copies (status says only "modified"): each one's
+    # inode, mode, size and change time, which no write leaves as it was, so a bundle cached from other bytes is
+    # never taken for these (their contents are compared when a gitlink move is judged: submodule_why)
+    for line in run_git(host, top, "ls-files", "-s", "-z", *sel).stdout.split("\0"):
+        meta, _, path = line.partition("\t")
+        if meta.startswith("160000 "):
+            h.update(stat_digest(os.path.join(top, path)))
     return "sha256-" + h.hexdigest()
+
+
+def stat_digest(where):
+    """WHERE's files (recursively, no .git, links not followed) by path, inode, mode, size and change time."""
+    h = hashlib.sha256()
+    stack = [where]
+    while stack:
+        d = stack.pop()
+        try:
+            es = sorted(os.scandir(d), key=lambda e: e.name)
+        except OSError:
+            h.update(b"?" + os.fsencode(d) + b"\0")
+            continue
+        for e in es:
+            if e.name == ".git":
+                continue
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            h.update(os.fsencode(os.path.relpath(e.path, where)) + b"\0" +
+                     f"{st.st_ino} {st.st_mode} {st.st_size} {st.st_mtime_ns} {st.st_ctime_ns}\n".encode())
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(e.path)
+    return h.digest()
 
 
 def commit_index(host, top):
@@ -542,19 +574,146 @@ def scion_at(w, path):
     return next((s for s in w.get("scions") or [] if s["path"].rstrip("/") == path), None)
 
 
-def checked_out(g, top, path):
-    """The commit the submodule at PATH (from TOP) has checked out, or None (not checked out, unreadable). G is
-    the git command without -C. Its own repository: never a commit hook's GIT_INDEX_FILE or GIT_DIR (the
-    superproject's), and never the superproject's HEAD through an empty folder."""
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX", "GIT_COMMON_DIR")}
+GIT_HOOK_VARS = ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
+
+
+class Objects:
+    """A repository's objects, each checked against its id as read (git trusts a loose object's file name, and a
+    replace ref swaps one: both are off here), through one git cat-file --batch. Never a commit hook's git
+    variables (the superproject's)."""
+
+    def __init__(self, git, repo):
+        env = {k: v for k, v in os.environ.items() if k not in GIT_HOOK_VARS}
+        env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0")
+        self.p = subprocess.Popen([git, "-c", "core.fsmonitor=false", "-c", "safe.directory=*", "-C", repo,
+                                   "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, env=env, cwd="/")
+
+    def read(self, oid, kind):
+        """OID's content when it is a KIND whose bytes hash to OID, else None."""
+        algo = {40: "sha1", 64: "sha256"}.get(len(oid))
+        if algo is None or not all(c in "0123456789abcdef" for c in oid):
+            return None
+        try:
+            self.p.stdin.write(oid.encode() + b"\n")
+            self.p.stdin.flush()
+            head = self.p.stdout.readline().split()
+            if len(head) != 3:
+                return None
+            data = self.p.stdout.read(int(head[2]) + 1)[:-1]
+        except (OSError, ValueError):
+            return None
+        if head[1].decode() != kind or hashlib.new(algo, f"{kind} {len(data)}\0".encode() + data).hexdigest() != oid:
+            return None
+        return data
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        self.p.wait()
+
+
+def tree_entries(data, width):
+    """A tree object's entries: {name: (mode, id)}."""
+    out, i = {}, 0
+    while i < len(data):
+        sp, nul = data.index(b" ", i), data.index(b"\0", i)
+        out[data[sp + 1:nul]] = (data[i:sp].decode(), data[nul + 1:nul + 1 + width].hex())
+        i = nul + 1 + width
+    return out
+
+
+def has_files(d):
+    """Whether folder D holds anything but folders (recursively)."""
+    for root, dirs, files in os.walk(d):
+        if files or any(os.path.islink(os.path.join(root, x)) for x in dirs):
+            return True
+    return False
+
+
+def submodule_why(git, top, path, commit):
+    """None when the submodule at PATH (from TOP) holds on disk exactly COMMIT's tree, which a path: build copies
+    and the run uses: every file (ignored ones too) with its executable bit, every symbolic link, and nothing else
+    but .git and empty folders; a nested submodule likewise at its own gitlink (or empty, not checked out). The
+    objects are read from the submodule's own repository and each is checked against its id, so its HEAD, refs,
+    index, replace refs and loose objects decide nothing. Else why not."""
     sub = os.path.join(top, path)
-    r = subprocess.run(g + ["-C", sub, "rev-parse", "--show-toplevel", "--verify", "HEAD"], capture_output=True,
-                       text=True, env=env)
-    out = r.stdout.split("\n")
-    if r.returncode != 0 or len(out) < 2 or os.path.realpath(out[0]) != os.path.realpath(sub):
+    if os.path.realpath(sub) != os.path.join(os.path.realpath(top), path):
+        return "its folder is a symbolic link, or under one"
+    if not os.path.isdir(sub):
+        return "it is not checked out"
+    algo = {40: "sha1", 64: "sha256"}.get(len(commit))
+    if algo is None:
+        return "its gitlink is no commit id"
+    width = len(commit) // 2
+
+    def blob_id(data):
+        return hashlib.new(algo, f"blob {len(data)}\0".encode() + data).hexdigest()
+
+    def repo(d, rev, shown):
+        objs = Objects(git, d)
+        try:
+            c = objs.read(rev, "commit")
+            if c is None:
+                return f"{shown + ': ' if shown else ''}its commit {rev[:12]} is not in its repository as that commit"
+            head = c.partition(b"\n\n")[0].split(b"\n")
+            tree = next((l[5:].decode() for l in head if l.startswith(b"tree ")), None)
+            return walk(objs, d, tree, shown, True) if tree else f"{shown + ': ' if shown else ''}its commit names no tree"
+        finally:
+            objs.close()
+
+    def walk(objs, d, tree, shown, top_of_repo):
+        data = objs.read(tree, "tree")
+        if data is None:
+            return f"{shown or 'its root'}: a tree of its commit is not in its repository as that tree"
+        want = tree_entries(data, width)
+        try:
+            have = {os.fsencode(e.name): e for e in os.scandir(d)}
+        except OSError:
+            return f"{shown or 'its folder'} is unreadable"
+        for name in sorted(set(have) | set(want)):
+            p = os.path.join(shown, os.fsdecode(name))
+            if top_of_repo and name == b".git" and name not in want:
+                continue
+            e = have.get(name)
+            if name not in want:
+                if e.is_dir(follow_symlinks=False) and not has_files(e.path):
+                    continue
+                return f"{p} is not in the commit"
+            mode, oid = want[name]
+            if e is None:
+                if mode == "160000" or mode == "40000":
+                    continue          # a folder git doesn't make (a nested submodule not checked out): no code
+                return f"{p} is missing"
+            st = e.stat(follow_symlinks=False)
+            if mode == "40000":
+                if not stat.S_ISDIR(st.st_mode):
+                    return f"{p} is not a folder"
+                why = walk(objs, e.path, oid, p, False)
+            elif mode == "160000":
+                if not stat.S_ISDIR(st.st_mode):
+                    return f"{p} is not a folder"
+                why = repo(e.path, oid, p) if has_files(e.path) or os.path.exists(os.path.join(e.path, ".git")) else None
+            elif mode == "120000":
+                why = None if stat.S_ISLNK(st.st_mode) and blob_id(os.fsencode(os.readlink(e.path))) == oid else \
+                    f"{p} differs"
+            elif mode in ("100644", "100755"):
+                if not stat.S_ISREG(st.st_mode):
+                    return f"{p} is not a regular file"
+                if bool(st.st_mode & stat.S_IXUSR) != (mode == "100755"):
+                    return f"{p} differs in its executable bit"
+                with open(e.path, "rb") as f:
+                    why = None if blob_id(f.read()) == oid else f"{p} differs"
+            else:
+                why = f"{p} has a mode git does not check out ({mode})"
+            if why:
+                return why
         return None
-    return out[1].strip() or None
+
+    return repo(sub, commit, "")
 
 
 def release_moves(host, w, old, g, env, rel, pairs=None):
@@ -605,14 +764,15 @@ def release_moves(host, w, old, g, env, rel, pairs=None):
             return None, f"{path} was {'added' if st == 'A' else 'deleted' if st == 'D' else 'changed'}"
         if om == nm == "160000":
             full = f"{rel_dir}/{path}" if rel_dir else path
-            # the gitlink the tree holds is the one being committed (in a commit hook, the index's), so it
-            # is compared with the submodule as checked out, which the bundle is built from and the run uses; never
-            # with HEAD's gitlink, which a commit not yet made still holds at the old commit. Its URL is HEAD's.
+            # the gitlink the tree holds is the one being committed (in a commit hook, the index's); never HEAD's,
+            # which a commit not yet made still holds at the old commit. Its URL is HEAD's. The submodule's files on
+            # disk, which the bundle is built from and the run uses, must be that commit's (submodule_why).
             s = scion_at(w, full)
             if s is None:
                 return None, f"{path}: the gitlink is no submodule .gitmodules names at HEAD"
-            if checked_out(g[:-2], w.get("clone") or w["top"], full) != no:
-                return None, f"{path}: the gitlink is not the checked-out submodule"
+            why = submodule_why(host.git, w.get("clone") or w["top"], full, no)
+            if why:
+                return None, f"{path}: the submodule on disk is not its gitlink's commit ({why})"
             branches = edge_branches(pairs, s["url"]) if edges else []
             hint = s.get("tag") if s["commit"] == no else None
             got = rel.signed(s["url"], no, hint) if rel is not None else None

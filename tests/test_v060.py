@@ -12,6 +12,7 @@ import sys
 import tempfile
 import types
 import unittest
+import zlib
 from unittest import mock
 
 import compose as C
@@ -309,7 +310,8 @@ class StagedGitlink(Fixture):
     """A gitlink move before its commit (after 0.11.0). A consumer whose flake directory ws/ holds the provider as a
     submodule (ws/sub, checked out at v0.1.0, granted there); its scions as pot reads them (scions_of: .gitmodules
     and gitlinks at HEAD). In a pre-commit hook the tree is the index's, so the moved gitlink is the one being
-    committed, compared with the submodule as checked out (what the bundle is built from), never HEAD's gitlink."""
+    committed, never HEAD's gitlink; the submodule's files on disk (what the bundle is built from) must be that
+    commit's tree, its objects each checked against its id."""
 
     def setUp(self):
         super().setUp()
@@ -337,9 +339,12 @@ class StagedGitlink(Fixture):
         """As git runs a pre-commit hook: the index git gives it."""
         Env(self, GIT_INDEX_FILE=os.path.join(self.top, ".git", "index"))
 
-    def w(self):
+    def w(self, clone=None):
+        at = clone or self.top
         w = {"id": "repo:x", "top": self.top, "flakeDir": "ws", "repoKit": {"manifest": {}},
-             "source": pot.source_tree(self.host, self.top, "ws"), "scions": pot.scions_of(self.host, self.top)}
+             "source": pot.source_tree(self.host, at, "ws", worktree=not clone), "scions": pot.scions_of(self.host, at)}
+        if clone:
+            w["clone"] = clone
         pot.narrowed(self.host, w, self.grants)
         return w
 
@@ -373,13 +378,13 @@ class StagedGitlink(Fixture):
         # the gitlink committed is a signed release, but the bundle is built from the submodule on disk
         git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
         self.hook()
-        self.asks("sub: the gitlink is not the checked-out submodule")
+        self.asks("sub: the submodule on disk is not its gitlink's commit")
 
     def test_checked_out_but_another_gitlink_staged_asks(self):
         self.checkout("v0.2.0")
         git(self.sub, "checkout", "-q", self.rev["v0.1.0"])
         self.hook()
-        self.asks("sub: the gitlink is not the checked-out submodule")
+        self.asks("sub: the submodule on disk is not its gitlink's commit")
 
     def test_staged_to_a_tag_by_another_key_asks(self):
         self.checkout("v0.3.0")
@@ -390,6 +395,161 @@ class StagedGitlink(Fixture):
         self.checkout("v0.4.0")
         self.hook()
         self.assertEqual(self.w()["sourceAccepts"], [])
+
+    # ---- the submodule's files on disk, not its HEAD (review of #29)
+
+    def test_an_added_file_asks(self):
+        self.checkout("v0.2.0")
+        write(os.path.join(self.sub, "evil.nix"), "unsigned\n")
+        self.hook()
+        self.asks("sub: the submodule on disk is not its gitlink's commit (evil.nix is not in the commit)")
+
+    def test_an_added_file_in_a_new_folder_asks(self):
+        self.checkout("v0.2.0")
+        write(os.path.join(self.sub, "lib", "evil.nix"), "unsigned\n")
+        self.hook()
+        self.asks("(lib is not in the commit)")
+
+    def test_an_empty_folder_is_no_code(self):
+        self.checkout("v0.2.0")
+        os.makedirs(os.path.join(self.sub, "empty", "deeper"))
+        self.hook()
+        self.accepted("v0.2.0")
+
+    def test_a_modified_file_asks(self):
+        self.checkout("v0.2.0")
+        write(os.path.join(self.sub, "flake.lock"), "tampered\n")
+        self.hook()
+        self.asks("(flake.lock differs)")
+
+    def test_an_executable_bit_asks(self):
+        self.checkout("v0.2.0")
+        os.chmod(os.path.join(self.sub, "flake.lock"), 0o755)
+        self.hook()
+        self.asks("(flake.lock differs in its executable bit)")
+
+    def test_a_file_made_a_link_asks(self):
+        self.checkout("v0.2.0")
+        os.unlink(os.path.join(self.sub, "flake.lock"))
+        os.symlink("/etc/hostname", os.path.join(self.sub, "flake.lock"))
+        self.hook()
+        self.asks("(flake.lock is not a regular file)")
+
+    def test_head_rewritten_with_its_objects_absent_asks(self):
+        # a repository of its own whose HEAD names the signed commit, its objects absent, other files on disk
+        self.checkout("v0.2.0")
+        shutil.rmtree(self.sub)
+        os.makedirs(self.sub)
+        git(self.sub, "init", "-q")
+        write(os.path.join(self.sub, ".git", "HEAD"), self.rev["v0.2.0"] + "\n")
+        write(os.path.join(self.sub, "anything"), "unsigned\n")
+        self.hook()
+        self.asks(f"(its commit {self.rev['v0.2.0'][:12]} is not in its repository as that commit)")
+
+    def test_a_forged_loose_object_asks(self):
+        # git trusts a loose object's file name: an object file at the signed commit's id that holds another commit
+        self.checkout("v0.2.0")
+        shutil.rmtree(self.sub)
+        os.makedirs(self.sub)
+        git(self.sub, "init", "-q")
+        write(os.path.join(self.sub, "anything"), "unsigned\n")
+        git(self.sub, "add", ".")
+        tree = git(self.sub, "write-tree")
+        body = f"tree {tree}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\nforged\n".encode()
+        rev = self.rev["v0.2.0"]
+        f = os.path.join(self.sub, ".git", "objects", rev[:2], rev[2:])
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f, "wb") as fh:
+            fh.write(zlib.compress(b"commit %d\0" % len(body) + body))
+        write(os.path.join(self.sub, ".git", "HEAD"), rev + "\n")
+        self.assertIn(b"forged", subprocess.run([GIT, "-C", self.sub, "cat-file", "commit", rev], capture_output=True).stdout)
+        self.hook()
+        self.asks(f"(its commit {rev[:12]} is not in its repository as that commit)")
+
+    def test_a_replace_ref_asks(self):
+        # v0.2.0 replaced by v0.4.0's commit, then checked out: HEAD and submodule status both say v0.2.0
+        self.checkout("v0.2.0")
+        git(self.sub, "replace", self.rev["v0.2.0"], self.rev["v0.4.0"])
+        git(self.sub, "checkout", "-q", "-f", self.rev["v0.2.0"])
+        self.assertEqual(git(self.sub, "rev-parse", "HEAD"), self.rev["v0.2.0"])
+        self.hook()
+        self.asks("(flake.lock differs)")
+
+    def test_a_symbolic_link_for_the_submodule_asks(self):
+        # a checkout of the signed commit elsewhere, linked in: the realpath check (a path: build copies the link)
+        self.checkout("v0.2.0")
+        other = os.path.join(self.d, "elsewhere")
+        git(self.d, "clone", "-q", self.url, "elsewhere")
+        git(other, "checkout", "-q", self.rev["v0.2.0"])
+        shutil.rmtree(self.sub)
+        os.symlink(other, self.sub)
+        self.hook()
+        self.asks("(its folder is a symbolic link, or under one)")
+
+    def test_an_empty_folder_for_the_submodule_reads_nothing_of_the_superprojects(self):
+        # no .git in the folder: git -C there would find the superproject, whose objects never stand in for the files
+        git(self.top, "submodule", "deinit", "-q", "-f", "ws/sub")
+        git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
+        self.hook()
+        self.asks("(its commit")
+
+    def test_the_hooks_git_variables_are_not_the_submodules(self):
+        # git commit can give its hook GIT_DIR (the superproject's): the submodule's objects are its own
+        self.checkout("v0.2.0")
+        self.hook()
+        os.environ["GIT_DIR"] = os.path.join(self.top, ".git")
+        self.addCleanup(os.environ.pop, "GIT_DIR", None)
+        self.assertIsNone(pot.submodule_why(GIT, self.top, "ws/sub", self.rev["v0.2.0"]))
+        with mock.patch.object(pot, "GIT_HOOK_VARS", ()):
+            self.assertIn("is not in its repository", pot.submodule_why(GIT, self.top, "ws/sub", self.rev["v0.2.0"]))
+
+    def test_after_the_commit_a_modified_file_asks(self):
+        self.checkout("v0.2.0")
+        git(self.top, "commit", "-qm", "sub")
+        write(os.path.join(self.sub, "evil.nix"), "unsigned\n")
+        self.asks("(evil.nix is not in the commit)")
+
+    def test_in_a_clone(self):
+        self.checkout("v0.2.0")
+        git(self.top, "commit", "-qm", "sub")
+        clone = os.path.join(self.d, "clone")
+        git(self.d, "clone", "-q", self.top, "clone")
+        git(clone, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
+        self.assertEqual(self.w(clone)["sourceAccepts"], [{"tree": self.old}])
+        write(os.path.join(clone, "ws", "sub", "evil.nix"), "unsigned\n")
+        w = self.w(clone)
+        self.assertEqual(w["sourceAccepts"], [])
+        self.assertIn("(evil.nix is not in the commit)", w["sourceWhy"]["release"])
+
+    def test_gitmodules_url_staged_apart_from_heads(self):
+        # .gitmodules is outside the flake directory: the move is judged at HEAD's URL, staged changes to it not read;
+        # the files on disk are the signed commit's either way. After the commit, a grant's tree that predates it is
+        # judged at the new URL.
+        self.checkout("v0.2.0")
+        git(self.top, "config", "-f", ".gitmodules", "submodule.ws/sub.url", "file:///nowhere")
+        git(self.top, "add", ".gitmodules")
+        self.hook()
+        self.accepted("v0.2.0")
+        git(self.top, "commit", "-qm", "sub elsewhere")
+        Env(self, GIT_INDEX_FILE=None)
+        w = self.w()
+        self.assertEqual(w["sourceAccepts"], [])
+        self.assertIn("file:///nowhere", w["sourceWhy"]["release"])
+
+    def test_the_bundle_key_follows_the_submodules_files(self):
+        # status says "modified" for any change in a submodule: the key must not stay the same across two of them
+        self.checkout("v0.2.0")
+        clean = pot.tree_hash(self.host, self.top, "ws")
+        write(os.path.join(self.sub, "evil.nix"), "one\n")
+        one = pot.tree_hash(self.host, self.top, "ws")
+        write(os.path.join(self.sub, "evil.nix"), "two\n")
+        two = pot.tree_hash(self.host, self.top, "ws")
+        os.unlink(os.path.join(self.sub, "evil.nix"))
+        write(os.path.join(self.sub, "flake.lock"), "x\n")
+        git(self.sub, "checkout", "-q", "--", "flake.lock")
+        back = pot.tree_hash(self.host, self.top, "ws")
+        self.assertEqual(len({clean, one, two, back}), 4)
+        self.assertEqual(back, pot.tree_hash(self.host, self.top, "ws"))
 
     def test_git_commit_runs_the_hook(self):
         """git commit itself: a pre-commit hook that decides as a hook command's start does (scions_of, source_tree,
@@ -418,7 +578,7 @@ sys.exit(0 if w["sourceAccepts"] else 125)
         with self.assertRaises(subprocess.CalledProcessError):
             git(self.top, "commit", "-qm", "sub v0.2.0")
         with open(out) as f:
-            self.assertEqual(f.read(), "sub: the gitlink is not the checked-out submodule")
+            self.assertEqual(f.read(), "sub: the submodule on disk is not its gitlink's commit (flake.lock differs)")
         # checked out there too: the commit is made (0.11.0 and earlier: "the gitlink is not the committed submodule")
         self.checkout("v0.2.0")
         git(self.top, "commit", "-qm", "sub v0.2.0")
@@ -430,7 +590,7 @@ sys.exit(0 if w["sourceAccepts"] else 125)
         git(self.top, "submodule", "deinit", "-q", "-f", "ws/sub")
         git(self.top, "update-index", "--cacheinfo", f"160000,{self.rev['v0.2.0']},ws/sub")
         self.hook()
-        self.asks("sub: the gitlink is not the checked-out submodule")
+        self.asks("sub: the submodule on disk is not its gitlink's commit")
 
 
 class Composed(unittest.TestCase):

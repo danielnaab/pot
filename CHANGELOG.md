@@ -14,10 +14,20 @@ v2.14.0's `sandbox` on).
   repo kit's source is the tree being committed (in a commit hook, the index's). So before its commit every staged
   move asked, and a pre-commit hook run through pot failed with exit 125 (`not a signed release move:
   .patterns/knowledge-base-kit: the gitlink is not the committed submodule`), which blocked committing a
-  `tuteur upgrade` that moved patterns. The moved gitlink is now the tree's, and the submodule must be checked out at
-  it (the bundle is built from the checkout), its URL still `.gitmodules`' at `HEAD`: `the gitlink is not the
-  checked-out submodule` asks otherwise. The move must still be to a signed release tag or a signed edge commit. A
-  submodule not checked out at all now asks where it was accepted after the commit.
+  `tuteur upgrade` that moved patterns. The moved gitlink is now the tree's, its URL still `.gitmodules`' at
+  `HEAD`, and the move must still be to a signed release tag or a signed edge commit.
+- **A gitlink move binds the submodule's files, not its HEAD.** The bundle is a `path:` build of what is on disk, but
+  a move was accepted for a submodule whose `HEAD` named the signed commit, whatever its files held: a modified or
+  added file, a `HEAD` written by hand with the commit's objects absent, or a replace ref that made another commit's
+  checkout look clean even to `git submodule status`. Its files must now be exactly the moved commit's tree (bytes,
+  executable bits, links; ignored and untracked files count; nested submodules at their own gitlinks), read from
+  objects each checked against its id, with replace refs off; a symbolic link for the submodule's folder asks too.
+  Otherwise it asks: `the submodule on disk is not its gitlink's commit (evil.nix is not in the commit)`. This holds
+  in a commit's hook, after the commit, and in a dispatch clone. A submodule not checked out now asks where it was
+  accepted after the commit. The check reads each file of a moved submodule once (about 0.07 s for a 2 MB kit).
+- **A cached bundle follows a submodule's files.** The repo kit's bundle cache key held each submodule's status line,
+  which says only "modified" for any change inside it, so a bundle built from one set of edits was reused for
+  another. The key now covers each submodule file's inode, mode, size and change times.
 
 ## v0.11.0 - 2026-12-09
 

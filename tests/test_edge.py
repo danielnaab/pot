@@ -271,6 +271,21 @@ class RepoKit(Fixture):
         # a submodule kit is still verified by release tags alone: an edge gitlink leaves its kit unverified
         self.assertEqual(sc["sourceAccepts"], [])
 
+    def test_a_gitlink_edge_move_staged_in_a_commit_hook(self):
+        # before its commit: HEAD's gitlink (the scion as scions_of reads it) is still c0
+        check_out(self.top, "ws/sub", self.url, self.rev["c1"])
+        Env(self, GIT_INDEX_FILE=os.path.join(self.top, ".git", "index"))
+        sc = {"path": "ws/sub", "url": self.url, "commit": self.rev["c0"], "tag": "v0.1.0", "verified": True,
+              "identity": "git:" + self.url}
+        w = self.w([sc])
+        self.assertEqual(w["releaseMoves"], [{"submodule": "ws/sub", "url": self.url, "commit": self.rev["c1"],
+                                              "branch": "main", "signer": "agent@host"}])
+        # its files on disk are what the bundle is built from: one more file asks
+        write(os.path.join(self.top, "ws", "sub", "evil.nix"), "unsigned\n")
+        w = self.w([sc])
+        self.assertEqual(w["sourceAccepts"], [])
+        self.assertIn("evil.nix is not in the commit", w["sourceWhy"]["release"])
+
     def test_a_gitlink_not_on_the_branch_asks(self):
         check_out(self.top, "ws/sub", self.url, self.rev["s1"])
         git(self.top, "commit", "-qm", "sub")
