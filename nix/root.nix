@@ -392,5 +392,7 @@ else pkgs.runCommand "pot" {
   EOF
   chmod +x $out/bin/pot
   echo "pot run --command NAME --manifest PATH -- ARGS" > $out/share/pot/run-1
+  # pot's Rex module (docs/guides/rex.md), for a Rex config to require
+  install -Dm644 ${../rex/pot.lua} $out/share/rex/pot.lua
 
 ''

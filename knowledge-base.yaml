@@ -19,6 +19,8 @@ sources:
       note: "mkRoot and the home-manager module"
     - path: kits/**
       note: "The agent kits and the APIs"
+    - path: rex/**
+      note: "pot's Rex module and its tests"
     - path: tests/**
       note: "The unit tests, the golden grant test and tests/run.sh"
   interpretation:
@@ -40,4 +42,4 @@ rules:
     provenance:
       include: [docs/reference/**, contracts/**]
   writes:
-    allow: ["docs/**", "core/**", "lib/**", "nix/**", "kits/**", "tests/**", "contracts/**", "dev/**"]
+    allow: ["docs/**", "core/**", "lib/**", "nix/**", "kits/**", "rex/**", "tests/**", "contracts/**", "dev/**"]

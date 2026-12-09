@@ -106,6 +106,7 @@ and a flake but no `pot-kits` runs with none of its own kits or protections, and
 | [Run commands in pot](docs/guides/run-in-a-sandbox.md) | Set up a root, grant, run Claude Code |
 | [Work in a clone](docs/guides/dispatch.md) | `pot dispatch` and `pot review` |
 | [Declare kit commands](docs/guides/kit-commands.md) | A kit's commands, recipes and hooks |
+| [Use pot from Rex](docs/guides/rex.md) | Rex's palette: start, dispatch a recipe, review, grant, why (draft) |
 | [Concepts](docs/concepts.md) | Roots, kits, grants, contexts, runs |
 | [pot](docs/reference/pot.md) | The reference: every option, verb, message and limit |
 | [pot: siblings](docs/reference/pot-siblings.md) | Kit commands as siblings of a run |

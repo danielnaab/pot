@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "self": {
+    "version": "1.2",
+    "file": "nix/agent-tools/flake.nix, perSystem",
+    "commands": { "check-index": { "program": "/nix/store/0000000000000000000000000000000a-check-index/bin/check-index" } },
+    "recipes": {
+      "index": "check-index --all",
+      "triage": { "run": "check-index --triage", "description": "Triage the index" },
+      "shared": "check-index --shared"
+    }
+  },
+  "scions": {
+    "notebook-kit": {
+      "version": "1.2",
+      "file": "nix/agent-tools/.scions/notebook-kit/kit.nix",
+      "commands": { "nb-index": { "program": "/nix/store/0000000000000000000000000000000b-nb/bin/nb-index" } },
+      "recipes": { "nb-reindex": "nb-index --rebuild", "shared": "nb-index --shared" }
+    },
+    "meeting-kit": {
+      "version": "1.0",
+      "file": "nix/agent-tools/.scions/meeting-kit/kit.nix",
+      "commands": { "meeting-kit": { "program": "/nix/store/0000000000000000000000000000000c-mk/bin/meeting-kit" } },
+      "recipes": { "meeting-run": "meeting-kit run" }
+    }
+  },
+  "protect": [ ]
+}

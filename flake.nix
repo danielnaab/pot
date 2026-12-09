@@ -94,6 +94,8 @@
         pot-unit = unitTests pkgs pkgs.python3;
         # the same under Python 3.11, the floor of the release (packages.pot-release), which runs on a CI host's python3
         pot-unit-python311 = unitTests pkgs pkgs.python311;
+        # the Rex module's tests (rex/test_pot.lua) under Lua 5.1, as Rex 1.0 runs it (docs/guides/rex.md)
+        rex-lua = import ./nix/rex-lua.nix { inherit pkgs; };
         # the golden grant test: the canonical grant items and digests of the default root's
         # claude-code@personal, and of tests/golden.nix's root (a real root's instances, its
         # standing kit and a repo kit), equal tests/golden.json byte for byte

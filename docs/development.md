@@ -12,8 +12,9 @@ How to change pot, test it, and release it.
 | `flake.nix` | `lib.mkRoot`, `lib.pot.kitsFor`, `kits.claude-code`, `kits.pi`, `apis`, `homeManagerModules.pot` (and `.default`), pot with its default root (`packages.default`, `apps.default`, both also named `pot`), and the checks. It declares no `inputs.self.submodules`: pot is other flakes' input. |
 | `core/` | pot's Python: the command (`pot.py`, which holds `VERSION`), composition and checks (`compose.py`), the backends (`bwrap.py`, `seatbelt.py`), the proxy, the broker, clones, runs, siblings and the shims. Only its `.py` files reach the store, so a change elsewhere changes no root. |
 | `lib/` | `kits-for.nix` (`kitsFor`, [pot-lib/1](../contracts/pot-lib-1.md): the bundle a producer gives) and `kit.nix` (a kit as a manifest). |
-| `nix/` | `root.nix` (`mkRoot`, the standard set), `hm.nix` (`homeManagerModules.pot`), `rust.nix` (the container backend) and `release.nix` (`packages.pot-release`, the [release tarball](reference/release.md)). |
+| `nix/` | `root.nix` (`mkRoot`, the standard set), `hm.nix` (`homeManagerModules.pot`), `rust.nix` (the container backend), `release.nix` (`packages.pot-release`, the [release tarball](reference/release.md)) and `rex-lua.nix` (the Rex module's check). |
 | `kits/` | The agent kits, `claude-code.nix` and `pi.nix`, and `apis.nix`. |
+| `rex/` | pot's [Rex module](guides/rex.md), `pot.lua` (installed as the package's `share/rex/pot.lua`), its tests `test_pot.lua` (Lua 5.1 and dkjson, `nix/rex-lua.nix`) and `testdata/`. |
 | `contracts/` | [pot's contracts](../contracts/README.md): the formats pot shares, each versioned, with schemas and fixtures where they have them. |
 | `tests/` | The unit tests (`test_*.py`, with `output/`, the expected text), the golden grant test (`golden.nix`, `golden.py`, `golden.json`), and the end-to-end test, `run.sh`. |
 | `dev/flake.nix` | Development-only inputs (knowledge-base-kit) and the docs check, kept out of pot's lock and so out of every root's and producer's. |
@@ -46,7 +47,8 @@ and `TRYCMD=overwrite cargo test` to rewrite a transcript's output), the unit te
 canonical grant items and digests of the default root's `claude-code@personal` and of `tests/golden.nix`'s root,
 equal `tests/golden.json` byte for byte; never regenerate it to make the check pass), and checks that roots, the
 kits and the home-manager module build, and that the release tarball holds what it should (`pot-release`, `pot-root`, `pot-root-claude`, `pot-gateway`, `pot-pi`, `pot-root-pi`,
-`pot-removed`, `pot-markers`, `pot-hm`).
+`pot-removed`, `pot-markers`, `pot-hm`), and the Rex module's tests under Lua 5.1 (`rex-lua`, `nix/rex-lua.nix`; by
+hand, `cd rex && lua test_pot.lua` with dkjson).
 
 **A test-only fault point.** `POT_TEST_FAULT=after` (an error in the host's look at a clone) and
 `POT_TEST_FAULT=after-exit` (a backend that prints no `after` event) let `tests/run.sh dispatch` check that such a

@@ -1945,6 +1945,8 @@ it is the terminal's foreground (a background job's write would stop it, under `
   context and repositories (`run 7f3a · work · team-kb`). Each report replaces the last, so the pane shows the newest
   run. The command's own records, such as Claude Code's, are separate.
 - `pot host` reports `working` and its end too (`run 7f3a · host`).
+- pot's Rex module reads this record: **pot: Grant** focuses the pane whose record is `blocked`, kind
+  `permission` ([Use pot from Rex](../guides/rex.md)). The module ships in pot's package as `share/rex/pot.lua`.
 - A sibling, a wrapped kit command, a hook command and a `--detach` run report nothing: they have no terminal of
   their own, or would only add noise.
 - `POT_STATUS` on the host decides where it is written:
