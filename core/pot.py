@@ -1630,7 +1630,7 @@ def backend_cmd(host, name):
 
 
 # pot phase 2: every backend pot has (policy.json/1's backend.name)
-BACKENDS = ("bubblewrap", "container", "seatbelt")
+BACKENDS = ("bubblewrap", "container", "msb", "seatbelt")
 
 
 def select_backend(host, flags, ctx):
@@ -1656,7 +1656,8 @@ def select_backend(host, flags, ctx):
         if name not in BACKENDS:
             raise C.Refusal(f"pot ({cn}): {src}: pot has no backend {name} (its backends: {', '.join(BACKENDS)})", 2)
         hint = ("; a root offers it with pot.lib.mkRoot's container = { engine = \"podman\"; } (programs.pot.container)"
-                if name == "container" else "")
+                if name == "container" else "; a root offers it with pot.lib.mkRoot's msb = { } (programs.pot.msb)"
+                if name == "msb" else "")
         raise C.Refusal(f"pot ({cn}): {src}: this root does not offer the {name} backend "
                         f"(it offers {', '.join(sorted(backends)) or 'none'}){hint}", 2)
     b = backends[name]
@@ -1667,9 +1668,10 @@ def select_backend(host, flags, ctx):
 def probe(prog, rundir, host=None, backend=None):
     """The backend's guarantees, probed once per backend build (cached in pot's state by its path). BACKEND (a
     select_backend result) names it in a refusal. A container backend's probe is never cached (container.md): its answer
-    depends on the caller and the engine's state, and with no program named, on PATH."""
+    depends on the caller and the engine's state, and with no program named, on PATH. Nor is the msb backend's: KVM's
+    and msb's state change under one build (the kvm group, /dev/kvm)."""
     cf = os.path.join(host.state, "cache", "probe-" + hashlib.sha256(os.path.realpath(prog).encode()).hexdigest()[:16]) \
-        if host and (backend or {}).get("kind") != "container" else None
+        if host and (backend or {}).get("kind") not in ("container", "msb") else None
     if cf:
         try:
             with open(cf) as f:
@@ -1691,13 +1693,14 @@ def probe_now(prog, rundir, backend=None, host=None):
         p = json.loads(r.stdout)
     except ValueError:
         p = {"guarantees": [], "error": r.stderr}
-    if not p["guarantees"] and backend and backend.get("kind") == "container":
-        # pot phase 2: the engine is missing, or it can't run what a run needs (its probe's error says which)
+    if not p["guarantees"] and backend and backend.get("kind") in ("container", "msb"):
+        # pot phase 2: the engine is missing, or it can't run what a run needs (its probe's error says which); for
+        # msb, KVM or msb itself
         others = sorted(n for n in ((host.root.get("backends") or {}) if host else {}) if n != backend["name"])
         out = (f"--backend {others[0]} chooses another of this root's backends, pot host CMD runs unsandboxed"
                if others else "pot host CMD is the explicit way out")
-        raise C.Refusal(f"pot ({backend['context']}): the {backend['name']} backend ({backend.get('engine') or 'its engine'}, "
-                        f"{backend['why']}) proves nothing here: {(p.get('error') or r.stderr).strip()}. No run starts under it, "
+        what = backend["why"] if backend.get("kind") == "msb" else f"{backend.get('engine') or 'its engine'}, {backend['why']}"
+        raise C.Refusal(f"pot ({backend['context']}): the {backend['name']} backend ({what}) proves nothing here: {(p.get('error') or r.stderr).strip()}. No run starts under it, "
                         f"and pot never runs one unsandboxed: {out}; pot doctor shows each backend.")
     if not p["guarantees"] and sys.platform == "darwin":
         raise C.Refusal("pot: Seatbelt (/usr/bin/sandbox-exec) does not start a sandbox here ("
@@ -2674,6 +2677,9 @@ def run(host, root, context, flags, cmd):
     flags = {k: v for k, v in flags.items() if k != "siblingOf"}
     clone = not sib and ((ctx["mode"] == "clone" and flags.get("mode") != "in-place") or flags.get("mode") == "clone")
     clone_mode_checks(host, root, ctx, flags, clone)
+    if not clone and not sib and select_backend(host, flags, ctx).get("kind") == "msb":
+        # the msb backend carries the run's work out of its VM as commits only: no clone, no run (before either exists)
+        raise C.Refusal(f"pot ({ctx['name']}): the msb backend runs dispatch clones only: pot dispatch CMD, or pot --clone CMD", 2)
     detach = bool(flags.get("detach"))
     tidy_lost(host)
     rid, rundir = new_run_id(host)
@@ -2900,17 +2906,20 @@ def run(host, root, context, flags, cmd):
                     parts.append(f"{k} {'commit' if k == 1 else 'commits'} in {visible(p_)}")
             ff = ev.get("fetch_failed")
             ffs = f" · fetch failed: {visible(ff)}" if ff else ""
+            # the msb backend: what the run left uncommitted went with its VM, so the exit line says so
+            gone = f" · {uncommitted_text(ev['uncommitted'], 'msb')}" \
+                if policy["backend"]["name"] == "msb" and isinstance(ev.get("uncommitted"), int) and ev["uncommitted"] else ""
             if parts:
                 say(f"pot: run {rid}" + (f" · exit {status}" if status else "")
-                    + f" · {', '.join(parts)}{ffs}: pot review {rid}, then pot review {rid} --fetch")
+                    + f" · {', '.join(parts)}{gone}{ffs}: pot review {rid}, then pot review {rid} --fetch")
             elif ff:
                 # N1: nothing was staged; the run is in review, with the failure
-                say(f"pot: run {rid}" + (f" · exit {status}" if status else "") + f"{ffs}: pot review {rid}")
+                say(f"pot: run {rid}" + (f" · exit {status}" if status else "") + f"{gone}{ffs}: pot review {rid}")
             else:
                 keep = int((root.get("clones") or {}).get("keepDays", 14))
                 until = (datetime.date.today() + datetime.timedelta(days=keep)).isoformat()
                 say(f"pot: run {rid}" + (f" · exit {status}" if status else "")
-                    + f" · no commits; the clone is kept until {until}: pot review {rid} --discard")
+                    + f" · no commits{gone}; the clone is kept until {until}: pot review {rid} --discard")
         elif not flags.get("wrapped"):
             say(f"pot: run {rid}" + (f" · exit {status}" if status else ""))
         for line in lines:
@@ -4809,6 +4818,12 @@ def table(rows, heads):
     return out
 
 
+def uncommitted_text(n, backend):
+    """A clone's uncommitted files: they stay in the clone, but for the msb backend, whose working tree was the VM's
+    disk (only commits come back from it)."""
+    return f"{n} uncommitted ({'discarded with the VM' if backend == 'msb' else 'they stay in the clone'})"
+
+
 def record_text(rec, ev, rd=None, review=False):
     lines = [f"run        {rec['id']} · {rec['state']} · {rec['context']} · {ws_name(rec)}",
              f"command    {cmd_text(rec, 200)}"]
@@ -4850,7 +4865,7 @@ def record_text(rec, ev, rd=None, review=False):
         if c.get("fetched"):
             parts.append("fetched: " + ", ".join(visible(x.replace("refs/remotes/", "")) for x in c["fetched"]))
         if c.get("uncommitted"):
-            parts.append(f"{c['uncommitted']} uncommitted (they stay in the clone)")
+            parts.append(uncommitted_text(c["uncommitted"], (R.first(ev or [], "start") or {}).get("backend")))
         lines.append("clone      " + " · ".join(parts))
     af = R.last(ev or [], "after") if rec.get("mode") == "none" else None
     if af and (af.get("commits") or af.get("more")):
@@ -5213,6 +5228,7 @@ def doctor(host, root, rootjson, as_json=False):
         if i == 0:
             held0, g0 = held, g
         container = b.get("kind") == "container"
+        msb = b.get("kind") == "msb"
         name = f"{bname} ({b.get('engine') or 'its engine'})" if container else bname
         bj = {"name": bname, "kind": b.get("kind"), "engine": b.get("engine"), "works": bool(g), "proves": [], "lacks": [],
               "resourceLimits": held, "selected": bname in selected, "error": None}
@@ -5221,13 +5237,14 @@ def doctor(host, root, rootjson, as_json=False):
             g = [x for x in g if x != "resource-limits"]
             lacks = [x for x in C.GUARANTEES if x not in g and not (x == "resource-limits" and held)]
             bj.update(proves=g, lacks=lacks)
-            works = "the engine works" if container else "sandbox-exec works" if sys.platform == "darwin" else "user namespaces work"
+            works = "the engine works" if container else "KVM and msb work" if msb else \
+                "sandbox-exec works" if sys.platform == "darwin" else "user namespaces work"
             row(label, f"{name}: {works}; proves {' '.join(g)}"
                 + ("; resource-limits: for runs without a terminal" if held else "") + f"; lacks {' '.join(lacks)}", into=bj)
             continue
         bj["lacks"] = list(C.GUARANTEES)
-        if container:
-            # its error when the engine is missing or can't run a run
+        if container or msb:
+            # its error when the engine (KVM, msb) is missing or can't run a run
             bj["error"] = (p.get('error') or 'its probe proves nothing').strip()
             row(label, f"{name}: {bj['error']}; no run starts under it"
                 + ("" if bad else f" (only --backend {bname} selects it)"), bad, bj)

@@ -1,0 +1,29 @@
+[package]
+name = "pot-msb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "pot's microVM backend: a dispatch clone's policy.json carried out in a microsandbox (msb) VM"
+publish = false
+
+[[bin]]
+name = "pot-msb"
+path = "src/main.rs"
+
+[dependencies]
+# Kept deliberately few (grove's dev kit): say why before adding one. pot-container's set, no new crate.
+pot-backend = { path = "../common", version = "0.1.0" }  # policy.json/1, launch.json and the run folder's files
+clap = { version = "4.5", features = ["derive"] }   # the CLI (family convention)
+serde = { version = "1", features = ["derive"] }    # the config, plan.json and collect.json
+serde_json = "1"                                    # reading and writing them; probe's output
+signal-hook = { version = "0.3", default-features = false } # run: SIGTERM and SIGHUP caught without unsafe, so the VM's command is stopped and its commits collected
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] } # the run's lock (flock), umask 077, KVM's device numbers, stopping an msb process, without unsafe
+
+[dev-dependencies]
+trycmd = "0.15"                                     # Markdown CLI transcripts (docs/reference/msb/)
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

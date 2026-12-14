@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use pot_backend::files::{at, dir_new, is_real_dir, read_own, remove_tree, write_new};
+use pot_backend::visible;
 
 use launch::{Config, Launch};
 use policy::{Policy, Refusal};
@@ -69,24 +71,6 @@ enum Verb {
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-}
-
-/// Run-chosen text, safe for a terminal: controls as \xNN, the bidi and zero-width format characters as \uNNNN
-/// (pot.py's and bwrap.py's `visible`, for the characters a message can hold).
-fn visible(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        let o = u32::from(c);
-        let format_char = matches!(o, 0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0x2066..=0x206f | 0xfeff);
-        if c.is_control() {
-            let _ = write!(out, "\\x{o:02x}");
-        } else if format_char {
-            let _ = write!(out, "\\u{o:04x}");
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Why an engine's program is never looked up on PATH (QA B2): a repository's `bin`, or a run, could put one there.
@@ -371,50 +355,6 @@ fn print_plan(engine: &str, p: &Plan) -> String {
         );
     }
     out
-}
-
-/// An error that names its path.
-fn at(path: &Path) -> impl Fn(std::io::Error) -> std::io::Error + '_ {
-    move |e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
-}
-
-/// Write PATH afresh: whatever is there is removed first (a file pot left read-only, or a link someone planted),
-/// then a new file is created exclusively, which never follows a link (audit F9).
-fn write_new(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
-    match path.symlink_metadata() {
-        Ok(m) if m.is_dir() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "a folder is in the way",
-            ))
-            .map_err(at(path));
-        }
-        Ok(_) => fs::remove_file(path).map_err(at(path))?,
-        Err(_) => {}
-    }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
-        .map_err(at(path))?;
-    f.write_all(bytes).map_err(at(path))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(at(path))
-}
-
-/// A folder of the run's: created, or kept when it is a real folder; a link there is refused.
-fn dir_new(path: &Path) -> std::io::Result<()> {
-    match path.symlink_metadata() {
-        Ok(m) if m.is_dir() => Ok(()),
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "not a folder",
-        ))
-        .map_err(at(path)),
-        Err(_) => fs::create_dir(path).map_err(at(path)),
-    }
 }
 
 /// What `run` makes in the run folder just before the engine starts, and removes when the command ends: the named pipe
@@ -889,28 +829,11 @@ fn write_look(cfg: &Config, rundir: &Path, plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
-/// A file of the run's, read only when it is a regular file: never through a link planted in the run folder.
-fn read_own(path: &Path) -> std::io::Result<Vec<u8>> {
-    let m = path.symlink_metadata().map_err(at(path))?;
-    if !m.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "not a regular file",
-        ))
-        .map_err(at(path));
-    }
-    fs::read(path).map_err(at(path))
-}
-
 /// The id the engine wrote to `container.id`, when it did.
 fn container_id(rundir: &Path) -> Option<String> {
     let text = read_own(&rundir.join("container.id")).ok()?;
     let id = String::from_utf8(text).ok()?.trim().to_string();
     lifecycle::is_cid(&id).then_some(id)
-}
-
-fn is_real_dir(p: &Path) -> bool {
-    p.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
 /// How long `run` and `cleanup` wait for the engine's processes for a run to end.
@@ -2441,16 +2364,6 @@ fn remove_tree_writable(path: &Path) -> std::io::Result<()> {
     }
     open_up(path);
     remove_tree(path)
-}
-
-/// Remove PATH: a folder with what is in it, or a file or link (never followed). Missing is done.
-fn remove_tree(path: &Path) -> std::io::Result<()> {
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-    }
 }
 
 /// A new private folder (0700) in the temporary directory, which did not exist: never one another user placed.

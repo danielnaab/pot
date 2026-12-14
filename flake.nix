@@ -17,7 +17,8 @@
       potSrc = builtins.path { path = ./core; name = "pot"; filter = p: _: lib.hasSuffix ".py" p; };
       # kitsFor (lib/kits-for.nix, contract pot-lib/1): a producer's kits as the bundle pot reads (pot-kits/1)
       kitsFor = import ./lib/kits-for.nix { inherit potSrc; };
-      mkRoot = import ./nix/root.nix { inherit potSrc; containerFor = pkgs: (rust pkgs).package; };
+      mkRoot = import ./nix/root.nix { inherit potSrc; containerFor = pkgs: (rust pkgs).package;
+        msbFor = pkgs: (rust pkgs).msbPackage; };
       # pot's Rust code (grove's dev kit): the container backend, pot-container, and its checks. The source is the
       # Cargo workspace plus what the tests read: the transcripts (docs/reference/container/) and policy-1 fixtures
       rust = import ./nix/rust.nix { inherit crane; };
@@ -65,6 +66,11 @@
         pot = default;
         # the container backend (pot phase 2; draft): pot-container probe|prepare|run|after|cleanup RUNDIR
         pot-container = (rust pkgs).package;
+        # the msb backend (a microVM per run; draft): pot-msb probe|prepare|run|after|cleanup RUNDIR
+        pot-msb = (rust pkgs).msbPackage;
+      } // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+        # msb, pinned for the msb backend (nix/msb.nix): x86_64 Linux only in this release
+        msb = import ./nix/msb.nix { inherit pkgs; };
       } // lib.optionalAttrs pkgs.stdenv.isLinux {
         # pot for a host without Nix (a CI runner): a tarball of a static pot-container and the core
         # (docs/reference/release.md)
@@ -175,6 +181,43 @@
         # pot phase 2: a root offering the container backend, as its default, builds (its config: tests/run.sh sibling)
         pot-root-container = if pkgs.stdenv.isLinux then mkRoot { inherit pkgs; name = "check-container";
           container.engine = "podman"; defaultBackend = "container"; } else pkgs.runCommand "pot-root-container" { } "touch $out";
+        # the msb backend: a root offering it, named by a clone context, builds on x86_64 Linux (its manifest entry, its
+        # config: tests/run.sh msb); elsewhere, and as the default backend, or for a context that is not a clone, it is
+        # refused when the root evaluates or builds
+        pot-root-msb = if pkgs.stdenv.hostPlatform.system == "x86_64-linux" then let
+          root = mkRoot { inherit pkgs; name = "check-msb"; msb = { };
+            contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
+          m = root.passthru.root;
+        in assert m.backends.msb.kind == "msb";
+          assert lib.hasSuffix "/bin/pot-backend-msb" m.backends.msb.program;
+          assert m.defaultBackend == "bubblewrap";
+          pkgs.runCommand "pot-root-msb" { nativeBuildInputs = [ pkgs.jq ]; } ''
+            test -x ${root}/bin/pot
+            cfg=$(grep -o -- '--config [^ ]*' ${root.passthru.msbBackend}/bin/pot-backend-msb | cut -d' ' -f2)
+            jq -e '.msbVersion == "0.8.5" and .guestKernel == "6.12.118" and .cpus == 2 and .memory == "4G"
+              and .disk == "16G" and .maxDuration == "12h" and .bundleMax == "2G"
+              and (.imageRef | startswith("localhost/pot-msb-check-msb:"))' "$cfg"
+            for k in msb bwrap image sh shell env git tar mount python pins msblook; do test -e "$(jq -r ".$k" "$cfg")"; done
+            for k in msbClosure guestClosure baseClosure; do test -s "$(jq -r ".$k" "$cfg")"; done
+            # the image is an uncompressed tar (msb loads no gzip)
+            tar -tf "$(jq -r .image "$cfg")" > /dev/null
+            touch $out
+          '' else pkgs.runCommand "pot-root-msb" { } "touch $out";
+        pot-msb-refused = let
+          fails = x: !(builtins.tryEval (builtins.deepSeq x true)).success;
+          root = system: args: (mkRoot ({ pkgs = nixpkgs.legacyPackages.${system}; } // args)).drvPath;
+          vm = { extends = "dispatch"; backend = "msb"; };
+        in assert fails (root "x86_64-darwin" { msb = { }; });
+          assert fails (root "aarch64-darwin" { msb = { }; });
+          assert fails (root "aarch64-linux" { msb = { }; });
+          assert fails (root "x86_64-linux" { msb = { }; defaultBackend = "msb"; });
+          assert fails (root "x86_64-linux" { msb = { gpus = 1; }; });
+          assert fails (root "x86_64-linux" { msb = { memory = 4; }; });
+          assert fails (root "x86_64-linux" { msb = { maxDuration = "1d"; }; });
+          assert fails (root "x86_64-linux" { msb = { cpus = 0; }; });
+          assert fails (root "x86_64-linux" { contexts.vm = vm; });
+          assert !fails (root "x86_64-linux" { msb = { cpus = 4; memory = "8G"; }; contexts.vm = vm; });
+          pkgs.runCommand "pot-msb-refused" { } "touch $out";
         # 0.6.0: a root naming release signers carries the file and ssh-keygen; one that names none, neither
         pot-root-release = let
           r = (mkRoot { inherit pkgs; name = "check-release";

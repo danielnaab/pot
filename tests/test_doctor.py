@@ -30,6 +30,9 @@ class DoctorJson(unittest.TestCase):
         os.makedirs(self.home)
         probe = os.path.join(t, "probe")
         write(probe, "#!/bin/sh\necho '{\"guarantees\": [\"closure-store\", \"own-netns\"]}'\n", 0o755)
+        vm = os.path.join(t, "vm")
+        write(vm, "#!/bin/sh\necho '{\"guarantees\": [\"separate-kernel\", \"own-netns\", \"same-path-clone\"]}'\n", 0o755)
+        self.vm = vm
         broken = os.path.join(t, "broken")
         write(broken, "#!/bin/sh\necho 'podman: not found' >&2\nexit 1\n", 0o755)
         self.secret = "SECRET-VALUE-doctor"
@@ -173,6 +176,23 @@ class DoctorJson(unittest.TestCase):
             b = {x["selector"]: x for x in json.loads(out)["bindings"]}["ssh://git@forge.example/*"]
             self.assertEqual((b["marked"], rc), (False, 0))
             self.assertEqual(b["text"], "git.fetch ssh://git@forge.example/*: key file ~/.ssh/forge (not the ssh agent)")
+
+    def test_the_msb_row(self):
+        self.root["backends"]["msb"] = {"kind": "msb", "program": self.vm}
+        rc, text = self.doctor(False)
+        line = next(x for x in text.splitlines() if "msb:" in x)
+        self.assertIn("msb: KVM and msb work; proves separate-kernel own-netns same-path-clone; lacks closure-store", line)
+        self.assertNotIn("(", line.split("msb:")[0])
+        m = next(b for b in json.loads(self.doctor(True)[1])["backends"] if b["name"] == "msb")
+        self.assertEqual((m["kind"], m["engine"], m["works"], m["proves"], m["selected"]),
+                         ("msb", None, True, ["separate-kernel", "own-netns", "same-path-clone"], False))
+        # KVM unusable: its probe's error, and no run starts under it
+        write(self.vm, "#!/bin/sh\necho '{\"guarantees\": [], \"error\": \"/dev/kvm: permission denied\"}'\n", 0o755)
+        rc, text = self.doctor(False)
+        line = next(x for x in text.splitlines() if "msb:" in x)
+        self.assertIn("msb: /dev/kvm: permission denied; no run starts under it (only --backend msb selects it)", line)
+        m = next(b for b in json.loads(self.doctor(True)[1])["backends"] if b["name"] == "msb")
+        self.assertEqual((m["works"], m["error"]), (False, "/dev/kvm: permission denied"))
 
     def test_flag(self):
         self.assertEqual(pot.parse(["doctor", "--json"], self.root)[2].get("json"), True)

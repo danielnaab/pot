@@ -25,7 +25,7 @@ let
     defaultInstance = checked;
     name = "home-manager";
     inherit (cfg) grantsFile stateDir contexts defaultContext kits hidden tools bindings rootRepos agentMarkers
-      repoKits inspect caBundle limits clones sealedProtect container defaultBackend releaseSigners
+      repoKits inspect caBundle limits clones sealedProtect container msb defaultBackend releaseSigners
       edgeSigners edge;
   };
 in
@@ -54,7 +54,8 @@ in
     clones = opt (t.attrsOf (t.either t.str t.int)) { } "Dispatch clones kept: { keepDays = 14; maxSize = \"20G\"; } (the defaults). pot discards only clones that are fetched, discarded or have no commits.";
     caBundle = opt (t.nullOr t.path) null "A CA bundle, at /etc/ssl/certs/ca-certificates.crt in every run.";
     container = opt (t.nullOr (t.attrsOf t.anything)) null "Linux: offer the container backend too: { engine = \"podman\"; } (or \"docker\"), with program (an absolute path, or a package with bin/ENGINE: podman's default is pkgs.podman, docker's must be given; pot never runs an engine it finds on PATH) and image (docker's empty image).";
-    defaultBackend = opt (t.nullOr t.str) null "The backend of a context whose backend is auto: bubblewrap (Seatbelt on macOS) unless \"container\" (with programs.pot.container).";
+    msb = opt (t.nullOr (t.attrsOf t.anything)) null "x86_64 Linux: offer the msb backend too, a microVM per run under the pinned msb (KVM; dispatch clones only, offline in this release): { } or { cpus = 2; memory = \"4G\"; disk = \"16G\"; maxDuration = \"12h\"; bundleMax = \"2G\"; } (the defaults). A context names it: contexts.vm = { extends = \"dispatch\"; backend = \"msb\"; }.";
+    defaultBackend = opt (t.nullOr t.str) null "The backend of a context whose backend is auto: bubblewrap (Seatbelt on macOS) unless \"container\" (with programs.pot.container); never \"msb\", which runs dispatch clones only.";
     releaseSigners = opt (t.nullOr t.path) null "An allowed_signers file (0.6.0): a kit whose source changed only by moving pins (flake.lock inputs, submodules) to release tags that one of these signers signed keeps its grant. Only the root names release signers, never a repository. null: every changed source asks, as before.";
     edgeSigners = opt (t.nullOr t.path) null "An allowed_signers file (0.8.0), with edge: a repo kit whose source changed only by moving pins (flake.lock inputs, gitlinks) to commits on a provider's branch that edge lists for it, each commit signed by one of these signers, keeps its grant. null: no edge moves.";
     edge = opt (t.attrsOf (t.listOf (t.submodule { options = { url = lib.mkOption { type = t.str; description = "The provider's git URL (compared as host[:port]/path)."; }; branch = opt t.str "main" "The branch the repository may follow."; }; }))) { } "0.8.0: which repositories may follow which providers' branches without a grant, by the repo kit's identity without repo: { \"platform-vm:2222/daniel/potting-shed\" = [ { url = \"https://github.com/danielnaab/pot\"; branch = \"main\"; } ]; }. Only the root opts a repository in; with edgeSigners.";

@@ -1,0 +1,23 @@
+[package]
+name = "pot-backend"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+description = "What pot's Rust backends share: policy.json/1 read strictly, launch.json's models, the run folder's files"
+publish = false
+
+[lib]
+name = "pot_backend"
+path = "src/lib.rs"
+
+[dependencies]
+# Kept deliberately few (grove's dev kit): say why before adding one.
+serde = { version = "1", features = ["derive"] }    # policy.json/1 and launch.json models
+serde_json = "1"                                    # reading them
+serde_path_to_error = "0.1"                         # where a decoding error is, so it can be said without the value (audit F7)
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

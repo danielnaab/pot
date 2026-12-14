@@ -26,8 +26,11 @@
 #                                   # program (an absolute path, or a package with bin/ENGINE; podman's default
 #                                   # pkgs.podman, docker's required: never the engine on PATH);
 #                                   # image ? docker's empty image (localhost/pot-empty:1) }
+#     msb ? null;                   # x86_64 Linux: the msb backend too (a microVM per run, KVM; dispatch clones only,
+#                                   # offline in this release): { cpus ? 2; memory ? "4G"; disk ? "16G";
+#                                   # maxDuration ? "12h"; bundleMax ? "2G"; }, named by a context's backend = "msb"
 #     defaultBackend ? null;        # the backend of a context whose backend is "auto": bubblewrap (Seatbelt on
-#                                   # Darwin) unless "container"
+#                                   # Darwin) unless "container" (never "msb", which runs dispatch clones only)
 #     releaseSigners ? null;        # 0.6.0: an allowed_signers file (a path): a changed source that only moves pins
 #                                   # to release tags these signers signed keeps its grant (never the repository's)
 #     edgeSigners ? null;           # 0.8.0: an allowed_signers file (a path): with edge, a changed source that only
@@ -37,9 +40,10 @@
 #   }
 #
 # The result is the root's `pot` (passthru.root: the manifest; passthru.backend: the bubblewrap
-# backend: bubblewrap on Linux, Seatbelt on Darwin; passthru.containerBackend: the container backend, or null).
+# backend: bubblewrap on Linux, Seatbelt on Darwin; passthru.containerBackend: the container backend, or null;
+# passthru.msbBackend: the msb backend, or null).
 # Kit manifests are checked when it builds (compose.py validate).
-{ potSrc, containerFor }:
+{ potSrc, containerFor, msbFor }:
 let potSrc0 = potSrc; in
 
 { pkgs
@@ -63,6 +67,7 @@ let potSrc0 = potSrc; in
 , limits ? { }
 , clones ? { }
 , container ? null
+, msb ? null
 , defaultBackend ? null
 , releaseSigners ? null
 , edgeSigners ? null
@@ -197,13 +202,75 @@ let
   '';
   containerBackend = pkgs.writeShellScriptBin "pot-backend-container"
     ''exec ${containerFor pkgs}/bin/pot-container --config ${containerConfig} "$@"'';
-  offered = if darwin then [ "seatbelt" ] else [ "bubblewrap" ] ++ lib.optional (container != null) "container";
+  # the msb backend (backends/msb, pot-msb): a microVM per run under the pinned msb (nix/msb.nix), when the root offers
+  # it. Every msb process runs in bubblewrap; the guest boots a tiny image (below) and sees the store through a
+  # read-only share; the clone travels in over exec's stdin and its commits come back as bundles, which core's
+  # msblook.py stages (docs/reference/msb.md). x86_64 Linux only in this release (msb.nix pins that build).
+  msbKeys = [ "cpus" "memory" "disk" "maxDuration" "bundleMax" ];
+  system = pkgs.stdenv.hostPlatform.system;
+  size = v: builtins.isString v && builtins.match "[1-9][0-9]*[KMGT]?" v != null;
+  badMsb = if msb == null then null
+    else if !(builtins.isAttrs msb) then "pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; }"
+    else if removeAttrs msb msbKeys != { } then
+      "pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; } (not ${lib.concatStringsSep ", " (lib.attrNames (removeAttrs msb msbKeys))})"
+    else if darwin then
+      "pot.lib.mkRoot: msb: the msb backend is Linux's in this release (this root is ${system}'s)"
+    else if system != "x86_64-linux" then
+      "pot.lib.mkRoot: msb: the msb backend's msb is pinned for x86_64-linux only in this release (this root is ${system}'s)"
+    else if !(builtins.isInt (msb.cpus or 2) && (msb.cpus or 2) >= 1) then
+      "pot.lib.mkRoot: msb.cpus is a whole number of vCPUs, 1 or more (not ${builtins.toJSON msb.cpus})"
+    else if !(lib.all (k: size (msb.${k} or "1G")) [ "memory" "disk" "bundleMax" ]) then
+      "pot.lib.mkRoot: msb.memory, msb.disk and msb.bundleMax are sizes such as \"4G\" (a number, then K, M, G or T)"
+    else if !(builtins.isString (msb.maxDuration or "12h") && builtins.match "[1-9][0-9]*[smh]" (msb.maxDuration or "12h") != null) then
+      "pot.lib.mkRoot: msb.maxDuration is a duration such as \"12h\" (a number, then s, m or h)"
+    else null;
+  msb' = { cpus = 2; memory = "4G"; disk = "16G"; maxDuration = "12h"; bundleMax = "2G"; } // (if msb == null then { } else msb);
+  msbPkg = import ./msb.nix { inherit pkgs; };
+  # the guest's image: nothing of its own but the files a boot and a user need (fakeNss's /etc passwd, group and
+  # nsswitch.conf, as real files: the run's setup appends the caller to them, and a link into the store would name
+  # the read-only share) and empty folders; no store path, as the store comes from the share. Uncompressed: msb
+  # loads no gzip archive
+  msbImage = pkgs.dockerTools.buildImage {
+    name = "pot-msb-${name}";
+    extraCommands = ''
+      mkdir -p etc root tmp run home nix/store var/empty
+      chmod 755 . && chmod 1777 tmp && chmod 700 root
+      printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/var/empty:/bin/false\n' > etc/passwd
+      printf 'root:x:0:\nnogroup:x:65534:\n' > etc/group
+      printf 'passwd: files\ngroup: files\nhosts: files dns\n' > etc/nsswitch.conf
+      chmod 644 etc/passwd etc/group etc/nsswitch.conf
+    '';
+    compressor = "none";
+  };
+  msbConfig = pkgs.writeText "pot-msb.json" (builtins.toJSON {
+    inherit (linuxConfig) python sh shell env cacert terminfo tzdir baseClosure git;
+    msb = "${msbPkg}/bin/msb";
+    msbVersion = msbPkg.version;
+    msbClosure = closureOf "pot-msb-closure" [ msbPkg ];
+    inherit (msbPkg) guestKernel;
+    bwrap = "${pkgs.bubblewrap}/bin/bwrap";
+    image = "${msbImage}";
+    imageRef = "localhost/pot-msb-${name}:${msbImage.imageTag}";
+    # git runs on the host (staging) and in the guest (the seed's check, collect); tar on both; mount in the guest
+    tar = "${pkgs.gnutar}/bin/tar";
+    mount = "${pkgs.util-linux}/bin/mount";
+    guestClosure = closureOf "pot-msb-guest-closure" [ pkgs.gitMinimal pkgs.gnutar pkgs.util-linux ];
+    pins = "${potSrc}/pins.py";
+    msblook = "${potSrc}/msblook.py";
+    inherit (msb') cpus memory disk maxDuration bundleMax;
+  });
+  msbBackend = pkgs.writeShellScriptBin "pot-backend-msb" ''exec ${msbFor pkgs}/bin/pot-msb --config ${msbConfig} "$@"'';
+  offered = if darwin then [ "seatbelt" ] else [ "bubblewrap" ] ++ lib.optional (container != null) "container"
+    ++ lib.optional (msb != null) "msb";
   hint = lib.optionalString (container == null && !darwin) " (container = { engine = \"podman\"; } offers the container backend)";
-  badBackend = lib.optional (defaultBackend != null && !(lib.elem defaultBackend offered))
+  msbHint = lib.optionalString (msb == null && !darwin) " (msb = { } offers the msb backend)";
+  badBackend = lib.optional (defaultBackend == "msb")
+      "pot.lib.mkRoot: defaultBackend = \"msb\": the msb backend runs dispatch clones only, and the default backend runs every context: name it in a context (contexts.vm = { extends = \"dispatch\"; backend = \"msb\"; })"
+    ++ lib.optional (defaultBackend != null && defaultBackend != "msb" && !(lib.elem defaultBackend offered))
       "pot.lib.mkRoot: defaultBackend = ${builtins.toJSON defaultBackend}: the root offers ${lib.concatStringsSep ", " offered}${hint}"
     ++ lib.concatLists (lib.mapAttrsToList (n: c: let b = c.backend or "auto"; in
       lib.optional (builtins.isAttrs c && b != "auto" && !(lib.elem b offered))
-        "pot.lib.mkRoot: contexts.${n}: backend = ${builtins.toJSON b}: the root offers ${lib.concatStringsSep ", " offered}${hint}") contexts);
+        "pot.lib.mkRoot: contexts.${n}: backend = ${builtins.toJSON b}: the root offers ${lib.concatStringsSep ", " offered}${if b == "msb" then msbHint else hint}") contexts);
 
   # pot inside a run: explain and why from /run/pot/policy.json, and (v2.18.0) the wrappers' entry, which (v2.20.0)
   # asks the run's broker for a sibling; the backend stays named, as before
@@ -281,7 +348,8 @@ let
     backends = if darwin then { seatbelt = { kind = "seatbelt"; program = "${seatbelt}/bin/pot-backend-seatbelt"; }; }
       else { bubblewrap = { kind = "bwrap"; program = "${backend}/bin/pot-backend-bwrap"; }; }
         // lib.optionalAttrs (container != null) { container = { kind = "container"; program = "${containerBackend}/bin/pot-backend-container";
-          inherit (container) engine; inherit enginePath; }; };
+          inherit (container) engine; inherit enginePath; }; }
+        // lib.optionalAttrs (msb != null) { msb = { kind = "msb"; program = "${msbBackend}/bin/pot-backend-msb"; }; };
     defaultBackend = if defaultBackend != null then defaultBackend else if darwin then "seatbelt" else "bubblewrap";
   } // lib.optionalAttrs darwin {
     # the startup line names what a Seatbelt run lacks that a Linux one has (design §12.2); explain lists every lack
@@ -376,12 +444,14 @@ if badContexts != [ ] then throw "pot: mkRoot: a context may not be named like a
 else if badLimits != [ ] then throw "pot.lib.mkRoot: limits is { memoryMax; tasksMax; } and clones { keepDays; maxSize; } (not ${lib.concatStringsSep ", " badLimits})"
 else if badDefaults != [ ] then throw "pot.lib.mkRoot: ${lib.concatStringsSep "; " badDefaults}"
 else if badContainer != null then throw badContainer
+else if badMsb != null then throw badMsb
 else if badBackend != [ ] then throw (lib.concatStringsSep "; " badBackend)
 # share/pot/run-1 (v2.18.0): this pot takes `pot run`, the wrappers' entry; a wrapper looks for it beside the
 # launcher's bin/pot, and runs its command unwrapped (with one line) under an older root's pot
 else pkgs.runCommand "pot" {
   passthru = { root = manifest; inherit rootJson; backend = if darwin then seatbelt else backend;
-    containerBackend = if container != null then containerBackend else null; }
+    containerBackend = if container != null then containerBackend else null;
+    msbBackend = if msb != null then msbBackend else null; }
     // lib.optionalAttrs (!darwin) { closureImage = imageFor [ ]; export = exportFor { }; exportWith = exportFor; };
   meta = { description = "pot: run a command under the root's policy (${name})"; mainProgram = "pot"; };
 } ''

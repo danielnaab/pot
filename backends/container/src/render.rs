@@ -3600,7 +3600,7 @@ mod tests {
             "/home/u/src/main/.git".into(),
             "/home/u/src/main/.git/worktrees/notes".into(),
         ];
-        w.ro = vec![crate::launch::Pin {
+        w.ro = vec![pot_backend::launch::Pin {
             path: "/home/u/src/main/.git/config".into(),
             kind: Kind::File,
         }];
@@ -3722,7 +3722,7 @@ mod tests {
     #[test]
     fn a_pin_or_sealed_entry_that_a_bind_cant_name_is_refused() {
         let (p, mut l) = run_dir("write");
-        l.pins.as_mut().unwrap()[0].ro.push(crate::launch::Pin {
+        l.pins.as_mut().unwrap()[0].ro.push(pot_backend::launch::Pin {
             path: "/home/u/src/notes/a\nb".into(),
             kind: Kind::File,
         });

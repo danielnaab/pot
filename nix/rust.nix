@@ -1,19 +1,21 @@
-# pot's Rust code, built with crane as grove's dev kit does: the package, and checks for the build, the tests
-# (unit tests and the trycmd transcripts), clippy (pedantic, warnings denied), rustfmt and cargo-deny.
+# pot's Rust code, built with crane as grove's dev kit does: one package per backend (pot-container, pot-msb), each
+# built from the one workspace with cargo's -p, and workspace-wide checks for the build, the tests (unit tests and the
+# trycmd transcripts), clippy (pedantic, warnings denied), rustfmt and cargo-deny.
 { crane }:
 pkgs:
 let
   inherit (pkgs) lib;
   craneLib = crane.mkLib pkgs;
   root = ./..;
-  # The Cargo workspace, and what its tests read: the transcripts and their run folders, policy-1's fixtures and schema;
-  # and the seccomp profile the backend embeds
+  # The Cargo workspace, and what its tests read: the transcripts and their run folders (the container's, msb's),
+  # policy-1's fixtures and schema; and the seccomp profile the container backend embeds
   src = lib.fileset.toSource {
     inherit root;
     fileset = lib.fileset.unions [
       (craneLib.fileset.commonCargoSources root)
       ../deny.toml
       ../docs/reference/container
+      ../docs/reference/msb
       ../backends/container/seccomp
       ../contracts/fixtures/policy-1
       ../contracts/policy-1.schema.json
@@ -27,17 +29,30 @@ let
     strictDeps = true;
   };
   cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-  package = craneLib.buildPackage (commonArgs // {
-    inherit cargoArtifacts;
-    doCheck = false; # the tests run once, in checks.pot-container-test
-    meta.mainProgram = "pot-container";
-  });
+  # one member's binary (cargo -p), its pname and version its own Cargo.toml's; the tests run once, workspace-wide,
+  # in checks.pot-container-test
+  member = dir: bin: let c = craneLib.crateNameFromCargoToml { cargoToml = dir + "/Cargo.toml"; }; in
+    craneLib.buildPackage (commonArgs // {
+      inherit cargoArtifacts;
+      inherit (c) pname version;
+      cargoExtraArgs = "--locked -p ${bin}";
+      doCheck = false;
+      meta.mainProgram = bin;
+    });
+  package = member ../backends/container "pot-container";
+  # the msb backend (a microVM per run): pot-msb
+  msbPackage = member ../backends/msb "pot-msb";
 in
 {
-  inherit package;
+  inherit package msbPackage;
   checks = {
     pot-container = package;
-    pot-container-test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
+    pot-msb = msbPackage;
+    pot-container-test = craneLib.cargoTest (commonArgs // {
+      inherit cargoArtifacts;
+      # unshare: the guest's scripts are tested in a PID namespace of their own (backends/msb/src/guest.rs)
+      nativeBuildInputs = lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linux;
+    });
     pot-container-clippy = craneLib.cargoClippy (commonArgs // {
       inherit cargoArtifacts;
       cargoClippyExtraArgs = "--all-targets -- --deny warnings";

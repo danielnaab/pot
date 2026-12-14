@@ -3,7 +3,8 @@
 # directory, and workspaces whose kits come from fixture bundles (flakes that call pot.lib.pot.kitsFor
 # themselves). Sections: contracts (the contracts' schemas and fixtures), kits (kitsFor and the kits' own checks, as a
 # producer's build shows them), pot (runs, under bubblewrap; pot_seatbelt on macOS), pi (the pi kit), dispatch
-# (clone mode), sibling (wrapped kit commands and siblings), rollback (graft v2.21.0's pot reads what this pot
+# (clone mode), sibling (wrapped kit commands and siblings), msb (the msb backend: only with POT_TEST_MSB=1
+# and a /dev/kvm the caller can open, else skipped, saying so), rollback (graft v2.21.0's pot reads what this pot
 # wrote). Needs nix, git and jq; fetches nixpkgs on the first run. Runs need unprivileged user namespaces;
 # without them those parts are skipped, saying so.
 # Usage: tests/run.sh [SECTION...] (from anywhere; default: every section but rollback, in order). KEEP=1 leaves
@@ -2896,7 +2897,7 @@ backend_choice() {
   refused "backend: --backend over the context's" nm_ explain onbw --backend container agent
   expect "chooses the container backend, saying why" holds "pot (onbw): the container backend (podman, --backend container) proves nothing here"
   refused "backend: an unknown --backend" nm_ explain --backend lxc agent
-  expect "names pot's backends" holds "pot (work): --backend lxc: pot has no backend lxc (its backends: bubblewrap, container, seatbelt)"
+  expect "names pot's backends" holds "pot (work): --backend lxc: pot has no backend lxc (its backends: bubblewrap, container, msb, seatbelt)"
   expect "as usage (exit 2)" test "$(exit_of nm_ explain --backend lxc agent)" = 2
   refused "backend: a backend the root does not offer" nb_ explain --backend container agent
   expect "names what it offers, and how to offer it" holds 'pot (work): --backend container: this root does not offer the container backend (it offers bubblewrap); a root offers it with pot.lib.mkRoot'"'"'s container = { engine = "podman"; } (programs.pot.container)'
@@ -3504,7 +3505,113 @@ EOF
   cd "$work"
 }
 
-sections=(contracts kits pot pi dispatch sibling)
+# msb: the msb backend (a microVM per run, backends/msb), end to end, only with POT_TEST_MSB=1 on x86_64 Linux whose
+# /dev/kvm the caller can open read-write: a root offering it with a clone context (vm), a run that commits in the VM
+# (top and scion) and leaves a file uncommitted, the exit line, the fetch, the files pot wrote validating, a dispatch
+# whose pot is killed recovered by pot runs, pot work under it refused, pot doctor's row, and no VM left.
+sec_msb() {
+  if [ "${POT_TEST_MSB:-}" != 1 ]; then
+    echo "skip msb: POT_TEST_MSB=1 runs it (it boots microVMs under KVM)"
+    return 0
+  fi
+  if [ "$sys" != x86_64-linux ]; then
+    echo "skip msb: the msb backend is x86_64 Linux's in this release (this is $sys)"
+    return 0
+  fi
+  if ! { : 3<>/dev/kvm; } 2>/dev/null; then
+    echo "skip msb: /dev/kvm can't be opened read-write here (the msb backend needs KVM: the kvm group)"
+    return 0
+  fi
+  prov smb && release smb v1.0.0
+  local c=$work/mc && mkdir -p "$c" && git_ -C "$c" init -q && cd "$c"
+  echo "# vm" > README.md
+  by_hand smb && commit init
+  local base && base=$(git_ rev-parse HEAD)
+  local r=$work/mroot && mkdir -p "$r"
+  cat > "$r/flake.nix" <<EOF
+{
+  inputs.pot.url = "path:$pot";
+  inputs.nixpkgs.follows = "pot/nixpkgs";
+  outputs = { pot, nixpkgs, ... }: let pkgs = nixpkgs.legacyPackages.$sys;
+    common = { inherit pkgs; name = "msb"; grantsFile = "$work/mgrants/grants.json"; stateDir = "$work/mstate";
+      msb = { cpus = 1; memory = "1G"; disk = "2G"; }; }; in {
+    packages.$sys = {
+      pot = pot.lib.mkRoot (common // { contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; });
+      # a context under msb that is not a clone: refused when the root builds
+      inplace = pot.lib.mkRoot (common // { contexts.vmw = { extends = "work"; backend = "msb"; }; });
+    };
+  };
+}
+EOF
+  (cd "$r" && quiet nix flake lock)
+  ran "msb: a root offering the msb backend builds" nix build -o "$work/mr" "path:$r#packages.$sys.pot"
+  refused "msb: a root whose msb context is not a clone does not" nix build --no-link "path:$r#packages.$sys.inplace"
+  expect "it says why" holds 'contexts: vmw: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")'
+  # shellcheck disable=SC2317 # run through ran, expect and refuse
+  ml() { env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE "$work/mr/bin/pot" "$@" </dev/null; }
+  # shellcheck disable=SC2317
+  m_() { POT_QUIET=1 ml "$@"; }
+  local st=$work/mstate/runs
+
+  ran "msb: pot doctor" m_ doctor
+  expect "lists the msb backend, working" holds "msb: KVM and msb work; proves"
+  refused "msb: pot work under it" m_ --backend msb true
+  expect "is refused: clones only" holds "pot (work): the msb backend runs dispatch clones only: pot dispatch CMD, or pot --clone CMD"
+  expect "with exit 2" test "$(exit_of m_ --backend msb true)" = 2
+  expect "before any run folder" test -z "$(find "$st" -mindepth 1 -maxdepth 1 2>/dev/null)"
+
+  # a run in the VM: its own kernel, the clone at the original path, a scion commit and a top commit, a dirty file
+  local hostboot && hostboot=$(cat /proc/sys/kernel/random/boot_id)
+  # shellcheck disable=SC2016 # the run's shell expands them
+  ran "msb: a run in a VM" ml vm sh -c 'echo "kernel=$(uname -r)"; echo "boot=$(cat /proc/sys/kernel/random/boot_id)"; pwd
+    g() { git -c user.name=t -c user.email=t@e -c commit.gpgsign=false "$@"; }
+    g -C scions/smb commit -q --allow-empty -m "vm: scion" && echo new > made.txt && git add -A && g commit -qm "vm: made"
+    echo dirty >> README.md; git log -1 --format=%s'
+  expect "in the guest's kernel" has "kernel=6.12.118"
+  refuse "with a boot of its own" has "boot=$hostboot"
+  expect "at the original path" has "$c"
+  expect "the commit is made in the VM" has "vm: made"
+  local rid && rid=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
+  expect "the exit line: the commits, and the uncommitted file gone with the VM" \
+    holdsj "pot: run $rid · 1 commit on main, 1 in scions/smb · 1 uncommitted (discarded with the VM): pot review $rid, then pot review $rid --fetch"
+  expect "nothing in the source tree" test ! -e made.txt
+  expect "the host clone is the seed, unchanged" test "$(git_ -C "$st/$rid/clone" rev-parse HEAD)" = "$base"
+  expect "staged at the run's end" test -d "$st/$rid/staging/top.git"
+  expect "its collect says the guest's kernel" jq -e '.kernel == "6.12.118" and .bootIdDiffers' "$st/$rid/msb/look/collect.json"
+  ran "msb: pot runs ID --json" m_ runs "$rid" --json
+  expect "review, one commit, one uncommitted" test "$(jq -r '"\(.state) \(.clone.commits) \(.clone.uncommitted)"' <<<"$out")" = "review 1 1"
+  ran "msb: pot runs ID" m_ runs "$rid"
+  expect "says the uncommitted file is gone" holds "1 uncommitted (discarded with the VM)"
+  ran "msb: pot review --fetch" m_ review "$rid" --fetch
+  expect "fetches the commit" test "$(git_ log -1 --format=%s "refs/remotes/pot-$rid/main")" = "vm: made"
+
+  # a detached dispatch whose pot is killed with its process group (SIGKILL), once its command has committed: the
+  # next pot runs recovers it (the VM's commits collected and staged)
+  ran "msb: a detached run to kill" m_ vm --detach sh -c 'git -c user.name=t -c user.email=t@e commit -q --allow-empty -m crash && echo committed && sleep 300'
+  local kid=$out pgid i
+  for i in $(seq 1 120); do grep -qx committed "$st/$kid/output.log" 2>/dev/null && break; sleep 0.5; done
+  expect "it committed" grep -qx committed "$st/$kid/output.log"
+  pgid=$(jq -r 'select(.ev == "start") | .pid' "$st/$kid/log.jsonl")
+  kill -9 -- "-$pgid" 2>/dev/null || true
+  for i in $(seq 1 50); do ! kill -0 "$pgid" 2>/dev/null && break; sleep 0.1; done
+  ran "msb: pot runs ID after the kill" m_ runs "$kid" --json
+  expect "recovered: review, its commit staged" test "$(jq -r '"\(.state) \(.clone.commits)"' <<<"$out")" = "review 1"
+  ran "msb: its discard" m_ review "$kid" --discard
+  expect "removes its msb folder" test ! -e "$st/$kid/msb"
+
+  expect "msb: every policy.json validates" policies_valid "$work/mstate"
+  expect "msb: every launch.json validates" launches_valid "$work/mstate"
+  expect "msb: runs/2, every log line and record validates" runs_valid "$work/mstate" m_
+  # no VM of these runs is left: no process names either run's sandbox (pot-RID-…)
+  local n left=""
+  for n in "$rid" "$kid"; do
+    left+=$(pgrep -af -- "pot-$n-" || true)
+  done
+  expect "msb: no VM of these runs is left" test -z "$left"
+  cd "$work"
+}
+
+sections=(contracts kits pot pi dispatch sibling msb)
 [ $# -eq 0 ] || sections=("$@")
 for s in "${sections[@]}"; do
   echo "== $s"

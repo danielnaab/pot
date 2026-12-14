@@ -337,14 +337,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "pot-backend"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+]
+
+[[package]]
 name = "pot-container"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "pot-backend",
  "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "signal-hook",
+ "trycmd",
+]
+
+[[package]]
+name = "pot-msb"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "pot-backend",
+ "rustix",
+ "serde",
+ "serde_json",
  "signal-hook",
  "trycmd",
 ]

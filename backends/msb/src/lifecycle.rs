@@ -1,0 +1,189 @@
+//! The pure parts of `run`, `after` and `cleanup`: the VM's name, the after event, what the collect wrote, and what
+//! cleanup may remove. main.rs starts the processes.
+
+use std::collections::BTreeMap;
+
+use pot_backend::launch::Launch;
+use serde::{Deserialize, Serialize};
+
+/// The VM's name: `pot-<run>-<8 hex>`, the hex random, so no two runs' VMs share one even across pot states.
+pub fn vm_name(run: &str, random: [u8; 4]) -> String {
+    format!("pot-{run}-{}", random.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// A name [`vm_name`] made (what `cleanup` reads back from `msb/name` before it hands it to msb).
+pub fn is_vm_name(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("pot-") else {
+        return false;
+    };
+    let Some((run, hex)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    let hexes = |x: &str| x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (run == "explain" || (run.len() == 4 && hexes(run))) && hex.len() == 8 && hexes(hex)
+}
+
+/// `msb/look/collect.json`: what the collect found (core's msblook reads it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Collect {
+    /// The guest's kernel release, as the run saw it.
+    pub kernel: Option<String>,
+    /// The guest's boot id was not the host's: the command ran under another kernel.
+    pub boot_id_differs: Option<bool>,
+    /// Each file of `msb/look/` by name (`status.txt`, `gits.z`, `top.bundle`, `scion-KEY.bundle`): `ok`, `none` (no
+    /// commits past the base: no bundle), `over cap (N bytes)` or `failed: …`.
+    pub items: BTreeMap<String, String>,
+    /// How the VM was: `collected` (the collect ran), `gone: …` (it could not be reached), `not started`.
+    pub vm: String,
+}
+
+impl Collect {
+    /// Every item collected (ok or none): `msb/look/collected`, and the VM's disk may go.
+    pub fn complete(&self) -> bool {
+        self.vm == "collected" && self.items.values().all(|v| v == "ok" || v == "none")
+    }
+}
+
+/// What `cleanup` may remove of the VM. Its disk holds commits only a collect can take out, so the VM goes only once
+/// every item was collected, or when the command never started (nothing of the run's is in it).
+pub fn may_remove_vm(collected: bool, started: bool) -> bool {
+    collected || !started
+}
+
+/// The bundles go only once core's msblook staged them all (`msb/look/staged`): until then they are the commits.
+pub fn may_remove_bundles(staged: bool) -> bool {
+    staged
+}
+
+/// The `after` event for a clone: bwrap's, with the host's look (core's msblook.py) giving the clone's fields. No
+/// network, so no denials; nothing sealed in a clone.
+pub fn after_event(l: &Launch, looked: serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut ev = serde_json::json!({ "ev": "after", "by": "host", "commits": [], "unsigned": 0, "touches_host_run": [],
+        "repo_kit_change": [], "root_repo_change": false, "new_git_metadata": [], "denials": [],
+        "loopback": [], "agent_config": [], "signs": l.host_signs, "sealed_left": [] });
+    let serde_json::Value::Object(m) = looked else {
+        return Err("the host's look printed no event".into());
+    };
+    for (k, v) in m.into_iter().filter(|(k, _)| CLONE_LOOKED.contains(&k.as_str())) {
+        ev[k] = v;
+    }
+    Ok(ev)
+}
+
+/// What the host's look at a clone reports (bwrap's `clone_after`'s keys): the container's list.
+const CLONE_LOOKED: &[&str] = &[
+    "commits",
+    "unsigned",
+    "base",
+    "refs",
+    "refCommits",
+    "scions",
+    "gitlinks",
+    "root_attention",
+    "touches_host_run",
+    "agent_config",
+    "repo_kit_change",
+    "root_repo_change",
+    "new_git_metadata",
+    "uncommitted",
+    "size",
+    "fetch_failed",
+];
+
+/// `msb` says this, exit 1, of a name it does not have: a stop or a removal of it is done.
+pub fn not_found(stderr: &str) -> bool {
+    stderr.contains("sandbox not found")
+}
+
+/// A process of this run's VM: its program is msb's own file and its arguments are `machine … --name NAME …`.
+pub fn is_machine(cmdline: &[u8], name: &str) -> bool {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    args.get(1) == Some(&&b"machine"[..])
+        && args
+            .windows(2)
+            .any(|w| w[0] == b"--name" && w[1] == name.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_random_and_read_back_strictly() {
+        let n = vm_name("7446", [0xde, 0xad, 0x00, 0x1f]);
+        assert_eq!(n, "pot-7446-dead001f");
+        assert!(is_vm_name(&n));
+        for bad in [
+            "pot-7446-dead001",
+            "pot-7446-DEAD001f",
+            "x-7446-dead001f",
+            "pot-74467-dead001f",
+            "pot-7446-dead001f\n",
+            "pot--dead001f",
+            "--name",
+        ] {
+            assert!(!is_vm_name(bad), "{bad}");
+        }
+    }
+
+    /// The cleanup's table: the VM goes once collected, or when nothing started; the bundles once staged.
+    #[test]
+    fn what_cleanup_may_remove() {
+        assert!(may_remove_vm(true, true));
+        assert!(may_remove_vm(false, false));
+        assert!(!may_remove_vm(false, true));
+        assert!(may_remove_vm(true, false));
+        assert!(may_remove_bundles(true));
+        assert!(!may_remove_bundles(false));
+    }
+
+    #[test]
+    fn complete_only_when_every_item_came_back() {
+        let mut c = Collect {
+            vm: "collected".into(),
+            ..Collect::default()
+        };
+        c.items.insert("top.bundle".into(), "ok".into());
+        c.items.insert("scion-a.bundle".into(), "none".into());
+        assert!(c.complete());
+        c.items.insert("status.txt".into(), "over cap (5 bytes)".into());
+        assert!(!c.complete());
+        c.items.remove("status.txt");
+        c.vm = "gone: crashed".into();
+        assert!(!c.complete());
+        let j = serde_json::to_value(&c).unwrap();
+        assert_eq!(j["bootIdDiffers"], serde_json::Value::Null);
+        assert_eq!(j["items"]["top.bundle"], "ok");
+    }
+
+    /// Only the clone fields of the look reach the event, over bwrap's defaults.
+    #[test]
+    fn the_after_event_takes_only_the_clones_fields() {
+        let l: Launch = serde_json::from_value(serde_json::json!({ "argv": ["x"], "cwd": "/", "home": "/h",
+            "user": "u", "group": "g", "uid": 1, "gid": 1, "hostSigns": true }))
+        .unwrap();
+        let ev = after_event(
+            &l,
+            serde_json::json!({ "commits": ["abc"], "uncommitted": 2, "ev": "forged", "denials": ["x"] }),
+        )
+        .unwrap();
+        assert_eq!(ev["ev"], "after");
+        assert_eq!(ev["commits"], serde_json::json!(["abc"]));
+        assert_eq!(ev["uncommitted"], 2);
+        assert_eq!(ev["denials"], serde_json::json!([]));
+        assert_eq!(ev["signs"], true);
+        assert!(after_event(&l, serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn machines_by_name() {
+        assert!(is_machine(
+            b"/s/bin/msb\0machine\0--name\0pot-7446-dead001f\0--sandbox-id\01\0",
+            "pot-7446-dead001f"
+        ));
+        assert!(!is_machine(b"/s/bin/msb\0machine\0--name\0pot-7446-dead001e\0", "pot-7446-dead001f"));
+        assert!(!is_machine(b"/s/bin/msb\0exec\0--name\0pot-7446-dead001f\0", "pot-7446-dead001f"));
+        assert!(not_found("error: sandbox not found: pot-7446-dead001f\n"));
+    }
+}

@@ -211,12 +211,13 @@ def writable_tree(top):
 
 
 def remove_clone(state, rundir):
-    """clone/ and staging/ of one run, only under pot's own runs folder; links inside are removed, never followed."""
+    """clone/ and staging/ of one run, and msb/ (the msb backend's: its VM's state and what came back from it), only
+    under pot's own runs folder; links inside are removed, never followed."""
     runs = os.path.join(os.path.realpath(state), "runs") + "/"
     rd = os.path.realpath(rundir)
     if not rd.startswith(runs) or os.path.dirname(rd) + "/" != runs:
         raise CloneError(f"refusing to remove {rundir}: not a run folder of pot's state")
-    for d in ("clone", "staging"):
+    for d in ("clone", "staging", "msb"):
         p = os.path.join(rd, d)
         if os.path.islink(p):
             os.unlink(p)

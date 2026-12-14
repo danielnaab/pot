@@ -1,0 +1,1482 @@
+//! pot-msb: pot's microVM backend (policy.json/1, "For backend authors"), on microsandbox's `msb`.
+//!
+//! `pot-msb [--config CONFIG] probe|prepare|run|after|cleanup RUNDIR [--print]`
+//!
+//! This slice: dispatch clones only, offline, no bindings. The clone goes into the VM over `msb exec`'s stdin (a tar)
+//! and its commits come back over its stdout (bundles), so the VM sees no host folder but the store paths it is
+//! given. See docs/reference/msb.md.
+
+mod capped;
+mod config;
+mod confine;
+mod guest;
+mod lifecycle;
+mod plan;
+mod probe;
+
+use std::fmt::Write as _;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use pot_backend::files::{dir_new, is_own_file, is_real_dir, read_own, remove_tree, write_new};
+use pot_backend::launch::{Kind, Launch, WsPins};
+use pot_backend::policy::{self, Policy, Refusal};
+use pot_backend::visible;
+
+use capped::{Input, Outcome, Sink};
+use config::Config;
+use confine::{Confine, Shape};
+use lifecycle::Collect;
+use plan::Plan;
+
+/// This backend's name in `backend.name`.
+pub const BACKEND: &str = "msb";
+
+#[derive(Parser)]
+#[command(
+    name = "pot-msb",
+    version,
+    about = "pot's microVM backend: a dispatch clone's policy.json carried out in a microsandbox (msb) VM"
+)]
+struct Cli {
+    /// The backend's configuration (JSON): the pinned msb, the guest's image, the store paths and the VM's limits
+    #[arg(long, global = true, value_name = "CONFIG")]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    verb: Verb,
+}
+
+#[derive(Subcommand)]
+enum Verb {
+    /// Print the guarantees this host proves: { "guarantees": [...] }, or an error beside none
+    Probe { rundir: PathBuf },
+    /// Check the run's policy.json and launch.json and place the run's files (msb/); --print shows the plan instead
+    Prepare {
+        rundir: PathBuf,
+        /// Print the msb commands and the guest's scripts for this run, and write nothing (pot explain --backend-command)
+        #[arg(long)]
+        print: bool,
+    },
+    /// Boot the run's VM, seed the clone, run the command, collect its commits; exit with the command's status
+    Run { rundir: PathBuf },
+    /// Print the run's after event (core's msblook stages the collected commits)
+    After { rundir: PathBuf },
+    /// Remove the run's VM and what prepare placed; name what could not be removed
+    Cleanup { rundir: PathBuf },
+}
+
+/// The command's status as a shell, bwrap's `run` and pot record it: its exit code, or 128 + the signal.
+pub fn exit_code(s: std::process::ExitStatus) -> u8 {
+    use std::os::unix::process::ExitStatusExt as _;
+    match (s.code(), s.signal()) {
+        (Some(c), _) => u8::try_from(c & 0xff).unwrap_or(u8::MAX),
+        (None, Some(sig)) => u8::try_from(128 + (sig & 0x7f)).unwrap_or(u8::MAX),
+        (None, None) => u8::MAX,
+    }
+}
+
+/// A new private folder (0700) in the temporary directory, which did not exist: never one another user placed.
+pub fn private_dir(what: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let dir = std::env::temp_dir().join(format!("pot-msb-{what}-{}-{nanos}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|err| format!("{}: {err}", dir.display()))?;
+    Ok(dir)
+}
+
+/// A word as a POSIX shell reads it back.
+fn quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn words(a: &[String]) -> String {
+    a.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The run folder's files
+
+/// `RUNDIR/msb/`, and what is in it (design §8's layout).
+struct Files {
+    rundir: PathBuf,
+    dir: PathBuf,
+}
+
+impl Files {
+    fn new(rundir: &Path) -> Self {
+        Files {
+            rundir: rundir.to_path_buf(),
+            dir: rundir.join("msb"),
+        }
+    }
+    fn at(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+    fn look(&self, name: &str) -> PathBuf {
+        self.dir.join("look").join(name)
+    }
+    fn has(&self, name: &str) -> bool {
+        is_own_file(&self.at(name))
+    }
+    fn mark(&self, name: &str) -> Result<(), String> {
+        write_new(&self.at(name), b"", 0o600).map_err(|e| e.to_string())
+    }
+    fn name(&self) -> Option<String> {
+        let n = String::from_utf8(read_own(&self.at("name")).ok()?).ok()?;
+        let n = n.trim().to_string();
+        lifecycle::is_vm_name(&n).then_some(n)
+    }
+    fn plan(&self) -> Result<Plan, String> {
+        read_own(&self.at("plan.json"))
+            .map_err(|e| format!("{e} (run prepare first)"))
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("msb/plan.json: {e}")))
+    }
+    fn collect(&self) -> Option<Collect> {
+        serde_json::from_slice(&read_own(&self.look("collect.json")).ok()?).ok()
+    }
+}
+
+/// The run's lock (`msb/run.lock`, flock): `run` holds it for its whole life, `after` and `cleanup` wait for it.
+struct Lock(#[allow(dead_code)] fs::File);
+
+impl Lock {
+    /// Take it, waiting up to WAIT; the pid of the run that holds it otherwise.
+    fn take(f: &Files, wait: Duration) -> Result<Lock, String> {
+        use std::io::{Read as _, Seek as _, Write as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let path = f.at("run.lock");
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let start = Instant::now();
+        loop {
+            match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(_) if start.elapsed() < wait => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => {
+                    let mut pid = String::new();
+                    let _ = file.read_to_string(&mut pid);
+                    return Err(format!(
+                        "the msb backend's run is still running (pid {})",
+                        pid.trim()
+                    ));
+                }
+            }
+        }
+        let _ = file.set_len(0);
+        let _ = file.rewind();
+        let _ = write!(file, "{}", std::process::id());
+        Ok(Lock(file))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// prepare
+
+fn load(rundir: &Path) -> Result<(Policy, Launch), Refusal> {
+    let read = |n: &str| {
+        read_own(&rundir.join(n))
+            .map_err(|e| Refusal::new("run", format!("can't read {e}")))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let p = policy::parse(&read("policy.json")?)?;
+    policy::check_backend(&p, BACKEND)?;
+    let l: Launch = serde_json::from_str(&read("launch.json")?)
+        .map_err(|e| e.to_string())
+        .and_then(policy::decode)
+        .map_err(|e| Refusal::new(&p.context, format!("launch.json: {e}")))?;
+    Ok((p, l))
+}
+
+/// The context's name, for a refusal before or without a valid policy.
+fn context_of(rundir: &Path) -> String {
+    fs::read_to_string(rundir.join("policy.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("context").and_then(|c| c.as_str()).map(String::from))
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "run".into())
+}
+
+fn paths(cfg: &Config) -> Result<plan::Paths, String> {
+    let get = |v: &Option<String>, k: &str| {
+        v.clone()
+            .ok_or_else(|| format!("the backend's --config has no {k}"))
+    };
+    Ok(plan::Paths {
+        sh: get(&cfg.sh, "sh")?,
+        shell: get(&cfg.shell, "shell")?,
+        env: get(&cfg.env, "env")?,
+        cacert: get(&cfg.cacert, "cacert")?,
+        terminfo: get(&cfg.terminfo, "terminfo")?,
+        tzdir: get(&cfg.tzdir, "tzdir")?,
+        git: get(&cfg.git, "git")?,
+        tar: get(&cfg.tar, "tar")?,
+        mount: get(&cfg.mount, "mount")?,
+    })
+}
+
+fn make_plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refusal> {
+    let (p, l) = load(rundir)?;
+    let refuse = |m: String| Refusal::new(&p.context, m);
+    let paths = paths(cfg).map_err(refuse)?;
+    let lines = |f: &Option<String>, what: &str| match f {
+        Some(f) => config::closure_lines(f, what),
+        None => Err(format!("the backend's --config names no {what}Closure")),
+    };
+    let base = lines(&cfg.base_closure, "base").map_err(refuse)?;
+    let guest = lines(&cfg.guest_closure, "guest").map_err(refuse)?;
+    let abs = fs::canonicalize(rundir).map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
+    let limits = cfg.limits().map_err(refuse)?;
+    let plan = plan::plan(&plan::Inputs {
+        policy: &p,
+        launch: &l,
+        paths: &paths,
+        base_closure: &base,
+        guest_closure: &guest,
+        rundir: &abs.to_string_lossy(),
+        limits,
+    })
+    .map_err(|gaps| refuse(format!("the msb backend does not carry out yet: {}", gaps.join("; "))))?;
+    Ok((p, l, plan))
+}
+
+/// The host's look by pot's own code: `python -I -S SCRIPT VERB GIT RUNDIR` (`pins.py clone|before`) or `python -I -S
+/// MSBLOOK GIT RUNDIR`, in the look's environment (X4), stdin null; its stdout, JSON.
+fn look(cfg: &Config, script: &str, verb: Option<&str>, rundir: &Path) -> Result<serde_json::Value, String> {
+    let (Some(python), Some(git)) = (&cfg.python, &cfg.git) else {
+        return Err(format!("the backend's --config names no {}", probe::CLONE_TOOLS));
+    };
+    let mut cmd = Command::new(python);
+    cmd.env_clear();
+    for k in LOOK_KEEP {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    cmd.args(["-I", "-S", script]);
+    if let Some(v) = verb {
+        cmd.arg(v);
+    }
+    let out = cmd
+        .arg(git)
+        .arg(rundir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run {python}: {e}"))?;
+    let what = verb.unwrap_or("after");
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "the host's look ({what}) failed: {}",
+            visible(why.lines().last().unwrap_or("no message"))
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("the host's look ({what}): {e}"))
+}
+
+/// The caller's variables the host's look keeps (X4, the container's).
+const LOOK_KEEP: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "GNUPGHOME",
+];
+
+/// The clone's pins (pins.py clone: bwrap's `Pins` over the host clone, nothing placed), each mapped onto the
+/// workspace's path where the guest has the clone: the placeholders first, then the writable folders, then the
+/// read-only paths.
+fn guest_pins(plan: &Plan, cps: &[WsPins]) -> Result<Vec<guest::Pin>, String> {
+    let mut out = vec![];
+    let map = |p: &str| {
+        plan.in_guest(p)
+            .ok_or_else(|| format!("pins.py clone named {p}, outside the clone"))
+    };
+    for w in cps {
+        if let Some(r) = &w.refused {
+            return Err(r.message.clone());
+        }
+        for ph in &w.placeholders {
+            out.push(guest::Pin::Placeholder {
+                path: map(&ph.path)?,
+                folder: ph.kind == Kind::Folder,
+                text: ph.text.clone().unwrap_or_default(),
+            });
+        }
+        for d in &w.dirs {
+            out.push(guest::Pin::Dir { path: map(d)? });
+        }
+        for r in &w.ro {
+            out.push(guest::Pin::Ro { path: map(&r.path)? });
+        }
+    }
+    Ok(out)
+}
+
+/// A tree's size as bwrap's `tree_size` counts it: each file's blocks, never through a link.
+fn tree_size(p: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(m) = p.symlink_metadata() else {
+        return 0;
+    };
+    if !m.is_dir() {
+        return m.blocks() * 512;
+    }
+    fs::read_dir(p)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| tree_size(&e.path()))
+        .sum()
+}
+
+/// What `run` hands msb to make the VM (after `msb`): its name and label, the limits, no network, the guest's store.
+fn create_args(plan: &Plan, name: &str, image_ref: &str) -> Vec<String> {
+    let l = plan.limits;
+    [
+        "create",
+        "-q",
+        "--pull",
+        "never",
+        "--no-net",
+        "--name",
+        name,
+        "--label",
+        &format!("pot-run={}", plan.run),
+        "-c",
+        &l.cpus.to_string(),
+        "-m",
+        &config::mib(l.memory),
+        "--root-disk",
+        &config::mib(l.disk),
+        "--max-duration",
+        &format!("{}s", l.max_duration + config::BACKSTOP_SECS),
+        "-v",
+        &format!("{}:/nix/store:ro", confine::STORE),
+        image_ref,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn random4() -> Result<[u8; 4], String> {
+    use std::io::Read as _;
+    let mut b = [0u8; 4];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| format!("/dev/urandom: {e}"))?;
+    Ok(b)
+}
+
+#[allow(clippy::too_many_lines)] // what prepare checks and places, in order
+fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
+    let (p, l, mut plan) = make_plan(cfg, rundir)?;
+    let refuse = |m: String| Refusal::new(&p.context, m);
+    let image_ref = cfg
+        .image_ref
+        .clone()
+        .ok_or_else(|| refuse("the backend's --config names no imageRef".into()))?;
+    if print {
+        let c = Confine::new(cfg).map_err(refuse)?;
+        print!("{}", print_plan(&plan, &c, cfg, &image_ref));
+        return Ok(());
+    }
+    let image = cfg.image.clone().ok_or_else(|| refuse("the backend's --config names no image".into()))?;
+    if !Path::new(&image).is_file() {
+        return Err(refuse(format!("the guest's image {image} is not a file")));
+    }
+    if !probe::clone_tools(cfg) {
+        return Err(refuse(format!(
+            "the backend's --config names no {}: clone mode, this slice's only mode",
+            probe::CLONE_TOOLS
+        )));
+    }
+    if rustix::process::geteuid().as_raw() != l.uid {
+        return Err(refuse(format!("launch.json's uid {} is not this process's", l.uid)));
+    }
+    let f = Files::new(rundir);
+    if !is_real_dir(Path::new(&plan.clone)) {
+        return Err(refuse(format!("the clone {} is not a folder (a link, or missing)", plan.clone)));
+    }
+    if f.has("created") || is_real_dir(&f.at("home")) {
+        return Err(refuse(
+            "this run's VM was made already: run cleanup, then prepare again".into(),
+        ));
+    }
+    let size = tree_size(Path::new(&plan.clone));
+    if size > plan.limits.disk {
+        return Err(refuse(format!(
+            "the msb backend does not carry out yet: the clone ({}) does not fit the VM's disk (msb.disk = {})",
+            config::human(size),
+            cfg.disk.as_deref().unwrap_or("16G")
+        )));
+    }
+    let pins_py = cfg.pins.clone().unwrap_or_default();
+    let v = look(cfg, &pins_py, Some("clone"), rundir).map_err(refuse)?;
+    let cps: Vec<WsPins> =
+        serde_json::from_value(v["clones"].clone()).map_err(|e| refuse(format!("pins.py clone: {e}")))?;
+    let mut pins = guest_pins(&plan, &cps).map_err(refuse)?;
+    pins.append(&mut plan.pins);
+    plan.pins = pins;
+    let place = || -> std::io::Result<()> {
+        dir_new(&f.dir)?;
+        fs::set_permissions(&f.dir, fs::Permissions::from_mode(0o700))?;
+        for stale in ["started", "collected"] {
+            let _ = fs::remove_file(f.at(stale));
+        }
+        remove_tree(&f.dir.join("look"))?;
+        let name = lifecycle::vm_name(&plan.run, random4().map_err(std::io::Error::other)?);
+        write_new(&f.at("name"), format!("{name}\n").as_bytes(), 0o600)?;
+        let mut argv = Vec::new();
+        for a in create_args(&plan, &name, &image_ref) {
+            argv.extend_from_slice(a.as_bytes());
+            argv.push(0);
+        }
+        write_new(&f.at("create.argv"), &argv, 0o600)?;
+        let text = serde_json::to_string(&plan).map_err(std::io::Error::other)?;
+        write_new(&f.at("plan.json"), format!("{text}\n").as_bytes(), 0o600)
+    };
+    place().map_err(|e| refuse(format!("can't place the run's files: {e}")))?;
+    // the look before the run (before.json, which core's msblook reads), and the start notes
+    let before = look(cfg, &pins_py, Some("before"), rundir).map_err(refuse)?;
+    let mut notes: Vec<String> = before["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str().map(String::from))
+        .collect();
+    if p.children.values().any(|c| c.how.as_deref() == Some("sibling")) {
+        notes.push("the msb backend starts no siblings yet: a sibling's command fails in this run (exit 126)".into());
+    }
+    if !notes.is_empty() {
+        // a backend built apart adds only notes to launch.json (launch.json/1)
+        let path = rundir.join("launch.json");
+        let mut lj: serde_json::Value = read_own(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| format!("launch.json: {e}")))
+            .map_err(refuse)?;
+        let mut all: Vec<serde_json::Value> = lj["notes"].as_array().cloned().unwrap_or_default();
+        all.extend(notes.into_iter().map(serde_json::Value::from));
+        lj["notes"] = all.into();
+        write_new(&path, format!("{lj}\n").as_bytes(), 0o644).map_err(|e| refuse(e.to_string()))?;
+    }
+    let _ = l;
+    Ok(())
+}
+
+/// `prepare --print`: the msb commands, each confined, and the guest's scripts. Nothing is read of the host but the
+/// config's closure files; the clone's pins are pins.py's, at prepare.
+fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String {
+    let mut out = String::from(
+        "# the msb backend's commands for this run (pot explain --backend-command); NAME is pot-RUN and 8 random hex digits\n",
+    );
+    let shown = Confine {
+        closure: vec![],
+        ..c.clone()
+    };
+    let bw = shown.argv(Some(Path::new("RUNDIR/msb/home")), &Shape::Plain, &[]);
+    let _ = writeln!(
+        out,
+        "# each msb runs confined, with umask 077, as: {}",
+        words(&bw).replace("RUNDIR", "$RUNDIR")
+    );
+    let _ = writeln!(
+        out,
+        "# and --ro-bind P P for each of {} store paths (msb's closure); load adds --ro-bind IMAGE {}; create and \
+         start add --perms 0755 --dir {} and --ro-bind P {}/NAME for each of {} store paths (the guest's /nix/store) \
+         and no --die-with-parent; exec adds --new-session unless it runs with -t",
+        c.closure.len(),
+        confine::IMAGE,
+        confine::STORE,
+        confine::STORE,
+        plan.store.len()
+    );
+    let image = cfg.image.clone().unwrap_or_default();
+    let _ = writeln!(out, "msb load -i {} -t {}   # {}", confine::IMAGE, quote(image_ref), quote(&image));
+    let _ = writeln!(out, "msb {}", words(&create_args(plan, "NAME", image_ref)));
+    let shell = &plan.shell;
+    let p = &plan.tools_path;
+    let paths = paths(cfg).unwrap_or_else(|_| plan::Paths {
+        sh: String::new(),
+        shell: String::new(),
+        env: String::new(),
+        cacert: String::new(),
+        terminfo: String::new(),
+        tzdir: String::new(),
+        git: String::new(),
+        tar: String::new(),
+        mount: String::new(),
+    });
+    let ug = format!("{}:{}", plan.uid, plan.gid);
+    let exec = |user: &str, script: &str, args: &[String]| {
+        format!(
+            "msb exec --no-tty -u {user} NAME -- {} -c \"${script}\" pot-msb {}",
+            quote(shell),
+            words(args)
+        )
+    };
+    let mut setup = vec![
+        p.clone(),
+        plan.uid.to_string(),
+        plan.gid.to_string(),
+        plan.user.clone(),
+        plan.group.clone(),
+        plan.home.clone(),
+        plan.shell.clone(),
+        paths.cacert.clone(),
+        paths.sh.clone(),
+        paths.env.clone(),
+    ];
+    setup.push(plan.workspace.clone());
+    let _ = writeln!(out, "{}   # the host checks its kernel and boot id", exec("0:0", "SETUP", &setup));
+    let _ = writeln!(
+        out,
+        "{} < policy.json",
+        exec(
+            "0:0",
+            "POLICY",
+            &[
+                p.clone(),
+                plan.home.clone(),
+                plan.uid.to_string(),
+                plan.gid.to_string(),
+                plan.pot_bin.clone().unwrap_or_default(),
+                "(the hidden items)".into()
+            ]
+        )
+    );
+    let _ = writeln!(
+        out,
+        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system -cf - . | msb exec --no-tty -u {ug} NAME -- {} -C {} -xf -",
+        quote(&paths.tar),
+        quote(&plan.clone),
+        quote(&paths.tar),
+        quote(&plan.workspace)
+    );
+    let _ = writeln!(
+        out,
+        "{}   # must be {}",
+        exec(&ug, "HEAD", &[p.clone(), plan.workspace.clone()]),
+        plan.base
+    );
+    let _ = writeln!(
+        out,
+        "{} < (the clone's pins: pins.py clone, at prepare; then {} fixed files in the home)",
+        exec("0:0", "PINS", &[p.clone(), plan.uid.to_string(), plan.gid.to_string(), plan.home.clone()]),
+        plan.pins.len()
+    );
+    let _ = writeln!(
+        out,
+        "{} < (the run's variables, NUL-separated: {})",
+        exec(&ug, "ENV", std::slice::from_ref(p)),
+        plan.names().join(" ")
+    );
+    let mut entry = vec![guest::ENV_FILE.to_string(), plan.names().len().to_string()];
+    entry.extend(plan.names());
+    entry.extend(plan.last_hop(&paths.env));
+    let _ = writeln!(
+        out,
+        "msb exec [-t, when stdin is a terminal, else --no-tty] -u {ug} NAME -- {} -c \"$ENTRY\" pot-msb {}",
+        quote(shell),
+        words(&entry)
+    );
+    let _ = writeln!(
+        out,
+        "{}   # 10 with SIGTERM, SIGHUP or past maxDuration",
+        exec(&ug, "KILL", &[p.clone(), "2".into()])
+    );
+    let _ = writeln!(out, "{} > msb/look/status.txt", exec(&ug, "STATUS", &[p.clone(), plan.workspace.clone()]));
+    let _ = writeln!(out, "{} > msb/look/gits.z", exec(&ug, "GITS", &[p.clone(), plan.workspace.clone()]));
+    let _ = writeln!(
+        out,
+        "{} > msb/look/top.bundle",
+        exec(&ug, "BUNDLE", &[p.clone(), format!("{}/.git", plan.workspace), plan.base.clone()])
+    );
+    for s in &plan.scions {
+        let _ = writeln!(
+            out,
+            "{} > msb/look/scion-{}.bundle",
+            exec(
+                &ug,
+                "BUNDLE",
+                &[p.clone(), format!("{}/.git/modules/{}", plan.workspace, s.name), s.commit.clone()]
+            ),
+            s.key
+        );
+    }
+    let _ = writeln!(out, "msb stop NAME; msb rm -f NAME   # rm once every item is collected");
+    out.push_str("# the guest's scripts\n");
+    for (name, s) in guest::ALL {
+        let var = name.split(' ').next().unwrap_or_default().to_uppercase();
+        let _ = writeln!(out, "{var}={}   # {name}", quote(s));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The VM
+
+/// The run's VM, through its confined msb.
+struct Vm {
+    confine: Confine,
+    home: PathBuf,
+    name: String,
+    plan: Plan,
+    shell: String,
+}
+
+/// How long the steps around the command may take: msb's own commands, the scripts, and each collected item (stage's
+/// timeout, bwrap.py's).
+const MSB_WAIT: Duration = Duration::from_secs(120);
+const ITEM_WAIT: Duration = Duration::from_secs(600);
+/// How much a small output may be (msb's messages, the facts, a HEAD).
+const SMALL: u64 = 1 << 20;
+
+impl Vm {
+    fn command(&self, shape: &Shape, args: &[String]) -> Command {
+        let argv = self.confine.argv(Some(&self.home), shape, args);
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..]).env_clear();
+        c
+    }
+
+    /// `msb ARGS` (shape SHAPE), its output in memory; `Err` with msb's word when it fails.
+    fn msb(&self, shape: &Shape, args: &[String]) -> Result<String, String> {
+        let mut out = Vec::new();
+        match capped::run(&mut self.command(shape, args), Input::Null, Sink::Memory(&mut out), SMALL, MSB_WAIT) {
+            Outcome::Done { code: 0, .. } => Ok(String::from_utf8_lossy(&out).into_owned()),
+            o => Err(o.why()),
+        }
+    }
+
+    /// One of the guest's scripts as USER (`UID:GID`), through `msb exec`: stdout into SINK.
+    fn script(
+        &self,
+        user: &str,
+        script: &str,
+        args: &[String],
+        stdin: Input,
+        sink: Sink,
+        cap: u64,
+        wait: Duration,
+    ) -> Outcome {
+        let mut a: Vec<String> = ["exec", "--no-tty", "-u", user, &self.name, "--", &self.shell, "-c", script, "pot-msb"]
+            .map(String::from)
+            .to_vec();
+        a.extend(args.iter().cloned());
+        capped::run(&mut self.command(&Shape::Exec { tty: false }, &a), stdin, sink, cap, wait)
+    }
+
+    fn user(&self) -> String {
+        format!("{}:{}", self.plan.uid, self.plan.gid)
+    }
+
+    /// A script that must succeed; its stdout.
+    fn must(&self, root: bool, what: &str, script: &str, args: &[String], stdin: Input) -> Result<String, String> {
+        let user = if root { "0:0".to_string() } else { self.user() };
+        let mut out = Vec::new();
+        match self.script(&user, script, args, stdin, Sink::Memory(&mut out), SMALL, MSB_WAIT) {
+            Outcome::Done { code: 0, .. } => Ok(String::from_utf8_lossy(&out).into_owned()),
+            o => Err(format!("{what} in the VM failed: {}", o.why())),
+        }
+    }
+
+    /// Stop it: a name msb does not have is stopped.
+    fn stop(&self) -> Result<(), String> {
+        match self.msb(&Shape::Plain, &["stop".into(), self.name.clone()]) {
+            Err(e) if !lifecycle::not_found(&e) => Err(format!("msb stop: {e}")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Remove it (and anything else of this run's label), then wait for its machine.
+    fn remove(&self) -> Result<(), String> {
+        match self.msb(&Shape::Plain, &["rm".into(), "-f".into(), self.name.clone()]) {
+            Err(e) if !lifecycle::not_found(&e) => return Err(format!("msb rm: {e}")),
+            _ => {}
+        }
+        self.wait_machine()
+    }
+
+    /// Wait until no `msb machine` of this VM's runs (msb's VM process outlives `stop` for a moment); SIGKILL after
+    /// 30 s.
+    fn wait_machine(&self) -> Result<(), String> {
+        let start = Instant::now();
+        let mut killed = false;
+        loop {
+            let left = machines(&self.confine.msb, &self.name);
+            if left.is_empty() {
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_secs(30) && !killed {
+                killed = true;
+                for pid in &left {
+                    if let Some(p) = rustix::process::Pid::from_raw(*pid) {
+                        let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+                    }
+                }
+            }
+            if start.elapsed() > Duration::from_secs(40) {
+                return Err(format!(
+                    "the VM's process still runs (pid {})",
+                    left.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Every process of the run's user in the guest: SIGTERM, then SIGKILL after SECS.
+    fn kill_user(&self, secs: u32) -> Result<(), String> {
+        let wait = MSB_WAIT + Duration::from_secs(u64::from(secs));
+        let mut out = Vec::new();
+        match self.script(
+            &self.user(),
+            guest::KILL,
+            &[self.plan.tools_path.clone(), secs.to_string()],
+            Input::Null,
+            Sink::Memory(&mut out),
+            SMALL,
+            wait,
+        ) {
+            Outcome::Done { code: 0, .. } => Ok(()),
+            o => Err(format!("stopping the run's processes in the VM failed: {}", o.why())),
+        }
+    }
+
+    /// The collect (design §3): the guest's facts, the clone's status, its git folders and a bundle per git directory,
+    /// each its own exec, capped; `msb/look/collect.json`, and `collected` when every item came back.
+    fn collect(&self, f: &Files) -> Result<Collect, String> {
+        let look = f.dir.join("look");
+        remove_tree(&look).map_err(|e| format!("{}: {e}", look.display()))?;
+        fs::create_dir(&look).map_err(|e| format!("{}: {e}", look.display()))?;
+        let mut c = Collect {
+            vm: "collected".into(),
+            ..Collect::default()
+        };
+        let p = &self.plan;
+        let t = p.tools_path.clone();
+        if let Ok(out) = self.must(false, "reading the guest's facts", guest::FACTS, std::slice::from_ref(&t), Input::Null) {
+            let mut it = out.lines();
+            c.kernel = it.next().map(String::from);
+            let host = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+            c.boot_id_differs = it.next().map(|b| b.trim() != host.trim());
+        }
+        let user = self.user();
+        let mut item = |name: &str, script: &str, args: Vec<String>, cap: u64| -> u64 {
+            let o = self.script(&user, script, &args, Input::Null, Sink::File(&f.look(name)), cap, ITEM_WAIT);
+            let (said, bytes) = match &o {
+                Outcome::Done { code: 0, bytes, .. } => ("ok".to_string(), *bytes),
+                Outcome::Done { code: 3, .. } if name.ends_with(".bundle") => {
+                    let _ = fs::remove_file(f.look(name));
+                    ("none".to_string(), 0)
+                }
+                Outcome::OverCap(_) => (o.why(), 0),
+                _ => {
+                    let _ = fs::remove_file(f.look(name));
+                    (format!("failed: {}", o.why()), 0)
+                }
+            };
+            c.items.insert(name.to_string(), said);
+            bytes
+        };
+        item("status.txt", guest::STATUS, vec![t.clone(), p.workspace.clone()], 4 << 20);
+        item("gits.z", guest::GITS, vec![t.clone(), p.workspace.clone()], 1 << 20);
+        let mut left = p.limits.bundle_max;
+        left -= item(
+            "top.bundle",
+            guest::BUNDLE,
+            vec![t.clone(), format!("{}/.git", p.workspace), p.base.clone()],
+            left,
+        )
+        .min(left);
+        for s in &p.scions {
+            let gd = format!("{}/.git/modules/{}", p.workspace, s.name);
+            left -= item(&format!("scion-{}.bundle", s.key), guest::BUNDLE, vec![t.clone(), gd, s.commit.clone()], left)
+                .min(left);
+        }
+        write_collect(f, &c)?;
+        Ok(c)
+    }
+}
+
+/// `msb/look/collect.json`, and `msb/look/collected` once every item came back (the VM's disk may go).
+fn write_collect(f: &Files, c: &Collect) -> Result<(), String> {
+    let look = f.dir.join("look");
+    dir_new(&look).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string(c).map_err(|e| e.to_string())?;
+    write_new(&f.look("collect.json"), format!("{text}\n").as_bytes(), 0o600).map_err(|e| e.to_string())?;
+    if c.complete() {
+        write_new(&f.look("collected"), b"", 0o600).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The host's processes that are this VM's `msb machine`: msb's own program, `machine … --name NAME`.
+fn machines(msb: &str, name: &str) -> Vec<i32> {
+    let real = fs::canonicalize(msb).unwrap_or_else(|_| PathBuf::from(msb));
+    let me = std::process::id().to_string();
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_string_lossy().into_owned();
+            if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
+                return None;
+            }
+            let exe = fs::read_link(e.path().join("exe")).ok()?;
+            if exe != real {
+                return None;
+            }
+            let cmd = fs::read(e.path().join("cmdline")).ok()?;
+            lifecycle::is_machine(&cmd, name).then(|| pid.parse().ok())?
+        })
+        .collect()
+}
+
+fn vm_for(cfg: &Config, f: &Files, plan: Plan) -> Result<Vm, String> {
+    let name = f.name().ok_or("msb/name is missing or not a name pot-msb made (run prepare first)")?;
+    Ok(Vm {
+        confine: Confine::new(cfg)?,
+        home: fs::canonicalize(&f.dir)
+            .map_err(|e| format!("{}: {e}", f.dir.display()))?
+            .join("home"),
+        name,
+        shell: plan.shell.clone(),
+        plan,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// run
+
+/// What `run` reached, for its teardown.
+#[derive(Default)]
+struct Reached {
+    created: bool,
+    started: bool,
+    stopped: Option<&'static str>,
+}
+
+/// Boot the VM and make it the run's: steps 1-7 of design §2. Every early return is a refusal; the teardown stops and
+/// removes the VM (the command never started).
+#[allow(clippy::too_many_lines)] // the run's steps before the command, in order
+fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> Result<(), String> {
+    let p = &vm.plan;
+    let paths = paths(cfg)?;
+    let image = cfg.image.clone().ok_or("the backend's --config names no image")?;
+    let image_ref = cfg.image_ref.clone().ok_or("the backend's --config names no imageRef")?;
+    let argv: Vec<String> = read_own(&f.at("create.argv"))
+        .map_err(|e| format!("{e} (run prepare first)"))?
+        .strip_suffix(&[0])
+        .unwrap_or_default()
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    if argv.first().map(String::as_str) != Some("create")
+        || !argv.contains(&vm.name)
+        || argv.last() != Some(&image_ref)
+    {
+        return Err("msb/create.argv was not prepared for this VM and image: run prepare again".into());
+    }
+    use std::os::unix::fs::DirBuilderExt as _;
+    let stopped = || stop.load(Ordering::Relaxed);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&vm.home)
+        .map_err(|e| format!("{}: {e}", vm.home.display()))?;
+    vm.msb(
+        &Shape::Load(image),
+        &["load".into(), "-i".into(), confine::IMAGE.into(), "-t".into(), image_ref],
+    )
+    .map_err(|e| format!("msb load: {e}"))?;
+    if stopped() {
+        return Ok(());
+    }
+    f.mark("created")?;
+    reached.created = true;
+    vm.msb(&Shape::Boot(p.store.clone()), &argv).map_err(|e| format!("msb create: {e}"))?;
+    // the guest's own kernel, before anything of the run's enters it
+    let mut setup = vec![
+        p.tools_path.clone(),
+        p.uid.to_string(),
+        p.gid.to_string(),
+        p.user.clone(),
+        p.group.clone(),
+        p.home.clone(),
+        p.shell.clone(),
+        paths.cacert.clone(),
+        paths.sh.clone(),
+        paths.env.clone(),
+    ];
+    setup.push(p.workspace.clone());
+    let out = vm.must(true, "the VM's setup", guest::SETUP, &setup, Input::Null)?;
+    let mut lines = out.lines();
+    let (kernel, boot_id) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+    let host_boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    if boot_id.is_empty() || boot_id.trim() == host_boot.trim() {
+        return Err("the run's VM shares the host's kernel: nothing runs".into());
+    }
+    if let Some(want) = &cfg.guest_kernel {
+        if kernel != want {
+            return Err(format!(
+                "the VM's kernel is {kernel}, not the pinned {want}: nothing runs"
+            ));
+        }
+    }
+    if stopped() {
+        return Ok(());
+    }
+    let policy = read_own(&f.rundir.join("policy.json")).map_err(|e| e.to_string())?;
+    vm.must(
+        true,
+        "placing the policy",
+        guest::POLICY,
+        &[
+            p.tools_path.clone(),
+            p.home.clone(),
+            p.uid.to_string(),
+            p.gid.to_string(),
+            p.pot_bin.clone().unwrap_or_default(),
+            p.hidden.clone(),
+        ],
+        Input::Bytes(policy),
+    )?;
+    // the seed: pot's clone, as tar, into the guest at the workspace's path, the user's
+    let tar = paths.tar.clone();
+    let mut host_tar = Command::new(&tar)
+        .args(["-C", &p.clone, "--numeric-owner", "--no-xattrs", "--no-acls", "--one-file-system", "-cf", "-", "."])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't run {tar}: {e}"))?;
+    let pipe = host_tar.stdout.take().ok_or("the seed's tar has no output")?;
+    let mut out = Vec::new();
+    let into = capped::run(
+        &mut vm.command(
+            &Shape::Exec { tty: false },
+            &["exec", "--no-tty", "-u", &vm.user(), &vm.name, "--", &tar, "-C", &p.workspace, "-xf", "-"]
+                .map(String::from),
+        ),
+        Input::Pipe(pipe.into()),
+        Sink::Memory(&mut out),
+        SMALL,
+        Duration::from_secs(3600),
+    );
+    let host = host_tar.wait_with_output().map_err(|e| e.to_string())?;
+    if !host.status.success() {
+        let why = String::from_utf8_lossy(&host.stderr);
+        return Err(format!(
+            "the seed's tar of {} failed: {}",
+            p.clone,
+            visible(why.lines().last().unwrap_or(""))
+        ));
+    }
+    if !matches!(into, Outcome::Done { code: 0, .. }) {
+        return Err(format!("the seed into the VM failed: {}", into.why()));
+    }
+    let head = vm.must(false, "reading the clone's HEAD", guest::HEAD, &[p.tools_path.clone(), p.workspace.clone()], Input::Null)?;
+    if head.trim() != p.base {
+        return Err(format!(
+            "the clone in the VM is at {}, not the clone's base {}: nothing runs",
+            visible(head.trim()),
+            p.base
+        ));
+    }
+    if stopped() {
+        return Ok(());
+    }
+    vm.must(
+        true,
+        "making the clone's pins",
+        guest::PINS,
+        &[p.tools_path.clone(), p.uid.to_string(), p.gid.to_string(), p.home.clone()],
+        Input::Bytes(guest::pin_records(&p.pins)),
+    )?;
+    let recs = guest::env_records(&p.records(|n| std::env::var_os(n)));
+    vm.must(false, "placing the run's variables", guest::ENV, std::slice::from_ref(&p.tools_path), Input::Bytes(recs))?;
+    Ok(())
+}
+
+/// Run the command (step 8): the caller's stdio, `-t` when stdin is a terminal. SIGTERM or SIGHUP, or the run's time
+/// limit, stops it: every process of the user's gets SIGTERM, then SIGKILL after 10 s.
+fn command(cfg: &Config, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> Result<u8, String> {
+    use std::io::IsTerminal as _;
+    let p = &vm.plan;
+    let env = cfg.env.clone().ok_or("the backend's --config has no env")?;
+    let tty = std::io::stdin().is_terminal();
+    let mut a: Vec<String> = vec!["exec".into(), if tty { "-t".into() } else { "--no-tty".into() }];
+    a.extend(["-u".into(), vm.user(), vm.name.clone(), "--".into(), p.shell.clone(), "-c".into()]);
+    a.extend([guest::ENTRY.to_string(), "pot-msb".into(), guest::ENV_FILE.into()]);
+    let names = p.names();
+    a.push(names.len().to_string());
+    a.extend(names);
+    a.extend(p.last_hop(&env));
+    let mut child = vm
+        .command(&Shape::Exec { tty }, &a)
+        .spawn()
+        .map_err(|e| format!("can't run {}: {e}", vm.confine.bwrap))?;
+    let deadline = Instant::now() + Duration::from_secs(p.limits.max_duration);
+    let mut asked: Option<Instant> = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => return Err(format!("waiting for msb exec: {e}")),
+        }
+        if asked.is_none() && (stop.load(Ordering::Relaxed) || Instant::now() >= deadline) {
+            reached.stopped = Some(if stop.load(Ordering::Relaxed) {
+                "a signal"
+            } else {
+                "its time limit"
+            });
+            asked = Some(Instant::now());
+            let _ = vm.kill_user(10);
+        }
+        if asked.is_some_and(|t| t.elapsed() > Duration::from_secs(20)) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if reached.stopped.is_some() {
+        return Ok(143);
+    }
+    Ok(exit_code(status))
+}
+
+/// Run the command `prepare` planned in a VM of its own; return its status once its commits are collected and the VM
+/// stopped (and removed, when the collect took everything).
+fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
+    let ctx = context_of(rundir);
+    let refuse = |m: String| Refusal::new(&ctx, m);
+    // S6: the handlers first, so a SIGTERM before the command starts ends the run as a stopped one
+    let stop = Arc::new(AtomicBool::new(false));
+    let int = Arc::new(AtomicBool::new(false));
+    for (sig, flag) in [
+        (signal_hook::consts::SIGTERM, &stop),
+        (signal_hook::consts::SIGHUP, &stop),
+        (signal_hook::consts::SIGINT, &int),
+    ] {
+        signal_hook::flag::register(sig, Arc::clone(flag))
+            .map_err(|err| refuse(format!("can't handle signal {sig}: {err}")))?;
+    }
+    let abs = fs::canonicalize(rundir).map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
+    let f = Files::new(&abs);
+    if !is_real_dir(&f.dir) {
+        return Err(refuse(format!("{}: no msb/ (run prepare first)", abs.display())));
+    }
+    let _lock = Lock::take(&f, Duration::ZERO).map_err(refuse)?;
+    let plan = f.plan().map_err(refuse)?;
+    if f.has("created") || f.at("home").symlink_metadata().is_ok() {
+        return Err(refuse(
+            "this run's VM was made already: run cleanup, then prepare again".into(),
+        ));
+    }
+    let vm = vm_for(cfg, &f, plan).map_err(refuse)?;
+    let mut reached = Reached::default();
+    let booted = boot(cfg, &f, &vm, &stop, &mut reached);
+    let mut code = None;
+    let mut problems: Vec<String> = vec![];
+    if booted.is_ok() && !stop.load(Ordering::Relaxed) {
+        if let Err(e) = f.mark("started") {
+            problems.push(e);
+        } else {
+            reached.started = true;
+            match command(cfg, &vm, &stop, &mut reached) {
+                Ok(c) => code = Some(c),
+                Err(e) => problems.push(e),
+            }
+        }
+    }
+    // the teardown, on every path: nothing of the user's runs on, the commits come out, the VM stops
+    let mut collected = false;
+    if reached.started {
+        if let Err(e) = vm.kill_user(2) {
+            problems.push(e);
+        }
+        match vm.collect(&f) {
+            Ok(c) => collected = c.complete(),
+            Err(e) => problems.push(format!("the collect: {e}")),
+        }
+    } else {
+        let _ = write_collect(
+            &f,
+            &Collect {
+                vm: "not started".into(),
+                ..Collect::default()
+            },
+        );
+    }
+    if reached.created {
+        if let Err(e) = vm.stop() {
+            problems.push(e);
+        }
+        if lifecycle::may_remove_vm(collected, reached.started) {
+            if let Err(e) = vm.remove() {
+                problems.push(e);
+            }
+        } else if let Err(e) = vm.wait_machine() {
+            problems.push(e);
+        }
+    }
+    if let Some(why) = reached.stopped {
+        eprintln!(
+            "{}",
+            visible(&refuse(format!("the run was stopped by {why}: its commits were collected")).to_string())
+        );
+    }
+    let code = match (booted, code) {
+        (_, Some(c)) => c,
+        (Err(e), None) => return Err(refuse(e)),
+        (Ok(()), None) if stop.load(Ordering::Relaxed) => 143,
+        (Ok(()), None) => return Err(refuse(problems.join("; "))),
+    };
+    write_new(&abs.join("status"), code.to_string().as_bytes(), 0o644)
+        .map_err(|err| refuse(format!("can't record the status: {err}")))?;
+    for p in problems {
+        eprintln!("{}", visible(&refuse(p).to_string()));
+    }
+    Ok(code)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// after
+
+/// A run whose `run` never wrote its status (pot killed): its VM is started again from its disk, what the user left
+/// running is stopped, and the commits are collected; or `collect.json` says the VM is gone.
+fn recover(cfg: &Config, f: &Files) -> Result<(), String> {
+    let plan = f.plan()?;
+    let vm = vm_for(cfg, f, plan)?;
+    let gone = |why: String| {
+        write_collect(
+            f,
+            &Collect {
+                vm: format!("gone: {why}"),
+                ..Collect::default()
+            },
+        )
+    };
+    let listed = vm.msb(&Shape::Plain, &["ls".into(), "--format".into(), "json".into()]);
+    let status = listed
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.as_array()?
+                .iter()
+                .find(|s| s["name"] == vm.name.as_str())
+                .and_then(|s| s["status"].as_str().map(str::to_lowercase))
+        });
+    match status.as_deref() {
+        None => return gone("msb has no such VM".into()),
+        Some("running") => {}
+        Some(_) => {
+            // stopped or crashed: started again with its disk, under the same confinement as its create
+            if let Err(e) = vm.msb(&Shape::Boot(vm.plan.store.clone()), &["start".into(), vm.name.clone()]) {
+                return gone(e);
+            }
+        }
+    }
+    let _ = vm.kill_user(2);
+    let c = vm.collect(f);
+    vm.stop()?;
+    match c {
+        Ok(c) if c.complete() => vm.remove(),
+        Ok(_) => vm.wait_machine(),
+        Err(e) => Err(e),
+    }
+}
+
+fn after(cfg: &Config, rundir: &Path) -> Result<(), Refusal> {
+    let (p, l) = load(rundir)?;
+    let refuse = |m: String| Refusal::new(&p.context, format!("the msb backend's after: {m}"));
+    let abs = fs::canonicalize(rundir).map_err(|e| refuse(format!("{}: {e}", rundir.display())))?;
+    let f = Files::new(&abs);
+    if is_real_dir(&f.dir) {
+        let _lock = Lock::take(&f, Duration::from_secs(15)).map_err(|m| Refusal::new(&p.context, m))?;
+        let no_status = abs.join("status").symlink_metadata().is_err();
+        if no_status && f.has("created") && f.has("started") && !is_own_file(&f.look("collected")) {
+            recover(cfg, &f).map_err(refuse)?;
+        }
+        if f.collect().is_none() {
+            write_collect(
+                &f,
+                &Collect {
+                    vm: "not started".into(),
+                    ..Collect::default()
+                },
+            )
+            .map_err(refuse)?;
+        }
+    }
+    let msblook = cfg
+        .msblook
+        .clone()
+        .ok_or_else(|| refuse(format!("the backend's --config names no {}", probe::CLONE_TOOLS)))?;
+    let looked = look(cfg, &msblook, None, &abs).map_err(refuse)?;
+    let ev = lifecycle::after_event(&l, looked).map_err(refuse)?;
+    let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{ev}\n").as_bytes());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// cleanup
+
+/// Idempotent, never through a link: the VM stopped, removed once its commits are out (or nothing ever ran), its
+/// disk with it; the bundles once staged; prepare's files. Each removal it can't or may not make is named.
+fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> {
+    let ctx = context_of(rundir);
+    let refuse = |m: String| Refusal::new(&ctx, m);
+    let abs = fs::canonicalize(rundir).map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
+    let f = Files::new(&abs);
+    if f.dir.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    if !is_real_dir(&f.dir) {
+        return Err(refuse(format!("kept {}: not a folder", f.dir.display())));
+    }
+    let _lock = Lock::take(&f, Duration::from_secs(15)).map_err(refuse)?;
+    let mut kept: Vec<String> = vec![];
+    let collected = is_own_file(&f.look("collected"));
+    let started = f.has("started");
+    let home = f.at("home");
+    let mut home_free = !home.symlink_metadata().is_ok();
+    if is_real_dir(&home) {
+        let plan = f.plan().unwrap_or_else(|_| empty_plan());
+        match cfg.map_err(Clone::clone).and_then(|c| vm_for(c, &f, plan)) {
+            Ok(vm) => {
+                let mut ok = vm.stop().map_err(|e| kept.push(e)).is_ok();
+                if lifecycle::may_remove_vm(collected, started) {
+                    ok = ok && vm.remove().map_err(|e| kept.push(e)).is_ok();
+                    home_free = ok;
+                } else {
+                    let _ = vm.wait_machine().map_err(|e| kept.push(e));
+                    kept.push(format!(
+                        "kept {}: the VM's disk holds commits pot could not collect (pot review {} --discard removes it)",
+                        home.display(),
+                        vm.plan.run
+                    ));
+                }
+            }
+            Err(e) => kept.push(format!("kept {}: {e}", home.display())),
+        }
+        if home_free {
+            if let Err(e) = remove_tree(&home) {
+                kept.push(format!("{}: {e}", home.display()));
+                home_free = false;
+            }
+        }
+    } else if !home_free {
+        // a link or a file where the VM's home was: removed, never followed
+        if let Err(e) = remove_tree(&home) {
+            kept.push(format!("{}: {e}", home.display()));
+        }
+        home_free = true;
+    }
+    // the bundles: the run's commits until core's msblook staged them
+    let look = f.dir.join("look");
+    if is_real_dir(&look) {
+        let staged = is_own_file(&f.look("staged"));
+        let bundles: Vec<PathBuf> = fs::read_dir(&look)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "bundle"))
+            .collect();
+        for b in bundles {
+            if lifecycle::may_remove_bundles(staged) {
+                if let Err(e) = remove_tree(&b) {
+                    kept.push(format!("{}: {e}", b.display()));
+                }
+            } else {
+                kept.push(format!(
+                    "kept {}: the run's commits, not yet staged (pot review --fetch stages them)",
+                    b.display()
+                ));
+            }
+        }
+    }
+    let mut placed = vec!["create.argv", "plan.json", "started"];
+    if home_free {
+        placed.extend(["created", "name"]);
+    }
+    for n in placed {
+        if let Err(e) = remove_tree(&f.at(n)) {
+            kept.push(format!("{}: {e}", f.at(n).display()));
+        }
+    }
+    if kept.is_empty() {
+        Ok(())
+    } else {
+        Err(refuse(kept.join("; ")))
+    }
+}
+
+/// A plan with nothing in it: cleanup still stops and removes a VM whose plan.json is gone.
+fn empty_plan() -> Plan {
+    Plan {
+        context: String::new(),
+        run: "ID".into(),
+        workspace: String::new(),
+        clone: String::new(),
+        base: String::new(),
+        scions: vec![],
+        uid: 0,
+        gid: 0,
+        user: String::new(),
+        group: String::new(),
+        home: String::new(),
+        shell: String::new(),
+        cwd: String::new(),
+        argv: vec![],
+        set: vec![],
+        pass: vec![],
+        defaults: std::collections::BTreeMap::new(),
+        hidden: String::new(),
+        pot_bin: None,
+        store: vec![],
+        tools_path: String::new(),
+        pins: vec![],
+        limits: plan::PlanLimits {
+            cpus: 1,
+            memory: 0,
+            disk: 0,
+            bundle_max: 0,
+            max_duration: 0,
+        },
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
+    // msb's files and the run's are the caller's alone (msb follows the caller's umask: GHSA-p3pm)
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    let cfg = config::read(cli.config.as_deref());
+    let mut exit = 0;
+    let result = match &cli.verb {
+        Verb::Probe { .. } => {
+            let doc = match cfg.and_then(|c| probe::probe(&c)) {
+                Ok(g) => serde_json::json!({ "guarantees": g }),
+                Err(err) => serde_json::json!({ "guarantees": [], "error": err }),
+            };
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{doc}\n").as_bytes());
+            Ok(())
+        }
+        Verb::Prepare { rundir, print } => match cfg {
+            Ok(c) => prepare(&c, rundir, *print),
+            Err(m) => Err(Refusal::new(&context_of(rundir), m)),
+        },
+        Verb::Run { rundir } => match &cfg {
+            Ok(c) => run(c, rundir).map(|code| exit = code),
+            Err(m) => Err(Refusal::new(&context_of(rundir), m.clone())),
+        },
+        Verb::After { rundir } => match &cfg {
+            Ok(c) => after(c, rundir),
+            Err(m) => Err(Refusal::new(&context_of(rundir), m.clone())),
+        },
+        Verb::Cleanup { rundir } => cleanup(cfg.as_ref(), rundir),
+    };
+    match result {
+        Ok(()) => ExitCode::from(exit),
+        Err(r) => {
+            eprintln!("{}", visible(&r.to_string()));
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_round_trips_through_a_shell() {
+        assert_eq!(quote("/nix/store/x-y:z,ro"), "/nix/store/x-y:z,ro");
+        assert_eq!(quote("it's"), "'it'\\''s'");
+        assert_eq!(quote(""), "''");
+    }
+
+    /// policy-1's schema names this backend in `backend.name` (a new value within version 1).
+    #[test]
+    fn the_schema_names_this_backend() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../contracts/policy-1.schema.json")).unwrap();
+        let names = &schema["properties"]["backend"]["properties"]["name"]["enum"];
+        assert!(names.as_array().unwrap().iter().any(|n| n == BACKEND), "{names}");
+    }
+
+    /// The VM's limits as msb reads them: its deadline the command's and the backstop.
+    #[test]
+    fn create_args_carry_the_limits_and_no_network() {
+        let mut p = empty_plan();
+        p.run = "7446".into();
+        p.limits = plan::PlanLimits {
+            cpus: 2,
+            memory: 4 << 30,
+            disk: 16 << 30,
+            bundle_max: 1,
+            max_duration: 3600,
+        };
+        assert_eq!(
+            words(&create_args(&p, "pot-7446-00000000", "localhost/pot-msb:1")),
+            "create -q --pull never --no-net --name pot-7446-00000000 --label pot-run=7446 -c 2 -m 4096M \
+             --root-disk 16384M --max-duration 5400s -v /pot-store:/nix/store:ro localhost/pot-msb:1"
+        );
+    }
+
+    #[test]
+    fn tree_size_never_follows_a_link() {
+        let d = std::env::temp_dir().join(format!("pot-msb-size-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        fs::create_dir_all(d.join("a")).unwrap();
+        fs::write(d.join("a/f"), vec![1u8; 10_000]).unwrap();
+        std::os::unix::fs::symlink("/usr", d.join("ln")).unwrap();
+        let n = tree_size(&d);
+        assert!((10_000..100_000).contains(&n), "{n}");
+        remove_tree(&d).unwrap();
+    }
+}
