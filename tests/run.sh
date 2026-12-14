@@ -3557,6 +3557,17 @@ EOF
 # /dev/kvm the caller can open read-write: a root offering it with a clone context (vm), a run that commits in the VM
 # (top and scion) and leaves a file uncommitted, the exit line, the fetch, the files pot wrote validating, a dispatch
 # whose pot is killed recovered by pot runs, pot work under it refused, pot doctor's row, and no VM left.
+msb_reap() {
+  local f n
+  for f in "$work"/mstate/runs/*/msb/name; do
+    [ -f "$f" ] || continue
+    n=$(cat "$f")
+    case "$n" in
+      pot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*) pkill -KILL -f -- "POT_MSB_VM $n " 2>/dev/null || true ;;
+    esac
+  done
+}
+
 sec_msb() {
   if [ "${POT_TEST_MSB:-}" != 1 ]; then
     echo "skip msb: POT_TEST_MSB=1 runs it (it boots microVMs under KVM)"
@@ -3570,6 +3581,9 @@ sec_msb() {
     echo "skip msb: /dev/kvm can't be opened read-write here (the msb backend needs KVM: the kvm group)"
     return 0
   fi
+  # a failed case exits through fail: every VM of this section's runs is reaped then, before the work folder goes
+  # (each run's holder names its VM on its command line: --setenv POT_MSB_VM NAME, NAME from msb/name)
+  trap 'msb_reap; [ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
   prov smb && release smb v1.0.0
   local c=$work/mc && mkdir -p "$c" && git_ -C "$c" init -q && cd "$c"
   echo "# vm" > README.md
@@ -3699,6 +3713,7 @@ EOF
     left+=$(pgrep -af -- "pot-$n-" || true)
   done
   expect "msb: no VM of these runs is left" test -z "$left"
+  trap '[ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
   cd "$work"
 }
 

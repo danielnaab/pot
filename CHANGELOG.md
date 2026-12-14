@@ -38,12 +38,15 @@ v2.14.0's `sandbox` on).
   never fetched its scions'. Now each repository is fetched with only the refs its staging holds; when any fails, or
   the run's staging had failed, `--fetch` names each failure, exits 1, and the run stays in `review`. Branch names come
   over as they are: a branch named `detached` is that branch (it was taken for the detached `HEAD`, and dropped), and
-  a detached `HEAD` that would land where a branch named `detached` does is refused, not fetched over it.
+  a detached `HEAD` that would land where a branch named `detached` does is refused, not fetched over it. A
+  submodule's after event now records its staged tips (runs/2 `scions.<path>.tips`), and `--fetch` checks the
+  staging still holds each; for an older event, that the fetched refs hold every commit it recorded.
 - **Scion staging names no longer collide.** A scion's staging was its path with `/` as `-`, so `a/b` and `a-b`
   shared one, and a scion at `top` shared the top-level repository's. It is now `scion-` and its path with `%` as
   `%25` and `/` as `%2F` (`staging/scion-a%2Fb.git`); the msb backend's bundles are named the same way
   (`msb/look/scion-a%2Fb.bundle`). New staging is marked (`staging/layout`), and `--fetch` reads an unmarked run, an
-  earlier pot's, by the old names, refusing a name two of its scions shared.
+  earlier pot's, by the old names, refusing a name two of its scions shared. An older pot's interrupted staging
+  (unmarked, its after never logged) is never reused: it is set aside whole as `staging.legacy/`.
 - **A recovery that can be retried is no longer recorded as final.** With the msb backend, killing pot alone left its
   backend's run going; a `pot runs` that came first got a failed look after 15 seconds and recorded it as the run's
   `after` event, so the run's commits were never collected. The same happened when a recovery failed for a reason
@@ -52,11 +55,20 @@ v2.14.0's `sandbox` on).
   run as `recovering` with the backend's line (`note       recovering: msb ls failed …; pot runs ID again`, and
   `pot: run ID: recovery pending: …` on stderr), and a later reader tries again. `pot review ID --discard` stays the
   way out: it runs the backend's cleanup first, and waits while the backend's own run still holds the run.
+- **Nothing of a run is deleted unless its backend cleaned up.** `pot review --discard` and the `keepDays` and
+  `maxSize` pruning removed a run's clone, staging and `msb/` whatever the backend's cleanup said, so a VM msb
+  could not stop lost its disk under it. Both now run the backend's `cleanup` first and delete nothing of the run
+  unless it exited 0 ([policy.json/1](contracts/policy-1.md#for-backend-authors)): `pot: run ID: kept: its
+  backend's cleanup failed (exit 1); pot review ID --discard again`, the run still listed. A cleanup exiting 75 (the
+  backend's own run still holds the run) is busy: the run is kept, to try later. Pruning's plain `cleanup` keeps a
+  run's uncollected commits, so it never deletes them; `--discard` passes the msb backend `cleanup --discard`, which
+  may remove them with the stopped VM.
 - **The msb backend's staging has one budget.** msblook read each bundle's whole ref list before counting it, and gave
   each ref its own fetch and 600-second timeout. It now reads each header itself (at most 1 MiB), allows 1,000 refs
   and `bundleMax` bytes across all the run's bundles, gives every git call one 600-second deadline and keeps at most
   64 KiB of its output, and fetches each bundle once, fsck first, installing no ref of a bundle that fails. Each git
-  call runs in its own process group, killed whole at the deadline, with CPU-time and file-size limits; the host's
+  call runs in its own process group, killed whole at the deadline and once it ends (its leader reaped only after,
+  so the group's id is never another's), with CPU-time and file-size limits; the host's
   look after the staging (the same as bubblewrap's) runs under the same deadline, and bubblewrap's look reads every
   commit's header in one call, not one call per commit.
 

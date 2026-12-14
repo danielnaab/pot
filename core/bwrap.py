@@ -1184,9 +1184,9 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     """Fetch refs/heads/* of one git directory of the clone into <run dir>/staging/<name>.git (host-owned,
     bare), through the sandboxed upload-pack, with fsck. NAME is `top` or a scion's key (pins.scion_key). Returns the
     staging directory, or None."""
+    P.mark_staging(rundir)      # before any staging repository is made or reused
     sd = os.path.join(rundir, "staging", f"{name}.git")
     if not os.path.isdir(sd):
-        P.mark_staging(rundir)
         subprocess.run([cfg["git"], "init", "-q", "--bare", sd], capture_output=True,
                        env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         if alternates and os.path.isdir(alternates):
@@ -1370,11 +1370,14 @@ def clone_after(cfg, rundir, policy, launch, b, ev):
         ssd = stage(cfg, rundir, clone, gd, key, m.get("objects"))
         if not ssd:
             continue
-        tips = [l.split(" ", 1)[1] for l in git_lines(host_git(cfg, ssd, "for-each-ref", "--format=%(refname) %(objectname)").stdout) if " " in l]
-        tips = [t for t in tips if t != m["commit"]]
+        staged = dict(l.split(" ", 1) for l in git_lines(host_git(cfg, ssd, "for-each-ref", "--format=%(refname) %(objectname)",
+                                                                  "refs/heads", "refs/pot/head").stdout) if " " in l)
+        staged = {r: o for r, o in staged.items() if o != m["commit"]}     # what the run moved, as staged
+        tips = list(staged.values())
         cs = [c[:12] for c in host_git(cfg, ssd, "rev-list", *tips, "--not", m["commit"]).stdout.split()] if tips else []
         if cs:
-            ev["scions"][m["path"]] = {"commits": cs}
+            # tips: each staged ref the run moved and its commit, which --fetch checks the staging still holds
+            ev["scions"][m["path"]] = {"commits": cs, "tips": staged}
             # v2.19.1: the scion's changed paths, from its base commit to each tip, under the scion's path: its agent
             # configuration and its host-run files are the clone's as much as the top's
             changed = set()

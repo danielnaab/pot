@@ -73,14 +73,16 @@ impl Collect {
     }
 }
 
-/// What an earlier collect (PREV) already took of FILE, which a later one keeps and never takes again: `ok` while its
-/// file is still there (HAVE), or `none`. Anything else (failed, over the cap, gone, unreachable) is taken again.
+/// What an earlier collect already took of FILE, which a later one keeps and never takes again, removes or lists
+/// otherwise: `ok` whenever FILE is at its final path (HAVE), whatever the manifest (PREV) says or lacks (a file gets
+/// there only by the rename of a whole `.part`, after its exec succeeded, so it is a success even when the collector
+/// died before collect.json said so: review round 3, finding 2); else PREV's `none`. Anything else (failed, over the
+/// cap, gone, unreachable, not listed) is taken again.
 pub fn kept(prev: Option<&Collect>, file: &str, have: impl Fn(&str) -> bool) -> Option<String> {
-    match prev?.items.get(file)?.as_str() {
-        "ok" if have(file) => Some("ok".into()),
-        "none" => Some("none".into()),
-        _ => None,
+    if have(file) {
+        return Some("ok".into());
     }
+    (prev?.items.get(file)?.as_str() == "none").then(|| "none".into())
 }
 
 /// Whether `after` starts the VM again and collects (finding 4): the command started, its VM's disk is still there
@@ -272,7 +274,7 @@ mod tests {
             "gone: x",
             &["top.bundle".into(), "scion-a%2Fb.bundle".into()],
             None,
-            |_| true,
+            |_| false,
         );
         assert_eq!(l.items["scion-a%2Fb.bundle"], "gone: x");
         assert!(!l.complete());
@@ -296,7 +298,7 @@ mod tests {
         ] {
             prev.items.insert(f.into(), v.into());
         }
-        let have = |f: &str| f != "status.txt";
+        let have = |f: &str| f == "top.bundle";
         assert_eq!(kept(Some(&prev), "top.bundle", have).as_deref(), Some("ok"));
         assert_eq!(
             kept(Some(&prev), "status.txt", have),
@@ -306,7 +308,19 @@ mod tests {
         assert_eq!(kept(Some(&prev), "gits.z", have).as_deref(), Some("none"));
         assert_eq!(kept(Some(&prev), "scion-a.bundle", have), None);
         assert_eq!(kept(Some(&prev), "scion-b.bundle", have), None);
-        assert_eq!(kept(None, "top.bundle", have), None);
+        // a file at its final path is a success the manifest never recorded (the collector died after the rename):
+        // kept with no manifest, with a stale entry, or none for it
+        assert_eq!(kept(None, "top.bundle", have).as_deref(), Some("ok"));
+        let mut stale = prev.clone();
+        stale.items.insert("top.bundle".into(), "failed: exit 1".into());
+        assert_eq!(kept(Some(&stale), "top.bundle", have).as_deref(), Some("ok"));
+        stale.items.remove("top.bundle");
+        assert_eq!(kept(Some(&stale), "top.bundle", have).as_deref(), Some("ok"));
+        let gone = Collect::lost("gone: msb has no such VM", &["top.bundle".into()], None, have);
+        assert_eq!(
+            gone.items["top.bundle"], "ok",
+            "a VM gone never leaves a whole bundle unlisted"
+        );
         let files: Vec<String> = prev.items.keys().cloned().collect();
         let l = Collect::lost("unreachable: msb start: x", &files, Some(&prev), have);
         assert_eq!(l.items["top.bundle"], "ok");

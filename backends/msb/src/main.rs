@@ -69,7 +69,13 @@ enum Verb {
     /// Print the run's after event (core's msblook stages the collected commits)
     After { rundir: PathBuf },
     /// Remove the run's VM and what prepare placed; name what could not be removed
-    Cleanup { rundir: PathBuf },
+    Cleanup {
+        rundir: PathBuf,
+        /// Remove the VM and its disk, and the bundles, even when not every commit came back or staged (pot review
+        /// --discard); still only a VM msb confirmed stopped
+        #[arg(long)]
+        discard: bool,
+    },
 }
 
 /// The command's status as a shell, bwrap's `run` and pot record it: its exit code, or 128 + the signal.
@@ -1020,7 +1026,7 @@ impl Vm {
                 ITEM_WAIT,
             );
             let (said, bytes) = match &o {
-                Outcome::Done { code: 0, bytes, .. } => match fs::rename(&part, f.look(name)) {
+                Outcome::Done { code: 0, bytes, .. } => match durable_rename(&part, &f.look(name)) {
                     Ok(()) => ("ok".to_string(), *bytes),
                     Err(e) => (format!("failed: {name}: {e}"), 0),
                 },
@@ -1028,11 +1034,8 @@ impl Vm {
                 Outcome::OverCap(_) => (o.why(), 0),
                 _ => (format!("failed: {}", o.why()), 0),
             };
+            // only ever the part: a file at the final path is whole, a success (kept above), never removed
             let _ = fs::remove_file(&part);
-            if said != "ok" {
-                // an earlier, partial or failed take of it (never one kept above)
-                let _ = fs::remove_file(f.look(name));
-            }
             c.items.insert(name.to_string(), said);
             bytes
         };
@@ -1071,13 +1074,31 @@ impl Vm {
     }
 }
 
-/// BYTES at PATH, whole or not at all: written to `PATH.part`, then renamed over PATH.
+/// PART renamed to PATH durably: PART's data on disk first, then the rename, then its folder, so after a crash PATH is
+/// either absent or whole.
+fn durable_rename(part: &Path, path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(capped::nofollow())
+        .open(part)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| at(part, e))?;
+    fs::rename(part, path).map_err(|e| at(path, e))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| at(dir, e))
+}
+
+/// BYTES at PATH, whole or not at all: written to `PATH.part`, then renamed over PATH, durably.
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
     write_new(&part, bytes, 0o600).map_err(|e| e.to_string())?;
-    fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display()))
+    durable_rename(&part, path)
 }
 
 /// `msb/look/collect.json` (replaced whole), and `msb/look/collected` once every item came back (the VM's disk may
@@ -1272,7 +1293,7 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     let tar = paths.tar.clone();
     let configs = private_dir("seed")?;
     let made = seed_configs(&paths.git, p, &configs);
-    let argv = made.map(|rel| seed_tar_argv(&p.shell, &tar, &p.clone, &configs, &rel));
+    let argv = made.map(|made| seed_tar_argv(&p.shell, &tar, &p.clone, &configs, &seed_rels(p), &made));
     let argv = match argv {
         Ok(a) => a,
         Err(e) => {
@@ -1374,17 +1395,16 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
 /// query, and the guest is offline). A submodule whose URL went stays active (`submodule.NAME.active`), as its URL
 /// made it. Host git, on pot's own copies only, reading no config but the file; no value is ever an argument.
 /// The paths written, relative (`./.git/config`, …).
+/// A config that is not there is not carried; any other read error (an unreadable file, one that is not a regular
+/// file) stops the seed: the first archive leaves out every expected config whatever was read (review round 3,
+/// finding 6), so nothing of an original reaches the guest either way.
 fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> {
-    let mut rels = vec!["./.git/config".to_string()];
-    rels.extend(
-        p.scions
-            .iter()
-            .map(|s| format!("./.git/modules/{}/config", s.name)),
-    );
     let mut made = vec![];
-    for rel in rels {
-        let Ok(bytes) = read_own(&Path::new(&p.clone).join(&rel)) else {
-            continue;
+    for rel in seed_rels(p) {
+        let bytes = match read_own(&Path::new(&p.clone).join(&rel)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("the seed's git config can't be read: {e}")),
         };
         let dst = dir.join(&rel);
         if let Some(parent) = dst.parent() {
@@ -1436,10 +1456,28 @@ fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> 
     Ok(made)
 }
 
-/// The seed's host side: one stream of two tar archives, pot's clone without the git configs RELS, then their copies
-/// in DIR ([`seed_configs`]), which the guest's `tar --ignore-zeros` unpacks as one. Run by bash, every value an
-/// argument.
-fn seed_tar_argv(bash: &str, tar: &str, clone: &str, dir: &Path, rels: &[String]) -> Vec<String> {
+/// The git configs the seed carries only as copies with no URL: the top's and each scion's, relative to the clone.
+fn seed_rels(p: &Plan) -> Vec<String> {
+    let mut rels = vec!["./.git/config".to_string()];
+    rels.extend(
+        p.scions
+            .iter()
+            .map(|s| format!("./.git/modules/{}/config", s.name)),
+    );
+    rels
+}
+
+/// The seed's host side: one stream of two tar archives, pot's clone without any of the git configs `left_out` (every
+/// expected one, [`seed_rels`], whatever was read), then the copies in DIR that [`seed_configs`] `made`, which the
+/// guest's `tar --ignore-zeros` unpacks as one. Run by bash, every value an argument.
+fn seed_tar_argv(
+    bash: &str,
+    tar: &str,
+    clone: &str,
+    dir: &Path,
+    left_out: &[String],
+    made: &[String],
+) -> Vec<String> {
     let mut v: Vec<String> = vec![
         bash.into(),
         "-c".into(),
@@ -1453,10 +1491,10 @@ fn seed_tar_argv(bash: &str, tar: &str, clone: &str, dir: &Path, rels: &[String]
         tar.into(),
         clone.into(),
         dir.to_string_lossy().into_owned(),
-        rels.len().to_string(),
+        left_out.len().to_string(),
     ];
-    v.extend(rels.iter().map(|r| format!("--exclude={r}")));
-    v.extend(rels.iter().cloned());
+    v.extend(left_out.iter().map(|r| format!("--exclude={r}")));
+    v.extend(made.iter().cloned());
     v
 }
 
@@ -1751,21 +1789,33 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
 // ---------------------------------------------------------------------------------------------------------------
 // cleanup
 
-/// Idempotent, never through a link: the VM stopped, removed once its commits are out (or nothing ever ran), its
-/// disk with it; the bundles once staged; prepare's files. Each removal it can't or may not make is named.
-fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> {
+/// Idempotent, never through a link: the VM stopped, removed once its commits are out (or nothing ever ran, or
+/// DISCARD), its disk with it; the bundles once staged (or DISCARD); prepare's files. Each removal it can't or may not
+/// make is named. Exit 0 only when no machine of the VM runs and none of its state is left (stopped and removed, or
+/// never there): pot may then delete `msb/` (review round 3, finding 1). 75 when `run` still holds the run; 1 with a
+/// line for everything else, the VM, its holder and record, the disk and the plan left as they are.
+#[allow(clippy::too_many_lines)] // what cleanup removes, in order, each kept one named
+fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Result<u8, Refusal> {
     let ctx = context_of(rundir);
     let refuse = |m: String| Refusal::new(&ctx, m);
     let abs = fs::canonicalize(rundir)
         .map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
     let f = Files::new(&abs);
     if f.dir.symlink_metadata().is_err() {
-        return Ok(());
+        return Ok(0);
     }
     if !is_real_dir(&f.dir) {
         return Err(refuse(format!("kept {}: not a folder", f.dir.display())));
     }
-    let _lock = Lock::take(&f, Duration::from_secs(15)).map_err(|e| refuse(e.text()))?;
+    let _lock = match Lock::take(&f, Duration::from_secs(15)) {
+        Ok(l) => l,
+        // `run` still holds the run: its VM may be running; nothing is touched, and pot asks again later
+        Err(NoLock::Busy(m)) => {
+            eprintln!("{}", visible(&refuse(m).to_string()));
+            return Ok(AFTER_BUSY);
+        }
+        Err(e) => return Err(refuse(e.text())),
+    };
     let mut kept: Vec<String> = vec![];
     let collected = is_own_file(&f.look("collected"));
     let started = f.has("started");
@@ -1777,7 +1827,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
             Ok(vm) => {
                 // a VM msb could not stop stays running, in its holder (round 2, finding 3)
                 let ok = vm.stop().map_err(|e| kept.push(e)).is_ok();
-                if lifecycle::may_remove_vm(collected, started) {
+                if discard || lifecycle::may_remove_vm(collected, started) {
                     home_free = ok && vm.remove().map_err(|e| kept.push(e)).is_ok();
                 } else {
                     if ok {
@@ -1817,7 +1867,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
             .filter(|p| p.extension().is_some_and(|x| x == "bundle"))
             .collect();
         for b in bundles {
-            if lifecycle::may_remove_bundles(staged) {
+            if discard || lifecycle::may_remove_bundles(staged) {
                 if let Err(e) = remove_tree(&b) {
                     kept.push(format!("{}: {e}", b.display()));
                 }
@@ -1857,7 +1907,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
         }
     }
     if kept.is_empty() {
-        Ok(())
+        Ok(0)
     } else {
         Err(refuse(kept.join("; ")))
     }
@@ -1935,7 +1985,7 @@ fn main() -> ExitCode {
             Ok(c) => after(c, rundir).map(|code| exit = code),
             Err(m) => Err(Refusal::new(&context_of(rundir), m.clone())),
         },
-        Verb::Cleanup { rundir } => cleanup(cfg.as_ref(), rundir),
+        Verb::Cleanup { rundir, discard } => cleanup(cfg.as_ref(), rundir, *discard).map(|code| exit = code),
     };
     match result {
         Ok(()) => ExitCode::from(exit),
@@ -2030,7 +2080,7 @@ mod tests {
         fs::create_dir(&configs).unwrap();
         let rels = seed_configs(&git, &p, &configs).unwrap();
         assert_eq!(rels, ["./.git/config", "./.git/modules/a/b/config"]);
-        let argv = seed_tar_argv(&bash, &tar, &p.clone, &configs, &rels);
+        let argv = seed_tar_argv(&bash, &tar, &p.clone, &configs, &seed_rels(&p), &rels);
         assert!(!argv.join(" ").contains("sekrit"));
         let out = d.join("out");
         fs::create_dir(&out).unwrap();
@@ -2060,6 +2110,70 @@ mod tests {
         assert!(top.contains("[submodule \"a/b\"]\n\tactive = true"), "{top}");
         assert!(sub.contains("worktree = ../../../../a/b"), "{sub}");
         assert_eq!(fs::read_to_string(out.join("README")).unwrap(), "kept\n");
+        remove_tree(&d).unwrap();
+    }
+
+    /// An expected config that can't be read stops the seed, and the first archive leaves out every expected config
+    /// whatever was read, so an original never follows (review round 3, finding 6); one that is not there is not
+    /// carried.
+    #[test]
+    fn an_unreadable_config_stops_the_seed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(git) = on_path("git") else {
+            eprintln!("skipped: no git on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-seed-unreadable-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        let clone = d.join("clone");
+        fs::create_dir_all(clone.join(".git/modules/a")).unwrap();
+        fs::write(clone.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        let sub = clone.join(".git/modules/a/config");
+        fs::write(
+            &sub,
+            "[remote \"origin\"]\n\turl = https://x.invalid/?sig=sekrit\n",
+        )
+        .unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut p = empty_plan();
+        p.clone = clone.display().to_string();
+        let scion = |name: &str| plan::Scion {
+            name: name.into(),
+            path: name.into(),
+            commit: "b".repeat(40),
+            key: plan::scion_key(name),
+        };
+        p.scions = vec![scion("a"), scion("missing")];
+        let configs = d.join("configs");
+        fs::create_dir(&configs).unwrap();
+        let readable = fs::read(&sub).is_ok(); // root reads it anyway
+        let got = seed_configs(&git, &p, &configs);
+        if !readable {
+            let e = got.unwrap_err();
+            assert!(
+                e.contains("the seed's git config can't be read") && e.contains("modules/a/config"),
+                "{e}"
+            );
+        }
+        // the exclusions are every expected config, the copies only what was made
+        let argv = seed_tar_argv(
+            "/b/bash",
+            "/t/tar",
+            &p.clone,
+            &configs,
+            &seed_rels(&p),
+            &["./.git/config".into()],
+        );
+        let j = argv.join(" ");
+        for x in [
+            "--exclude=./.git/config",
+            "--exclude=./.git/modules/a/config",
+            "--exclude=./.git/modules/missing/config",
+        ] {
+            assert!(j.contains(x), "{j}");
+        }
+        assert!(j.ends_with(" 3 --exclude=./.git/config --exclude=./.git/modules/a/config --exclude=./.git/modules/missing/config ./.git/config"), "{j}");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o600)).unwrap();
         remove_tree(&d).unwrap();
     }
 

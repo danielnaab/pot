@@ -25,7 +25,7 @@ pot-msb [--config CONFIG] probe|prepare|run|after|cleanup RUNDIR [--print]
 | `prepare` | Checks the policy and refuses what it can't carry out; places `RUNDIR/msb/` (the VM's name, `create.argv`, `plan.json`) and `before.json`. `--print` prints the msb commands and the guest's scripts and writes nothing ([Prepare](#prepare), [transcript](msb/prepare.md)) | 0, or 1 with one line |
 | `run` | Boots the VM, seeds the clone, runs the command, collects its commits, stops the VM ([Run](#run)) | the command's status; 143 when stopped; 1 when it refused before the command |
 | `after` | Recovers a VM whose commits did not all come back, then prints the run's `after` event: bwrap's, with core's `msblook.py` staging the bundles ([After](#after)) | 0; 75 with one line when it is not final: the run's `run` still holds it, or a recovery that can be retried ([After](#after)); pot asks again later; else 1 with one line |
-| `cleanup` | Stops and removes the run's VM once its commits are out, then what `prepare` placed; names what it kept ([Cleanup](#cleanup)) | 0, or 1 naming each removal kept |
+| `cleanup` | Stops and removes the run's VM once its commits are out (`--discard`: even when they are not), then what `prepare` placed; names what it kept ([Cleanup](#cleanup)) | 0 only when no machine of the VM runs and none of its state is left (pot may delete `msb/`); 75 with one line when `run` still holds the run; else 1 naming each removal kept |
 
 A refusal is one line on stderr, `pot (<context>): …`; a usage error is clap's, exit 2.
 
@@ -197,7 +197,9 @@ filesystem, no owners, xattrs or ACLs), unpacked as the caller's uid at the **wo
 disk. **The seed's git configs hold no URL:** the top's `.git/config` and each scion's `.git/modules/NAME/config`
 are left out of that tar and follow it in a second archive in the same stream (`tar --ignore-zeros` in the guest
 unpacks both), as copies with every `remote.*.url` and `pushurl`, `submodule.*.url` and `url.*.insteadOf` removed
-(host git, `git config --file` on pot's copies, no value an argument). A remote's or a mirror's URL can carry a
+(host git, `git config --file` on pot's copies, no value an argument). The first archive leaves out every expected
+config whatever was read; a config that is not there is not carried, and one that can't be read (unreadable, not a
+regular file) stops the seed: `the seed's git config can't be read: …`, a refusal before the command. A remote's or a mirror's URL can carry a
 credential or a signed query, and the guest is offline: nothing in it fetches or pushes, and the collect reads only
 refs and objects. A submodule whose URL went stays active (`submodule.NAME.active = true`), as its URL made it, so git
 in the guest sees the scions as before. The host clone keeps its config. So `same-path-clone` holds as under bubblewrap: the run's paths are the repository's, and the absorbed
@@ -214,13 +216,17 @@ hooks or fsmonitor:
 | `top.bundle` | `git bundle create - HEAD --branches --not BASE`, only when there are commits past the base | `bundleMax`, shared |
 | `KEY.bundle` | the same in each scion's git directory, `--not` the commit the clone records (KEY: `scion-` and its path with `%` as `%25` and `/` as `%2F`, so `a/b` is `scion-a%2Fb`, `a-b` `scion-a-b`, and a scion at `top` is never the top-level `top`) | `bundleMax`, shared |
 
-Each item is written to `NAME.part` and renamed into place once whole. pot-msb writes `collect.json` (`{ kernel,
+Each item is written to `NAME.part` and, once whole, renamed into place durably (the part's data synced, then the
+rename and its folder). A file at an item's final path is therefore always a success, whatever `collect.json` says or
+lacks: a collector that died after the rename and before the manifest loses nothing. pot-msb writes `collect.json` (`{ kernel,
 bootIdDiffers, items: { FILE: "ok" | "none" | "over cap (N bytes)" | "failed: …" | "gone: …" | "unreachable: …" },
 vm }`, `vm` `collected`, `gone: …` (msb has no such VM), `unreachable: …` (msb has it but could not start it again)
 or `not started`; an item nothing came back for is the `vm` word, so the look says why for each bundle), replaced
 whole (`collect.json.part`, renamed), and `collected` when every item is `ok` or `none`. **A later collect keeps what
 an earlier one took:** an `ok` item whose file is there, or a `none`, is never taken again, removed or given another
-entry (a bundle may be the only copy of its commits); only the rest is collected again.
+entry (a bundle may be the only copy of its commits), and a file at its final path counts as `ok` even when the
+manifest has no entry for it, a stale one, or none at all (and when the VM is found gone); only the rest is
+collected again.
 
 **Staged.** At `after`, core's `msblook.py` runs bwrap's own `clone_after` with three of its parts replaced, so the
 event and the staging are bubblewrap's: each bundle, a regular file opened never through a link, may name only
@@ -280,16 +286,19 @@ review` for a clone run whose pot died.
 `pot-run=RID`. Every run has its own `MSB_HOME` (`RUNDIR/msb/home`): no two runs share msb's database, image store or
 sockets, and msb run from a shell of the caller's does not see them (`MSB_HOME=RUNDIR/msb/home msb ls` does).
 
-`cleanup` is idempotent and never follows a link; it takes `msb/run.lock` (15 s), then:
+`cleanup` is idempotent and never follows a link; it takes `msb/run.lock`, waiting up to 15 s: when `run` still
+holds it, it touches nothing, says `pot (<context>): the msb backend's run is still running (pid N)` and exits 75.
+Then:
 
 1. `msb stop` the VM (a name msb does not have, `sandbox not found`, is stopped). When the stop fails, the VM is
    left running: nothing below waits for it, kills it or removes it, and its holder stays.
-2. `msb rm -f` it, with its disk, only once every item was collected (`msb/look/collected`) or when the command
-   never started, then `msb rm -f --label pot-run=RID` (any other VM of the run's in its msb home: lead decision
+2. `msb rm -f` it, with its disk, only once every item was collected (`msb/look/collected`), when the command
+   never started, or with `--discard` (`pot review RID --discard`; still only after msb confirmed the stop), then `msb rm -f --label pot-run=RID` (any other VM of the run's in its msb home: lead decision
    2's reaping by label; none is done); then waits for its `msb machine` process (msb's own program, `machine … --name NAME`), SIGKILL
    after 30 s. Otherwise the stopped VM and its disk are kept: `kept RUNDIR/msb/home: the VM's disk holds commits pot
    could not collect (pot review RID --discard removes it)`.
-3. The bundles, once `msblook.py` staged them all (`msb/look/staged`); until then they are the run's commits: `kept
+3. The bundles, once `msblook.py` staged them all (`msb/look/staged`) or with `--discard`; until then they are the
+   run's commits: `kept
    …/top.bundle: the run's commits, which after could not stage (pot review RID --discard removes them)`
    (`pot review --fetch` reads the staging only: it never stages a bundle).
 4. The holder (any left: a killed `run`'s) and its record `holder`, unless a machine of the VM still runs in it: then
@@ -298,9 +307,14 @@ sockets, and msb run from a shell of the caller's does not see them (`MSB_HOME=R
    `started`, `created`, `name` and `msb/home`. A kept disk keeps `started`, so a second cleanup keeps it too, and
    `plan.json`, so `after` can still recover from it. `collect.json` and `status` stay.
 
-Each removal it kept is named in one refusal (exit 1). **Who reaps an orphaned VM:** `run`'s teardown on every path
+Each removal it kept is named in one refusal (exit 1). **Exit 0 is a guarantee pot relies on:** no machine of the VM
+runs and none of its state is left (stopped and removed, or never there), no holder with a machine in it, no bundle
+that did not stage, so pot may delete `msb/` and the run folder. Anything else (msb could not stop or remove the VM,
+a disk with uncollected commits, unstaged bundles, a config that names no msb) is exit 1 with the VM, its holder and
+record, the disk and the plan left as they are, and pot keeps the run. **Who reaps an orphaned VM:** `run`'s teardown on every path
 out; pot's recovery (`after`, then `cleanup`); msb's own deadline, `maxDuration` and 30 minutes, which ends the VM but
-keeps its disk; and `pot review RID --discard` and pruning, which remove the run folder, `msb/` with it. There is no
+keeps its disk; and `pot review RID --discard` (`cleanup --discard`) and pruning, which remove the run folder,
+`msb/` with it, only once `cleanup` exited 0. There is no
 daemon.
 
 ## Confinement

@@ -475,6 +475,28 @@ class MsbLook(Fixture):
         self.assertTrue(0 < cpu <= 31, cpu)
         self.assertEqual(fsize, 1 << 30)
 
+    def test_the_group_is_signalled_before_its_leader_is_reaped(self):
+        # the leader stays unreaped (a zombie, holding its process group's id) until the group's SIGKILL is sent, so
+        # that id can never name another group by then
+        import time
+        import msblook as M
+        seen = []
+        real = os.killpg
+
+        def killpg(pgid, sig):
+            try:
+                with open(f"/proc/{pgid}/stat") as f:
+                    seen.append(f.read().rsplit(")", 1)[1].split()[0])
+            except OSError:
+                seen.append("reaped")
+            return real(pgid, sig)
+        with mock.patch.object(os, "killpg", killpg):
+            r = M.run_bounded([sys.executable, "-c", "pass"], time.monotonic() + 30)
+            self.assertEqual(r.returncode, 0)
+            self.assertIsNone(M.run_bounded([sys.executable, "-c", "import time; time.sleep(30)"], time.monotonic() + 0.5))
+        self.assertTrue(seen)
+        self.assertNotIn("reaped", seen)
+
     def test_the_look_after_the_staging_keeps_the_deadline(self):
         import time
         import msblook as M
@@ -504,6 +526,26 @@ class MsbLook(Fixture):
         self.collect(self.rd)
         got = self.msb_look()
         self.assertEqual((want["unsigned"], got["unsigned"], len(got["commits"])), (1, 1, 2))
+
+    def test_an_interrupted_legacy_staging_is_never_reused(self):
+        # an older pot staged into staging/ (unmarked) and died before its after: a branch of its in top.git, and
+        # a scion's under the old name. The new look stages afresh, and the old staging is set aside, whole
+        old = os.path.join(self.rd, "staging")
+        git(self.d, "init", "-q", "--bare", os.path.join(old, "top.git"))
+        git(self.d, "init", "-q", "--bare", os.path.join(old, "scion-sub.git"))
+        git(self.d, "--git-dir", os.path.join(old, "top.git"), "fetch", "-q", self.src, "+HEAD:refs/heads/stale")
+        self.one_commit()
+        got = self.msb_look()
+        self.assertNotIn("fetch_failed", got)
+        self.assertTrue(P.staging_marked(self.rd))
+        heads = git(self.d, "--git-dir", os.path.join(old, "top.git"), "for-each-ref", "--format=%(refname)")
+        self.assertNotIn("refs/heads/stale", heads)
+        self.assertIn("refs/heads/main", heads)
+        self.assertTrue(os.path.isdir(os.path.join(self.rd, "staging.legacy", "top.git")))
+        self.assertTrue(os.path.isdir(os.path.join(self.rd, "staging.legacy", "scion-sub.git")))
+        # removed with the clone
+        CL.remove_clone(os.path.join(self.d, "state"), self.rd)
+        self.assertFalse(os.path.exists(os.path.join(self.rd, "staging.legacy")))
 
     def test_usage(self):
         r = subprocess.run([sys.executable, "-I", "-S", os.path.join(HERE, "msblook.py")], capture_output=True, text=True)

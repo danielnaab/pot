@@ -2320,7 +2320,7 @@ def tidy_lost(host):
                     prog = backend_cmd(host, run_backend(rd))[1]
                 except C.Refusal:
                     continue
-                if cleanup_run(host, prog, rd, lost=True):
+                if cleanup_run(host, prog, rd, lost=True) == 0:
                     scratch_done(host, rd)
             continue
         if not re.fullmatch(r"[0-9a-f]{4}", n):
@@ -2515,12 +2515,15 @@ def note_placed(rundir, fd):
     write_list(fd, used)
 
 
-def cleanup_run(host, prog, rundir, lost=False):
+def cleanup_run(host, prog, rundir, lost=False, discard=False):
     """The backend's cleanup, under the placeholder locks: placeholders.json is first narrowed to what this run
     relied on that no live run still lists (the last one out removes it); then neither list stays, so a later
     cleanup of this run removes nothing another run placed since. LOST (tidy_lost): the run was found lost before
     the locks were taken; one whose list is held again under them (a start between creating its list and locking it)
-    is live, and left. Returns whether it cleaned up."""
+    is live, and left. Returns the backend's cleanup's exit status (0: its state is gone, policy.json/1), or None when
+    it left a live run alone. The lists stay when the cleanup failed, for the next one. DISCARD: `cleanup --discard`
+    (the msb backend's only, policy.json/1: pot review --discard, which may remove a stopped VM's uncollected
+    commits too)."""
     try:
         with open(os.path.join(rundir, "launch.json")) as f:
             launch = json.load(f)
@@ -2538,15 +2541,48 @@ def cleanup_run(host, prog, rundir, lost=False):
             busy = {p for rd, entries in other_lists(host, rundir) if pins_live(rd) for p, _ in entries}
             with open(os.path.join(rundir, "placeholders.json"), "w") as f:
                 json.dump([e for e in mine if e[0] not in busy], f)
-        subprocess.run([prog, "cleanup", rundir])
+        rc = subprocess.run([prog, "cleanup"] + (["--discard"] if discard else []) + [rundir]).returncode
+        if rc != 0:
+            return rc
         for n in ("placeholders.json", PINS_USED):
             try:
                 os.unlink(os.path.join(rundir, n))
             except OSError:
                 pass
-        return True
+        return 0
     finally:
         unlock(locks)
+
+
+def cleaned(host, rid, rd, ev=None, discard=False):
+    """Before pot deletes anything of run RID (its clone, staging, msb/; --discard, pruning): the backend's cleanup,
+    which must exit 0 (its state gone: policy.json/1). DISCARD (pot review --discard): the msb backend's cleanup
+    --discard, which may also remove a stopped VM's uncollected commits; plain cleanup never does, so pruning never
+    deletes them. None when it exited 0, else why not; the run is then kept whole."""
+    ev = R.read_log(os.path.join(rd, "log.jsonl")) if ev is None else ev
+    name = (R.first(ev, "start") or {}).get("backend")
+    try:
+        bname, prog = backend_cmd(host, name)
+    except C.Refusal:
+        if os.path.lexists(os.path.join(rd, "msb")):
+            return f"its backend {name} is not in this root, and msb/ holds that backend's state"
+        return None     # no backend of the root's ran it, and none left state here: nothing to clean
+    rc = cleanup_run(host, prog, rd, lost=True, discard=discard and bname == "msb")
+    if rc == 0:
+        return None
+    if rc is None:
+        return "it is still running"
+    if rc == AFTER_PENDING:
+        return "its backend's run still holds it"
+    return f"its backend's cleanup failed (exit {rc})"
+
+
+def removable(host, rid, rd):
+    """Pruning's check (clones.prune's cleanup): the run's backend cleaned up, else said so and kept."""
+    why = cleaned(host, rid, rd)
+    if why:
+        err(f"pot: kept run {rid}'s clone: {why}")
+    return why is None
 
 
 def clone_mode_checks(host, root, ctx, flags, clone):
@@ -2587,7 +2623,8 @@ def prepare_clone(host, root, rid, rundir, ctxname, flags):
         base, branch = CL.base_of(host.git, src["top"], flags.get("from"))
     except CL.CloneError as e:
         raise C.Refusal(f"pot ({ctxname}): {e}") from None
-    over, total, cap = CL.prune(host.state, root.get("clones") or {}, log, R.process_alive)
+    over, total, cap = CL.prune(host.state, root.get("clones") or {}, log, R.process_alive,
+                                cleanup=lambda rid, rd: removable(host, rid, rd))
     if over:
         names = ", ".join(f"pot review {i} --discard" for i, _ in over[:3])
         err(f"pot: the clones use {CL.human(total)}, over clones.maxSize ({(root.get('clones') or {}).get('maxSize', '20G')}); "
@@ -2948,18 +2985,20 @@ def run(host, root, context, flags, cmd):
                  f"run {rid} · {ctx['name']} · " + ("not started" if reported[-1] == "blocked" else "pot stopped"))
         if not background:
             # the run's own backend (--backend, the context's), never the root's default
+            clean = True
             if bprog and os.path.exists(os.path.join(rundir, "launch.json")):
-                cleanup_run(host, bprog, rundir)
+                clean = cleanup_run(host, bprog, rundir) == 0
             if used_fd is not None:
                 os.close(used_fd)
-            # F2: a dispatch refused before its start was logged leaves no clone without a record
-            if clone and not os.path.exists(os.path.join(rundir, "log.jsonl")):
+            # F2: a dispatch refused before its start was logged leaves no clone without a record (unless its
+            # backend's cleanup failed: then nothing of it is deleted, and the folder stays for a later look)
+            if clean and clone and not os.path.exists(os.path.join(rundir, "log.jsonl")):
                 try:
                     CL.remove_clone(host.state, rundir)
                 except CL.CloneError:
                     pass
             # C1: a run refused before its start was logged leaves no run folder either
-            if not os.path.exists(os.path.join(rundir, "log.jsonl")):
+            if clean and not os.path.exists(os.path.join(rundir, "log.jsonl")):
                 try:
                     CL.remove_run_dir(host.state, rundir)
                 except CL.CloneError:
@@ -5033,12 +5072,14 @@ def scion_staging(rd, path, paths):
     return sd, None if sd else "not in the run's staging"
 
 
-def staged_specs(host, sd, rn, moved=None, seed=None):
+def staged_specs(host, sd, rn, moved=None, seed=None, tips=None):
     """The refspecs that fetch staging SD into refs/remotes/RN/, each staged ref under its own name: refs/heads/B as
     RN/B, and the detached HEAD (refs/pot/head) as RN/detached. MOVED (the top's after event's refs, {name: commit
     prefix}): only those; `detached` is whichever of refs/heads/detached and refs/pot/head holds its commit. Else
     (a scion) every branch, and the HEAD unless it is still SEED. A detached HEAD whose destination a branch named
-    detached takes, at another commit, is a collision. Returns (specs, missing, collisions)."""
+    detached takes, at another commit, is a collision. TIPS (a scion's after event's tips, {ref: commit}): exactly
+    those, each where the staging must still hold it at that commit (else missing). Returns (specs, missing,
+    collisions)."""
     out = run_git(host, sd, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/pot/head").stdout
     have = dict(l.split(" ", 1) for l in git_lines(out) if " " in l)
     head, named = have.get("refs/pot/head"), have.get("refs/heads/detached")
@@ -5059,6 +5100,20 @@ def staged_specs(host, sd, rn, moved=None, seed=None):
                 take(f"refs/heads/{b}", b)
             else:
                 missing.append(b)
+        return specs, missing, clash
+    if tips is not None:
+        want = {str(r): str(o) for r, o in tips.items()}
+        for ref, o in sorted(want.items()):
+            if have.get(ref) != o:
+                missing.append(ref)
+            elif ref.startswith("refs/heads/"):
+                take(ref, ref[len("refs/heads/"):])
+        h, n = want.get("refs/pot/head"), want.get("refs/heads/detached")
+        if h and have.get("refs/pot/head") == h and h != n:
+            if n:
+                clash.append(f"a branch named detached and the detached HEAD both come back as {rn}/detached")
+            else:
+                take("refs/pot/head", "detached")
         return specs, missing, clash
     for ref in sorted(have):
         if ref.startswith("refs/heads/"):
@@ -5221,7 +5276,9 @@ def fetch_back(host, rec, ev, rd):
         if not gd or not os.path.isdir(gd):
             failed.append(f"{path}: no submodule repository at {C.canon_path(gd or os.path.join(src, path), host.home)}")
             continue
-        specs, missing, clash = staged_specs(host, ssd, rn, seed=m["commit"])
+        rec_ = scions.get(path) or {}
+        tips = rec_.get("tips") if isinstance(rec_.get("tips"), dict) else None
+        specs, missing, clash = staged_specs(host, ssd, rn, seed=m["commit"], tips=tips)
         failed += [f"{path}: {x}" for x in clash] + [f"{path}: {b}: not in the run's staging" for b in missing]
         if clash or missing:
             continue
@@ -5233,6 +5290,13 @@ def fetch_back(host, rec, ev, rd):
         if r.returncode != 0:
             failed.append(f"{path}: {r.stderr.strip()}")
             continue
+        if tips is None:
+            # an after event from before tips were recorded: the fetched refs must hold every commit it recorded
+            got = run_git(host, gd, "rev-list", *[sp.split(":", 1)[1] for sp in specs], "--not", m["commit"]).stdout.split()
+            lost = [x for x in rec_.get("commits") or [] if not any(g.startswith(str(x)) for g in got)]
+            if lost:
+                failed.append(f"{path}: {len(lost)} of its commits are not in the run's staging ({', '.join(map(str, lost[:3]))})")
+                continue
         refs.append(f"{path}: refs/remotes/{rn}/*")
     if after.get("fetch_failed"):
         # the host's staging itself failed: what it staged is fetched, but not every commit came back
@@ -5293,15 +5357,11 @@ def discard(host, rec, ev, rd):
     rid = rec["id"]
     if rec.get("recovering") and rd in PENDING:
         # a recovery left pending (its backend said so): --discard is the way out, once no run of the backend's
-        # holds it; the backend's cleanup first (its VM stopped, what it may remove removed), then the clone
+        # holds it
         pid = backend_holds(rd)
         if pid:
             raise C.Refusal(f"pot: run {rid}: its backend's run still holds it (pid {pid}): pot review {rid} --discard "
                             "once it ends")
-        try:
-            cleanup_run(host, backend_cmd(host, (R.first(ev, "start") or {}).get("backend"))[1], rd, lost=True)
-        except C.Refusal:
-            pass
         rec = {**rec, "state": "review"}
     if rec["state"] == "running":
         raise C.Refusal(f"pot: run {rid} is running")
@@ -5311,6 +5371,11 @@ def discard(host, rec, ev, rd):
     if c.get("discarded"):
         print(f"pot: run {rid}'s clone was discarded already ({c['discarded'][:10]})")
         return 0
+    # the backend's cleanup first (its VM stopped and gone, what it placed removed): nothing of the run is deleted
+    # unless it exited 0, and the run stays listed for another --discard
+    why = cleaned(host, rid, rd, ev, discard=True)
+    if why:
+        raise C.Refusal(f"pot: run {rid}: kept: {why}; pot review {rid} --discard again")
     size = CL.size_of(rd, None)
     CL.remove_clone(host.state, rd)
     log(rd, {"ev": "discard", "by": "host", "why": "person", "time": now_iso()})

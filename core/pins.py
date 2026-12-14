@@ -100,9 +100,19 @@ LAYOUT = "scion-keys 1\n"     # staging/layout: the staging names its scions by 
 
 
 def mark_staging(rundir):
-    """RUNDIR/staging/layout, written once as the staging is made (before any repository in it): the staging names
-    its scions by scion_key. A staging without it is an older pot's (old_scion_key)."""
+    """RUNDIR/staging/layout, written once as the staging is made (before any repository in it is opened, made or
+    reused): the staging names its scions by scion_key. A staging without it is an older pot's (old_scion_key). An
+    unmarked staging found here is an older pot's interrupted one (its after never logged: a completed run is never
+    staged again): never reused, it is set aside whole as RUNDIR/staging.legacy (removed with the clone), and this
+    staging starts empty."""
     d = os.path.join(rundir, "staging")
+    if staging_marked(rundir):
+        return
+    if os.path.lexists(d):
+        legacy = os.path.join(rundir, "staging.legacy")
+        if os.path.lexists(legacy):
+            raise OSError(f"{legacy} is there already: an older pot's staging set aside (pot review --discard)")
+        os.rename(d, legacy)
     os.makedirs(d, exist_ok=True)
     try:
         fd = os.open(os.path.join(d, "layout"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

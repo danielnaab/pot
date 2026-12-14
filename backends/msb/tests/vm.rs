@@ -709,6 +709,11 @@ fn a_bundle_over_the_cap_is_refused() {
         w.run.join("msb/home").is_dir(),
         "a second cleanup removed the uncollected disk"
     );
+    // pot review --discard: the stopped VM, its disk and the plan go, exit 0
+    let o = w.pot("cleanup").arg("--discard").output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert!(!w.run.join("msb/home").exists() && !w.run.join("msb/plan.json").exists());
+    w.gone(s);
 }
 
 /// SIGTERM stops the command (every process of the user's), collects its commits and ends the run with 143.
@@ -733,6 +738,15 @@ fn sigterm_ends_the_run_with_143_and_keeps_its_commits() {
         "{}",
         lines(&o)
     );
+    // cleanup likewise: 75, nothing touched (review round 3, finding 1)
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("the msb backend's run is still running"),
+        "{}",
+        lines(&o)
+    );
+    assert!(!vmm(&w.name).is_empty() && w.run.join("msb/plan.json").is_file());
     signal(&child, "-TERM");
     let code = wait(&mut child, Duration::from_secs(90));
     let mut err = String::new();
@@ -1262,4 +1276,56 @@ fn no_url_reaches_the_guest() {
         lines(&o)
     );
     assert_eq!(w.collect()["items"]["scion-scions%2Fsub.bundle"], "ok");
+}
+
+/// The collector dying right after a bundle's rename, before collect.json says so (review round 3, finding 2): the
+/// bundle at its final path is whole and kept, listed `ok`, never removed or taken again, whatever the manifest lacks.
+#[test]
+fn a_bundle_renamed_before_the_manifest_is_kept() {
+    let Some(s) = setup() else { return };
+    let script = format!(
+        "{COMMIT} -C scions/sub commit -q --allow-empty -m 'vm: scion' && {COMMIT} commit -q --allow-empty -m 'vm: top' && sync"
+    );
+    let w = World::new(
+        s,
+        "window",
+        &script,
+        &Opts {
+            scion: true,
+            ..Opts::default()
+        },
+    );
+    let bad = failing(
+        s,
+        &w,
+        "scion",
+        "$*",
+        "*/.git/modules/*",
+        "error: agent connection reset",
+    );
+    let o = with(&w, &bad, "run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let top = fs::read(w.look("top.bundle")).unwrap();
+    let when = fs::metadata(w.look("top.bundle")).unwrap().modified().unwrap();
+    // as if the collector died after top.bundle's rename: no manifest at all
+    fs::remove_file(w.look("collect.json")).unwrap();
+    let o = with(&w, &bad, "after");
+    assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
+    assert_eq!(fs::read(w.look("top.bundle")).unwrap(), top);
+    assert_eq!(
+        fs::metadata(w.look("top.bundle")).unwrap().modified().unwrap(),
+        when
+    );
+    assert_eq!(w.collect()["items"]["top.bundle"], "ok", "{}", w.collect());
+    // and with a stale entry for it
+    let mut c = w.collect();
+    c["items"]["top.bundle"] = "failed: exit 1".into();
+    fs::write(w.look("collect.json"), c.to_string()).unwrap();
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    assert_eq!(
+        fs::metadata(w.look("top.bundle")).unwrap().modified().unwrap(),
+        when
+    );
+    w.gone(s);
 }

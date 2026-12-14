@@ -235,13 +235,13 @@ def writable_tree(top):
 
 
 def remove_clone(state, rundir):
-    """clone/ and staging/ of one run, and msb/ (the msb backend's: its VM's state and what came back from it), only
+    """clone/ and staging/ of one run (and staging.legacy/, an older pot's interrupted staging set aside), and msb/ (the msb backend's: its VM's state and what came back from it), only
     under pot's own runs folder; links inside are removed, never followed."""
     runs = os.path.join(os.path.realpath(state), "runs") + "/"
     rd = os.path.realpath(rundir)
     if not rd.startswith(runs) or os.path.dirname(rd) + "/" != runs:
         raise CloneError(f"refusing to remove {rundir}: not a run folder of pot's state")
-    for d in ("clone", "staging", "msb"):
+    for d in ("clone", "staging", "staging.legacy", "msb"):
         p = os.path.join(rd, d)
         if os.path.islink(p):
             os.unlink(p)
@@ -287,9 +287,10 @@ def remove_run_dir(state, rundir):
         shutil.rmtree(rd, ignore_errors=True)
 
 
-def prune(state, clones_cfg, log, alive, now=None):
+def prune(state, clones_cfg, log, alive, now=None, cleanup=None):
     """keepDays and maxSize (Daniel's rule: pot never deletes unfetched commits on its own): only clones that
-    are fetched, discarded or hold no commits are removed. Returns the review runs to name when the clones
+    are fetched, discarded or hold no commits are removed, and each only once CLEANUP(id, run dir), the run's backend's
+    cleanup, says its state is gone (a run whose cleanup fails is kept whole, and counts as not removable). Returns the review runs to name when the clones
     still exceed maxSize: [(id, size)], oldest first, and the total."""
     now = now or datetime.datetime.now()
     keep = int(clones_cfg.get("keepDays", 14))
@@ -308,6 +309,9 @@ def prune(state, clones_cfg, log, alive, now=None):
         removable = rec["state"] != "review"
         size = size_of(rd, R.last(ev, "after"))
         if removable and now - end >= datetime.timedelta(days=keep):
+            if cleanup and not cleanup(rid, rd):
+                kept.append((end, rid, rd, size, False))
+                continue
             remove_clone(state, rd)
             log(rd, {"ev": "discard", "by": "host", "why": "keepDays", "time": now.isoformat(timespec="seconds")})
             continue
@@ -317,7 +321,7 @@ def prune(state, clones_cfg, log, alive, now=None):
     for end, rid, rd, size, removable in list(kept):
         if total <= cap:
             break
-        if removable:
+        if removable and (not cleanup or cleanup(rid, rd)):
             remove_clone(state, rd)
             log(rd, {"ev": "discard", "by": "host", "why": "maxSize", "time": now.isoformat(timespec="seconds")})
             total -= size

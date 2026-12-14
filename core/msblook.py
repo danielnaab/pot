@@ -139,9 +139,9 @@ BUNDLES_FAILED = []     # each bundle that did not stage: no `staged` marker
 
 def staging_repo(cfg, rundir, name, alternates):
     """bwrap's stage's staging repository: <run dir>/staging/<name>.git, bare, the source's objects as alternates."""
+    P.mark_staging(rundir)      # before any staging repository is made or reused
     sd = os.path.join(rundir, "staging", f"{name}.git")
     if not os.path.isdir(sd):
-        P.mark_staging(rundir)
         run_bounded([cfg["git"], "init", "-q", "--bare", sd], BUDGET["deadline"],
                     env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         if alternates and os.path.isdir(alternates):
@@ -178,13 +178,25 @@ def run_bounded(argv, deadline, pass_fds=(), env=None, cap=None, fsize=None):
                          pass_fds=pass_fds, env=env, start_new_session=True,
                          preexec_fn=limits(deadline, FSIZE_MAX if fsize is None else fsize))
 
-    def kill_group():
+    def exited(block):
+        """Whether the leader has ended, never reaping it (WNOWAIT): while it is a zombie its pid, the group's id,
+        is not reused, so the group's SIGKILL can only reach its own."""
+        try:
+            return os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT | (0 if block else os.WNOHANG)) is not None
+        except ChildProcessError:
+            return True
+
+    def end_group():
+        """SIGKILL to the whole group, its leader still unreaped, then the leader reaped once."""
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+        exited(True)
+        return p.wait()
     kept = {p.stdout: bytearray(), p.stderr: bytearray()}
     over = False
+    code = None
     sel = selectors.DefaultSelector()
     for f in kept:
         os.set_blocking(f.fileno(), False)
@@ -193,9 +205,7 @@ def run_bounded(argv, deadline, pass_fds=(), env=None, cap=None, fsize=None):
         while sel.get_map():
             left = deadline - time.monotonic()
             if left <= 0:
-                kill_group()
-                p.wait()
-                return None
+                break
             for key, _ in sel.select(min(left, 1.0)):
                 chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
@@ -206,17 +216,19 @@ def run_bounded(argv, deadline, pass_fds=(), env=None, cap=None, fsize=None):
                     over = True
                 if len(buf) < cap:
                     buf += chunk[:cap - len(buf)]
-        try:
-            code = p.wait(timeout=max(deadline - time.monotonic(), 0.01))
-        except subprocess.TimeoutExpired:
-            kill_group()
-            p.wait()
-            return None
+        while not sel.get_map() and not exited(False) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        done = not sel.get_map() and exited(False)
+        # the leader ended (its status kept, unreaped) or the deadline came: the group ends either way
+        code = end_group() if done else None
     finally:
-        kill_group()
+        if p.returncode is None:
+            end_group()
         sel.close()
         p.stdout.close()
         p.stderr.close()
+    if code is None:
+        return None
     r = subprocess.CompletedProcess(argv, code, bytes(kept[p.stdout]), bytes(kept[p.stderr]))
     r.overflow = over
     return r
@@ -272,6 +284,7 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     """bwrap's stage, from the run's bundle: refs/heads/* and HEAD (as refs/pot/head) into
     <run dir>/staging/<name>.git. NAME is `top` or a scion's key (pins.scion_key), the bundle look/NAME.bundle.
     Returns the staging directory, or None (a failure is in FETCH_FAILED)."""
+    P.mark_staging(rundir)      # an older pot's interrupted staging set aside before anything else
     file = f"{name}.bundle"
     shown = P.scion_path(name)
     prefix = f"{shown} " if shown is not None else ""

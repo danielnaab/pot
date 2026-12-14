@@ -430,7 +430,9 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
 - **Keeping clones.** A clone stays until `pot review ID --discard`. Removing a clone never follows a link: a link
   in it is removed, never entered, so a folder it points to keeps its contents and mode. At each clone-mode start, `clones.keepDays`
   (default 14) and `clones.maxSize` (default `"20G"`) remove clones that were fetched, discarded or have no
-  commits, oldest first; never a running one, and **never unfetched commits**. Still over the size cap, pot names
+  commits, oldest first; never a running one, and **never unfetched commits**. Each only once its backend's
+  `cleanup` exited 0; otherwise it is kept whole and pot says `pot: kept run 1ac1's clone: its backend's cleanup
+  failed (exit 1)`. Still over the size cap, pot names
   up to three runs waiting for review: `pot: the clones use 189.7 MB, over clones.maxSize (20G); the oldest still
   in review: pot review 9b0e --discard, pot review c41d --discard`.
 - <a id="nested-dispatch"></a>**Inside a run,** `pot dispatch`, `pot --clone` and `--detach` are refused (exit 1): `pot (work): pot dispatch is
@@ -1786,7 +1788,10 @@ pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [-
   run is not marked fetched, so its staging is kept. Each ref keeps its name (a branch named `detached` is
   `pot-<id>/detached`); a detached `HEAD` that would land there too, at another commit, is refused, never fetched over
   it: `a branch named detached and the detached HEAD both come back as pot-1ac1/detached`. A submodule's detached
-  `HEAD` still at its gitlink is not fetched. A run staged by pot 0.11 or earlier (no `staging/layout`) is read by
+  `HEAD` still at its gitlink is not fetched. A submodule's after event records each ref the run moved and its
+  commit (`tips`); the staging must still hold each, else `pot: fetching run 1ac1: scions/sbd: refs/heads/b: not in
+  the run's staging`. For an older record without them, the fetched refs must hold every commit it recorded: `…:
+  scions/sbd: 1 of its commits are not in the run's staging (…)`. A run staged by pot 0.11 or earlier (no `staging/layout`) is read by
   the old names, and a name two of its submodules shared is refused: `scions/a/b: an older pot staged scions/a/b and
   scions/a-b together (scions-a-b.git): pot review --discard`. A submodule's line appears only for a submodule
   with commits; a run whose
@@ -1794,7 +1799,13 @@ pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [-
   commits: `pot: run 1ac1 has no commits to fetch` (exit 0). Refused (exit 1): `pot: run 1ac1 worked in place:
   there is nothing to fetch`; `pot: run 1ac1 is running`; `pot: run 1ac1's clone was discarded (2026-11-17); its
   log stays: pot runs 1ac1`; `pot: run 1ac1's repository DIR is gone`.
-- **`pot review RUN --discard`** removes the run's clone and staging from pot's state, and keeps its log:
+- **`pot review RUN --discard`** runs the run's backend's `cleanup` first (for the msb backend `cleanup --discard`:
+  its VM stopped and gone, with a disk or bundles whose commits never came back; pruning's plain `cleanup` keeps
+  those, so it never deletes uncollected commits). Only when that exits 0 does it remove anything: otherwise it removes nothing of the run (clone, staging,
+  `msb/`), the run stays listed, and it is refused (exit 1) with the backend's own line on stderr and `pot: run 1ac1:
+  kept: its backend's cleanup failed (exit 1); pot review 1ac1 --discard again` (`… kept: its backend's run still
+  holds it; …` when the backend says its run still holds the run). Then it removes the run's clone and staging
+  from pot's state, and keeps its log:
   `pot: discarded run 1ac1's clone (189.7 MB); its log stays: pot runs 1ac1`, then, for each fetched ref,
   `  the fetched refs stay: git branch -r -d pot-1ac1/main`. Refused: a running run, and one that worked in place
   (`… it has no clone`). A dispatch stopped with 125 has a clone too, and `--discard` removes it with the same
@@ -2411,7 +2422,7 @@ The message says why. `pot` never runs the command with a weaker policy, a weake
 |---|---|
 | `runs/<id>/` | Each run's `policy.json`, `log.jsonl` (its record, [runs/2](../../contracts/runs-2.md)), `README.md`, `denials` and its other files. `<id>` is four hex digits. A 125 leaves one too, with its `stop` event. |
 | `runs/<id>/clone/` | A [dispatch](#dispatch) run's clone, with its submodules in `clone/.git/modules/`. Removed by `pot review ID --discard`, or by `keepDays` and `maxSize` once it needs no review. |
-| `runs/<id>/staging/<key>.git` | The host's bare copies of the clone's branches and its detached `HEAD` (`top.git`, or for a submodule `scion-` and its path with `%` as `%25` and `/` as `%2F`: `scions/sbd` is `scion-scions%2Fsbd.git`), which `--fetch` reads. `staging/layout` marks this layout; a run staged by pot 0.11 or earlier has none, and a submodule's staging under its path with `/` as `-`, which `--fetch` still reads. |
+| `runs/<id>/staging/<key>.git` | The host's bare copies of the clone's branches and its detached `HEAD` (`top.git`, or for a submodule `scion-` and its path with `%` as `%25` and `/` as `%2F`: `scions/sbd` is `scion-scions%2Fsbd.git`), which `--fetch` reads. `staging/layout` marks this layout (an older pot's interrupted, unmarked staging is set aside whole as `runs/<id>/staging.legacy/`, never reused, and removed with the clone); a run staged by pot 0.11 or earlier has none, and a submodule's staging under its path with `/` as `-`, which `--fetch` still reads. |
 | `runs/<id>/output.log` | A `--detach` run's output. |
 | `trees/<id>/slot-N` | The siblings' slots of the tree whose top run is `<id>` (16 files, each held with `flock` by a sibling's broker while it runs); removed when that run ends. |
 | `state/<hash>/<name>` | A `state` request's directory, one per kit, workspace (or `none`) and context; or per kit for `shared`. |
