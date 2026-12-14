@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -497,6 +498,33 @@ class MsbLook(Fixture):
         self.assertTrue(seen)
         self.assertNotIn("reaped", seen)
 
+    def test_sigchld_ignored_by_the_caller(self):
+        # inherited SIGCHLD=SIG_IGN would make the kernel reap the leader at once (its group id free for reuse):
+        # run_bounded restores the default, in pot and in git, before it starts one
+        code = textwrap.dedent(f"""\
+            import signal, sys, time
+            sys.path.insert(0, {HERE!r})
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            import msblook as M
+            r = M.run_bounded(["sh", "-c", "grep SigIgn /proc/self/status; exit 3"], time.monotonic() + 30)
+            ign = int(r.stdout.split()[1], 16)
+            print(r.returncode, bool(ign & (1 << (signal.SIGCHLD - 1))), signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
+            """)
+        r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.split(), ["3", "False", "True"], r.stderr)
+
+    def test_no_group_signal_without_the_leader(self):
+        # waitid's ECHILD: the leader's ownership is not established, so its numeric group is never signalled
+        import time
+        import msblook as M
+        sent = []
+
+        def waitid(*a):
+            raise ChildProcessError(10, "No child processes")
+        with mock.patch.object(os, "waitid", waitid), mock.patch.object(os, "killpg", lambda *a: sent.append(a)):
+            M.run_bounded([sys.executable, "-c", "pass"], time.monotonic() + 30)
+        self.assertEqual(sent, [])
+
     def test_the_look_after_the_staging_keeps_the_deadline(self):
         import time
         import msblook as M
@@ -546,6 +574,38 @@ class MsbLook(Fixture):
         # removed with the clone
         CL.remove_clone(os.path.join(self.d, "state"), self.rd)
         self.assertFalse(os.path.exists(os.path.join(self.rd, "staging.legacy")))
+
+    def test_an_interrupted_migration_is_finished(self):
+        # pot died after setting the old staging aside: an empty unmarked staging (or a staging.new holding only its
+        # marker) beside staging.legacy is its own unfinished replacement, completed, never refused
+        legacy = os.path.join(self.rd, "staging.legacy")
+        git(self.d, "init", "-q", "--bare", os.path.join(legacy, "top.git"))
+        os.makedirs(os.path.join(self.rd, "staging"))
+        self.one_commit()
+        got = self.msb_look()
+        self.assertNotIn("fetch_failed", got)
+        self.assertTrue(P.staging_marked(self.rd))
+        self.assertTrue(os.path.isdir(os.path.join(legacy, "top.git")))
+
+    def test_a_replacement_interrupted_before_its_rename(self):
+        legacy = os.path.join(self.rd, "staging.legacy")
+        git(self.d, "init", "-q", "--bare", os.path.join(legacy, "top.git"))
+        os.makedirs(os.path.join(self.rd, "staging.new"))
+        with open(os.path.join(self.rd, "staging.new", "layout"), "w") as f:
+            f.write(P.LAYOUT)
+        self.one_commit()
+        got = self.msb_look()
+        self.assertNotIn("fetch_failed", got)
+        self.assertTrue(P.staging_marked(self.rd))
+        self.assertFalse(os.path.exists(os.path.join(self.rd, "staging.new")))
+
+    def test_an_unmarked_staging_with_repositories_beside_a_legacy_one_is_refused(self):
+        git(self.d, "init", "-q", "--bare", os.path.join(self.rd, "staging.legacy", "top.git"))
+        git(self.d, "init", "-q", "--bare", os.path.join(self.rd, "staging", "top.git"))
+        self.one_commit()
+        got = self.msb_look()
+        self.assertIn("staging.legacy", got.get("fetch_failed") or "")
+        self.assertFalse(self.staged())
 
     def test_usage(self):
         r = subprocess.run([sys.executable, "-I", "-S", os.path.join(HERE, "msblook.py")], capture_output=True, text=True)

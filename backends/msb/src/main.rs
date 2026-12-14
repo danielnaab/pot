@@ -783,7 +783,8 @@ struct Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        if !holder::machines(&self.holder, &self.name).is_empty() {
+        // only a namespace that provably holds nothing but the holder (round 4, finding 1)
+        if !holder::occupants(&self.holder).is_ok_and(|o| o.is_empty()) {
             return;
         }
         holder::kill(&self.holder);
@@ -1855,7 +1856,38 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
         }
         home_free = true;
     }
-    // the bundles: the run's commits until core's msblook staged them
+    // the holder goes with the VM (a vm_for's ended with its Vm; this is one a killed run left, or one whose VM could
+    // not be named) only once its namespace provably holds nothing but the holder: whatever else runs there, named or
+    // not, or a namespace that can't be read, keeps it and its record, for `after` (round 4, finding 1)
+    let mut placed = vec!["create.argv"];
+    let holder_free = match f.holder() {
+        None => true,
+        Some(h) => match holder::occupants(&h) {
+            Ok(o) if o.is_empty() => {
+                holder::kill(&h);
+                placed.push("holder");
+                true
+            }
+            Ok(o) => {
+                kept.push(format!(
+                    "kept the run's holder (pid {}): its VM still runs, which cleanup could not establish stopped (pid {} in its namespace)",
+                    h.pid1,
+                    o.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+                ));
+                false
+            }
+            Err(e) => {
+                kept.push(format!(
+                    "kept the run's holder (pid {}): what runs in it can't be told: {e}",
+                    h.pid1
+                ));
+                false
+            }
+        },
+    };
+    // the VM is gone for certain: removed (or never there), and nothing left in its holder
+    let vm_gone = home_free && holder_free;
+    // the bundles: the run's commits until core's msblook staged them; --discard removes them only once the VM is gone
     let look = f.dir.join("look");
     if is_real_dir(&look) {
         let staged = is_own_file(&f.look("staged"));
@@ -1867,7 +1899,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
             .filter(|p| p.extension().is_some_and(|x| x == "bundle"))
             .collect();
         for b in bundles {
-            if discard || lifecycle::may_remove_bundles(staged) {
+            if (discard && vm_gone) || lifecycle::may_remove_bundles(staged) {
                 if let Err(e) = remove_tree(&b) {
                     kept.push(format!("{}: {e}", b.display()));
                 }
@@ -1881,24 +1913,10 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
             }
         }
     }
-    // the holder goes with the VM (a vm_for's ended with its Vm; this is one a killed run left), never while a machine
-    // of the VM still runs in it: it stays then, and its record with it, for `after`
-    let mut placed = vec!["create.argv"];
-    match f.holder() {
-        Some(h) if !holder::machines(&h, &f.name().unwrap_or_default()).is_empty() => kept.push(format!(
-            "kept the run's holder (pid {}): its VM still runs, which msb could not stop",
-            h.pid1
-        )),
-        Some(h) => {
-            holder::kill(&h);
-            placed.push("holder");
-        }
-        None => placed.push("holder"),
-    }
     // `started` and the plan go with the VM only: kept beside a kept disk, `started` keeps a second cleanup from
     // removing that disk as a VM whose command never ran, and `after` recovers from the plan (msblook reads its
     // bundleMax)
-    if home_free {
+    if vm_gone {
         placed.extend(["plan.json", "started", "created", "name"]);
     }
     for n in placed {

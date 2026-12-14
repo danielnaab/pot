@@ -297,14 +297,17 @@ Then:
    2's reaping by label; none is done); then waits for its `msb machine` process (msb's own program, `machine … --name NAME`), SIGKILL
    after 30 s. Otherwise the stopped VM and its disk are kept: `kept RUNDIR/msb/home: the VM's disk holds commits pot
    could not collect (pot review RID --discard removes it)`.
-3. The bundles, once `msblook.py` staged them all (`msb/look/staged`) or with `--discard`; until then they are the
+3. The bundles, once `msblook.py` staged them all (`msb/look/staged`), or with `--discard` once the VM is gone for
+   certain (removed or never there, its holder empty: step 4), never after a failed stop; until then they are the
    run's commits: `kept
    …/top.bundle: the run's commits, which after could not stage (pot review RID --discard removes them)`
    (`pot review --fetch` reads the staging only: it never stages a bundle).
-4. The holder (any left: a killed `run`'s) and its record `holder`, unless a machine of the VM still runs in it: then
-   both stay, `kept the run's holder (pid N): its VM still runs, which msb could not stop`. Then `create.argv`, and,
-   once the VM is gone, `plan.json`,
-   `started`, `created`, `name` and `msb/home`. A kept disk keeps `started`, so a second cleanup keeps it too, and
+4. The holder (any left: a killed `run`'s, or one whose VM could not be named because `msb/name` is missing or
+   invalid) and its record `holder`, only once its PID namespace provably holds nothing but the holder's own three
+   processes. Anything else there, a machine whatever its name or an msb client, keeps both: `kept the run's holder
+   (pid N): its VM still runs, which cleanup could not establish stopped (pid M in its namespace)`; so does a
+   namespace that can't be read (`… what runs in it can't be told: …`). This is done before step 3. Then
+   `create.argv`, and, once the VM is gone for certain, `plan.json`, `started`, `created`, `name` and `msb/home`. A kept disk keeps `started`, so a second cleanup keeps it too, and
    `plan.json`, so `after` can still recover from it. `collect.json` and `status` stay.
 
 Each removal it kept is named in one refusal (exit 1). **Exit 0 is a guarantee pot relies on:** no machine of the VM

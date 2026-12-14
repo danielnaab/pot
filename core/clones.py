@@ -241,7 +241,7 @@ def remove_clone(state, rundir):
     rd = os.path.realpath(rundir)
     if not rd.startswith(runs) or os.path.dirname(rd) + "/" != runs:
         raise CloneError(f"refusing to remove {rundir}: not a run folder of pot's state")
-    for d in ("clone", "staging", "staging.legacy", "msb"):
+    for d in ("clone", "staging", "staging.legacy", "staging.new", "msb"):
         p = os.path.join(rd, d)
         if os.path.islink(p):
             os.unlink(p)

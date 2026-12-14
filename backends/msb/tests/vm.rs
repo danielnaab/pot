@@ -1329,3 +1329,63 @@ fn a_bundle_renamed_before_the_manifest_is_kept() {
     );
     w.gone(s);
 }
+
+/// msb/name lost while the VM runs (review round 4, finding 1): cleanup can't name the VM, so it can't establish that
+/// it stopped; it keeps the holder (whatever runs in its namespace counts, not a name), its record, the disk and the
+/// bundles, plain or with --discard, and exits 1.
+#[test]
+fn cleanup_without_a_name_keeps_a_running_vm() {
+    let Some(s) = setup() else { return };
+    let script = format!(
+        "{COMMIT} -C scions/sub commit -q --allow-empty -m 'vm: scion' && {COMMIT} commit -q --allow-empty -m 'vm: top' && sync"
+    );
+    let w = World::new(
+        s,
+        "noname",
+        &script,
+        &Opts {
+            scion: true,
+            ..Opts::default()
+        },
+    );
+    // the scion's bundle fails and msb can't stop the VM: it is left running, top.bundle beside it
+    let bad = failing(
+        s,
+        &w,
+        "stopscion",
+        "$*",
+        "stop*|*/.git/modules/*",
+        "error: agent connection reset",
+    );
+    let o = with(&w, &bad, "run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert!(
+        !vmm(&w.name).is_empty(),
+        "the VM msb could not stop is not running"
+    );
+    assert!(w.look("top.bundle").is_file());
+    let name = fs::read(w.run.join("msb/name")).unwrap();
+    fs::remove_file(w.run.join("msb/name")).unwrap();
+    for discard in [false, true] {
+        let mut c = w.pot("cleanup");
+        if discard {
+            c.arg("--discard");
+        }
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "--discard {discard}: {}", lines(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("kept the run's holder"),
+            "{}",
+            lines(&o)
+        );
+        assert!(!vmm(&w.name).is_empty(), "cleanup ended a VM it could not name");
+        assert!(!holders(&w.name).is_empty() && w.run.join("msb/holder").is_file());
+        assert!(w.look("top.bundle").is_file() && w.run.join("msb/home").is_dir());
+        assert!(w.run.join("msb/plan.json").is_file());
+    }
+    // its name back: after collects what is left, and the VM goes
+    fs::write(w.run.join("msb/name"), name).unwrap();
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    w.gone(s);
+}

@@ -46,7 +46,8 @@ v2.14.0's `sandbox` on).
   `%25` and `/` as `%2F` (`staging/scion-a%2Fb.git`); the msb backend's bundles are named the same way
   (`msb/look/scion-a%2Fb.bundle`). New staging is marked (`staging/layout`), and `--fetch` reads an unmarked run, an
   earlier pot's, by the old names, refusing a name two of its scions shared. An older pot's interrupted staging
-  (unmarked, its after never logged) is never reused: it is set aside whole as `staging.legacy/`.
+  (unmarked, its after never logged) is never reused: it is set aside whole as `staging.legacy/`, and the new staging
+  is built marked (`staging.new/`, then renamed), so a second interruption is finished next time, never refused.
 - **A recovery that can be retried is no longer recorded as final.** With the msb backend, killing pot alone left its
   backend's run going; a `pot runs` that came first got a failed look after 15 seconds and recorded it as the run's
   `after` event, so the run's commits were never collected. The same happened when a recovery failed for a reason
@@ -68,7 +69,8 @@ v2.14.0's `sandbox` on).
   and `bundleMax` bytes across all the run's bundles, gives every git call one 600-second deadline and keeps at most
   64 KiB of its output, and fetches each bundle once, fsck first, installing no ref of a bundle that fails. Each git
   call runs in its own process group, killed whole at the deadline and once it ends (its leader reaped only after,
-  so the group's id is never another's), with CPU-time and file-size limits; the host's
+  so the group's id is never another's; SIGCHLD set to its default first, and no signal once the leader is not
+  pot's to wait for), with CPU-time and file-size limits; the host's
   look after the staging (the same as bubblewrap's) runs under the same deadline, and bubblewrap's look reads every
   commit's header in one call, not one call per commit.
 

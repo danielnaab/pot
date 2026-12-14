@@ -193,6 +193,44 @@ pub fn machines(h: &Holder, name: &str) -> Vec<i32> {
         .collect()
 }
 
+/// The processes in the holder's PID namespace that are not the holder's own (PID 1, the inner bubblewrap, the
+/// sleep): a machine of the VM, whatever its name, or an msb client. Empty when the holder is gone (the kernel ended
+/// everything in its namespace with it). `Err` when it can't be told: the holder may be ended only on `Ok` of none
+/// (review round 4, finding 1).
+pub fn occupants(h: &Holder) -> Result<Vec<i32>, String> {
+    if ino(&format!("/proc/{}/ns/pid", h.pid1)) != Some(h.pidns) {
+        return Ok(vec![]);
+    }
+    let inner = fs::read_to_string(format!("/proc/{}/status", h.sleep))
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("PPid:"))
+                .and_then(|v| v.trim().parse::<i32>().ok())
+        });
+    let procs: Vec<(i32, Option<u64>)> = fs::read_dir("/proc")
+        .map_err(|e| format!("/proc: {e}"))?
+        .flatten()
+        .filter_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            Some((pid, ino(&format!("/proc/{pid}/ns/pid"))))
+        })
+        .collect();
+    Ok(others(h, inner, &procs))
+}
+
+/// PROCS' pids (each with its PID namespace's inode, when it could be read) in the holder's namespace that are not
+/// PID 1, the sleep or the sleep's parent INNER (the inner bubblewrap). Without INNER, nothing but PID 1 and the
+/// sleep is the holder's.
+pub fn others(h: &Holder, inner: Option<i32>, procs: &[(i32, Option<u64>)]) -> Vec<i32> {
+    procs
+        .iter()
+        .filter(|(_, ns)| *ns == Some(h.pidns))
+        .map(|(pid, _)| *pid)
+        .filter(|pid| *pid != h.pid1 && *pid != h.sleep && Some(*pid) != inner)
+        .collect()
+}
+
 /// End the holder, and with it every process in the run's PID namespace (the kernel kills them with PID 1). A holder
 /// already gone, or a pid that is another process now, is done.
 pub fn kill(h: &Holder) {
@@ -223,6 +261,32 @@ fn kill_pid1(pid1: i32, pidns: Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever else is in the holder's namespace counts, named or not; the holder's own three never do, and a
+    /// process of another namespace (or one whose namespace could not be read) is not in it.
+    #[test]
+    fn what_else_is_in_the_namespace() {
+        let h = Holder {
+            pid1: 100,
+            sleep: 102,
+            user: 1,
+            user2: 2,
+            pidns: 9,
+        };
+        let procs = [
+            (100, Some(9)),
+            (101, Some(9)),
+            (102, Some(9)),
+            (7, Some(8)),
+            (8, None),
+        ];
+        assert_eq!(others(&h, Some(101), &procs), Vec::<i32>::new());
+        let mut busy = procs.to_vec();
+        busy.push((140, Some(9)));
+        assert_eq!(others(&h, Some(101), &busy), [140]);
+        // the inner bubblewrap unknown: it counts, so the holder stays
+        assert_eq!(others(&h, None, &procs), [101]);
+    }
 
     #[test]
     fn the_record_reads_back_strictly() {

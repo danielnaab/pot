@@ -161,6 +161,8 @@ def limits(deadline, fsize):
         cpu = max(1, int(deadline - time.monotonic()) + 1)
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
         resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+        import signal
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)      # git's own children reaped by git, never auto-reaped
     return apply
 
 
@@ -174,26 +176,38 @@ def run_bounded(argv, deadline, pass_fds=(), env=None, cap=None, fsize=None):
     cap = OUTPUT_MAX if cap is None else cap
     if time.monotonic() >= deadline:
         return None
+    # SIGCHLD at its default, here and in git (limits): ignored, the kernel would reap the leader at once, and its
+    # pid, the group's id, could name another group before the group's SIGKILL
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          pass_fds=pass_fds, env=env, start_new_session=True,
                          preexec_fn=limits(deadline, FSIZE_MAX if fsize is None else fsize))
 
+    owned = [True]      # whether the leader is still ours to wait for (waitid never said ECHILD)
+
     def exited(block):
         """Whether the leader has ended, never reaping it (WNOWAIT): while it is a zombie its pid, the group's id,
-        is not reused, so the group's SIGKILL can only reach its own."""
+        is not reused, so the group's SIGKILL can only reach its own. ECHILD (someone reaped it): ended, and its
+        group's id no longer ours to signal."""
         try:
             return os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT | (0 if block else os.WNOHANG)) is not None
         except ChildProcessError:
+            owned[0] = False
             return True
 
     def end_group():
-        """SIGKILL to the whole group, its leader still unreaped, then the leader reaped once."""
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        """SIGKILL to the whole group, its leader still unreaped (never once ownership is lost), then the leader
+        reaped once."""
+        if owned[0]:
+            exited(False)       # an ECHILD here, before any signal, keeps the group's id unsignalled
+        if owned[0]:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         exited(True)
-        return p.wait()
+        code = p.wait()
+        return code if owned[0] else None     # no status of a leader we did not reap ourselves
     kept = {p.stdout: bytearray(), p.stderr: bytearray()}
     over = False
     code = None

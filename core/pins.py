@@ -100,26 +100,37 @@ LAYOUT = "scion-keys 1\n"     # staging/layout: the staging names its scions by 
 
 
 def mark_staging(rundir):
-    """RUNDIR/staging/layout, written once as the staging is made (before any repository in it is opened, made or
-    reused): the staging names its scions by scion_key. A staging without it is an older pot's (old_scion_key). An
-    unmarked staging found here is an older pot's interrupted one (its after never logged: a completed run is never
-    staged again): never reused, it is set aside whole as RUNDIR/staging.legacy (removed with the clone), and this
-    staging starts empty."""
+    """RUNDIR/staging/layout, there before any repository in the staging is opened, made or reused: the staging
+    names its scions by scion_key. A staging without it is an older pot's (old_scion_key). An unmarked staging found
+    here is an older pot's interrupted one (its after never logged: a completed run is never staged again): never
+    reused, it is set aside whole as RUNDIR/staging.legacy (removed with the clone). The replacement is built as
+    RUNDIR/staging.new with its marker, then renamed into place, so it is never seen unmarked. Interrupted, either
+    step is finished next time: a staging.new that holds only its marker is used, and an unmarked staging that holds
+    nothing beside staging.legacy (an older pot of this release's making) is removed. An unmarked staging with
+    anything in it beside staging.legacy is refused, never guessed."""
     d = os.path.join(rundir, "staging")
     if staging_marked(rundir):
         return
+    legacy, new = os.path.join(rundir, "staging.legacy"), os.path.join(rundir, "staging.new")
     if os.path.lexists(d):
-        legacy = os.path.join(rundir, "staging.legacy")
-        if os.path.lexists(legacy):
-            raise OSError(f"{legacy} is there already: an older pot's staging set aside (pot review --discard)")
-        os.rename(d, legacy)
-    os.makedirs(d, exist_ok=True)
-    try:
-        fd = os.open(os.path.join(d, "layout"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        return
+        if not os.path.lexists(legacy):
+            os.rename(d, legacy)
+        elif os.path.isdir(d) and not os.path.islink(d) and not os.listdir(d):
+            os.rmdir(d)
+        else:
+            raise OSError(f"{d} is unmarked beside {legacy} (an older pot's staging set aside): pot review --discard")
+    if os.path.lexists(new):
+        names = os.listdir(new) if os.path.isdir(new) and not os.path.islink(new) else None
+        if names is None or set(names) - {"layout"}:
+            raise OSError(f"{new} holds more than a new staging's marker: pot review --discard")
+        for n in names:
+            os.unlink(os.path.join(new, n))
+    else:
+        os.mkdir(new, 0o700)
+    fd = os.open(os.path.join(new, "layout"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(LAYOUT)
+    os.rename(new, d)
 
 
 def staging_marked(rundir):
