@@ -10,6 +10,7 @@ mod capped;
 mod config;
 mod confine;
 mod guest;
+mod holder;
 mod lifecycle;
 mod plan;
 mod probe;
@@ -157,14 +158,38 @@ impl Files {
     fn collect(&self) -> Option<Collect> {
         serde_json::from_slice(&read_own(&self.look("collect.json")).ok()?).ok()
     }
+    /// The run's holder, as `msb/holder` records it.
+    fn holder(&self) -> Option<holder::Holder> {
+        holder::Holder::parse(&String::from_utf8(read_own(&self.at("holder")).ok()?).ok()?)
+    }
 }
 
 /// The run's lock (`msb/run.lock`, flock): `run` holds it for its whole life, `after` and `cleanup` wait for it.
 struct Lock(#[allow(dead_code)] fs::File);
 
+/// `after`'s exit when `run` still holds the run (core's `AFTER_BUSY`): nothing on stdout, one line on stderr; pot asks
+/// again later.
+const AFTER_BUSY: u8 = 75;
+
+/// Why the lock was not taken.
+enum NoLock {
+    /// `run` holds it still (its message).
+    Busy(String),
+    /// The lock file could not be opened.
+    Failed(String),
+}
+
+impl NoLock {
+    fn text(self) -> String {
+        match self {
+            NoLock::Busy(m) | NoLock::Failed(m) => m,
+        }
+    }
+}
+
 impl Lock {
     /// Take it, waiting up to WAIT; the pid of the run that holds it otherwise.
-    fn take(f: &Files, wait: Duration) -> Result<Lock, String> {
+    fn take(f: &Files, wait: Duration) -> Result<Lock, NoLock> {
         use std::io::{Read as _, Seek as _, Write as _};
         use std::os::unix::fs::OpenOptionsExt as _;
         let path = f.at("run.lock");
@@ -176,7 +201,7 @@ impl Lock {
             .mode(0o600)
             .custom_flags(capped::nofollow())
             .open(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(|e| NoLock::Failed(format!("{}: {e}", path.display())))?;
         let start = Instant::now();
         loop {
             match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
@@ -185,10 +210,10 @@ impl Lock {
                 Err(_) => {
                     let mut pid = String::new();
                     let _ = file.read_to_string(&mut pid);
-                    return Err(format!(
+                    return Err(NoLock::Busy(format!(
                         "the msb backend's run is still running (pid {})",
                         pid.trim()
-                    ));
+                    )));
                 }
             }
         }
@@ -528,11 +553,33 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         closure: vec![],
         ..c.clone()
     };
-    let bw = shown.argv(Some(Path::new("RUNDIR/msb/home")), &Shape::Plain, &[]);
+    let ns = confine::Ns {
+        user: 1001,
+        user2: 1002,
+        pid: 1003,
+    };
+    let base = cfg
+        .base_closure
+        .as_deref()
+        .map_or(0, |f| config::closure_lines(f, "base").map_or(0, |l| l.len()));
+    let hold = shown.holder_argv("NAME", &[], &sleep_of(cfg), holder_secs(plan));
+    let _ = writeln!(
+        out,
+        "# the run's PID namespace, which every msb of the run joins (its PID 1, the holder, outlives a killed run): {}",
+        words(&hold)
+    );
+    let _ = writeln!(
+        out,
+        "# and the holder's inner bwrap adds --ro-bind P P for each of {base} store paths (the base closure) before --"
+    );
+    let bw = shown.argv(Some(ns), Some(Path::new("RUNDIR/msb/home")), &Shape::Plain, &[]);
     let _ = writeln!(
         out,
         "# each msb runs confined, with umask 077, as: {}",
-        words(&bw).replace("RUNDIR", "$RUNDIR")
+        words(&bw).replace("RUNDIR", "$RUNDIR").replace(
+            "--userns 1001 --userns2 1002 --pidns 1003",
+            "--userns HOLDER_USERNS --userns2 SLEEP_USERNS --pidns HOLDER_PIDNS"
+        )
     );
     let _ = writeln!(
         out,
@@ -595,7 +642,7 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     );
     let _ = writeln!(
         out,
-        "{} < policy.json",
+        "{} < policy.json explain.txt why.json (NUL-terminated)",
         exec(
             "0:0",
             "POLICY",
@@ -680,7 +727,7 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     for s in &plan.scions {
         let _ = writeln!(
             out,
-            "{} > msb/look/scion-{}.bundle",
+            "{} > msb/look/{}.bundle",
             exec(
                 &ug,
                 "BUNDLE",
@@ -709,13 +756,39 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
 // ---------------------------------------------------------------------------------------------------------------
 // The VM
 
-/// The run's VM, through its confined msb.
+/// The run's VM, through its confined msb, in the run's PID namespace (its holder). Dropped once no machine of the VM
+/// runs in that namespace (it was stopped, or never made), it ends the holder too; while one runs (msb's stop failed,
+/// or `after` could not tell how it was) the holder stays, and the VM in it, for a later `after` to collect from: a
+/// holder is never killed under a running VM, which would lose what its guest has not yet written to its disk. A
+/// killed pot-msb leaves both.
 struct Vm {
     confine: Confine,
     home: PathBuf,
     name: String,
     plan: Plan,
     shell: String,
+    holder: holder::Holder,
+    joined: holder::Joined,
+    /// The holder's bubblewrap, when this process started it (reaped once it ends).
+    child: Option<std::process::Child>,
+    /// `msb/holder`.
+    record: PathBuf,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if !holder::machines(&self.holder, &self.name).is_empty() {
+            return;
+        }
+        holder::kill(&self.holder);
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if read_own(&self.record).ok().as_deref() == Some(self.holder.line().as_bytes()) {
+            let _ = fs::remove_file(&self.record);
+        }
+    }
 }
 
 /// `msb exec` without a terminal: pipes, streamed both ways (msb 0.8.5's `--no-tty` holds the output back until the
@@ -731,7 +804,9 @@ const SMALL: u64 = 1 << 20;
 
 impl Vm {
     fn command(&self, shape: &Shape, args: &[String]) -> Command {
-        let full = self.confine.argv(Some(&self.home), shape, args);
+        let full = self
+            .confine
+            .argv(Some(self.joined.ns()), Some(&self.home), shape, args);
         let mut c = Command::new(&full[0]);
         c.args(&full[1..]).env_clear();
         c
@@ -970,7 +1045,7 @@ impl Vm {
         for s in &p.scions {
             let gd = format!("{}/.git/modules/{}", p.workspace, s.name);
             left -= item(
-                &format!("scion-{}.bundle", s.key),
+                &format!("{}.bundle", s.key),
                 guest::BUNDLE,
                 vec![t.clone(), gd, s.commit.clone()],
                 left,
@@ -1017,18 +1092,70 @@ fn machines(msb: &str, name: &str) -> Vec<i32> {
         .collect()
 }
 
-fn vm_for(cfg: &Config, f: &Files, plan: Plan) -> Result<Vm, String> {
+/// The files the collect takes, by name: what [`Collect::lost`] names when nothing came back.
+fn collect_files(plan: &Plan) -> Vec<String> {
+    let mut v: Vec<String> = ["status.txt", "gits.z", "top.bundle"].map(String::from).to_vec();
+    v.extend(plan.scions.iter().map(|s| format!("{}.bundle", s.key)));
+    v
+}
+
+/// The holder's sleep: coreutils', beside the config's env.
+fn sleep_of(cfg: &Config) -> String {
+    let env = cfg.env.as_deref().unwrap_or("/nonexistent/env");
+    format!("{}/sleep", env.rsplit_once('/').map_or("", |(d, _)| d))
+}
+
+/// How long a holder lives at most: the run's time limit and msb's backstop, and an hour for the boot and the collect.
+fn holder_secs(plan: &Plan) -> u64 {
+    plan.limits.max_duration + config::BACKSTOP_SECS + 3600
+}
+
+/// The run's VM: in the holder `msb/holder` records when it still runs and FRESH is false (`after`, `cleanup`), else
+/// in a new one, recorded (`run`; or the holder is gone, and the VM with it).
+fn vm_for(cfg: &Config, f: &Files, plan: Plan, fresh: bool) -> Result<Vm, String> {
     let name = f
         .name()
         .ok_or("msb/name is missing or not a name pot-msb made (run prepare first)")?;
+    let confine = Confine::new(cfg)?;
+    let record = f.at("holder");
+    let running = (!fresh)
+        .then(|| f.holder())
+        .flatten()
+        .and_then(|h| holder::join(&h).ok().map(|j| (h, j)));
+    let (holder, joined, child) = if let Some((h, j)) = running {
+        (h, j, None)
+    } else {
+        let base = match &cfg.base_closure {
+            Some(b) => config::closure_lines(b, "base")?,
+            None => return Err("the backend's --config names no baseClosure".into()),
+        };
+        let argv = confine.holder_argv(&name, &base, &sleep_of(cfg), holder_secs(&plan));
+        let (h, mut child) = holder::start(&argv)?;
+        let placed = remove_tree(&record)
+            .and_then(|()| write_new(&record, h.line().as_bytes(), 0o600))
+            .map_err(|e| format!("{}: {e}", record.display()));
+        match placed.and_then(|()| holder::join(&h)) {
+            Ok(j) => (h, j, Some(child)),
+            Err(e) => {
+                holder::kill(&h);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
     Ok(Vm {
-        confine: Confine::new(cfg)?,
+        confine,
         home: fs::canonicalize(&f.dir)
             .map_err(|e| format!("{}: {e}", f.dir.display()))?
             .join("home"),
         name,
         shell: plan.shell.clone(),
         plan,
+        holder,
+        joined,
+        child,
+        record,
     })
 }
 
@@ -1123,6 +1250,8 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         return Ok(());
     }
     let policy = read_own(&f.rundir.join("policy.json")).map_err(|e| e.to_string())?;
+    let explain = read_own(&f.rundir.join("explain.txt")).ok();
+    let why = read_own(&f.rundir.join("why.json")).ok();
     vm.must(
         true,
         "placing the policy",
@@ -1135,7 +1264,7 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
             p.pot_bin.clone().unwrap_or_default(),
             p.hidden.clone(),
         ],
-        Input::Bytes(policy),
+        Input::Bytes(guest::policy_records(&policy, explain.as_deref(), why.as_deref())),
     )?;
     // the seed: pot's clone, as tar, into the guest at the workspace's path, the user's
     let tar = paths.tar.clone();
@@ -1309,14 +1438,14 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
     if !is_real_dir(&f.dir) {
         return Err(refuse(format!("{}: no msb/ (run prepare first)", abs.display())));
     }
-    let _lock = Lock::take(&f, Duration::ZERO).map_err(refuse)?;
+    let _lock = Lock::take(&f, Duration::ZERO).map_err(|e| refuse(e.text()))?;
     let plan = f.plan().map_err(refuse)?;
     if f.has("created") || f.at("home").symlink_metadata().is_ok() {
         return Err(refuse(
             "this run's VM was made already: run cleanup, then prepare again".into(),
         ));
     }
-    let vm = vm_for(cfg, &f, plan).map_err(refuse)?;
+    let vm = vm_for(cfg, &f, plan, true).map_err(refuse)?;
     let mut reached = Reached::default();
     let booted = boot(cfg, &f, &vm, &stop, &mut reached);
     let mut code = None;
@@ -1391,40 +1520,40 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
 // ---------------------------------------------------------------------------------------------------------------
 // after
 
-/// A run whose `run` never wrote its status (pot killed): its VM is started again from its disk, what the user left
-/// running is stopped, and the commits are collected; or `collect.json` says the VM is gone.
+/// A run whose commits did not all come back (pot killed, the VM or its holder crashed, an item failed): its VM is
+/// started again from its disk when it is not running, what the user left running is stopped, and the commits are
+/// collected. msb listing the VMs without it is a VM gone (`gone: …`); a VM it lists but can't start again is
+/// `unreachable: …`, its disk kept, for a later `after`. `Err` when it can't tell (msb's listing failed): nothing is
+/// written then, and the disk stays.
 fn recover(cfg: &Config, f: &Files) -> Result<(), String> {
     let plan = f.plan()?;
-    let vm = vm_for(cfg, f, plan)?;
-    let gone = |why: String| {
-        write_collect(
-            f,
-            &Collect {
-                vm: format!("gone: {why}"),
-                ..Collect::default()
-            },
-        )
+    let files = collect_files(&plan);
+    let vm = vm_for(cfg, f, plan, false)?;
+    let lost = |why: String| write_collect(f, &Collect::lost(&why, &files));
+    let unknown = "so the VM may be there still (its disk is kept)";
+    let listed = vm
+        .msb(&Shape::Plain, &["ls".into(), "--format".into(), "json".into()])
+        .map_err(|e| format!("msb ls failed, {unknown}: {e}"))?;
+    let all: serde_json::Value =
+        serde_json::from_str(&listed).map_err(|e| format!("msb ls printed no list, {unknown}: {e}"))?;
+    let Some(all) = all.as_array() else {
+        return Err(format!("msb ls printed no list, {unknown}"));
     };
-    let listed = vm.msb(&Shape::Plain, &["ls".into(), "--format".into(), "json".into()]);
-    let status = listed
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| {
-            v.as_array()?
-                .iter()
-                .find(|s| s["name"] == vm.name.as_str())
-                .and_then(|s| s["status"].as_str().map(str::to_lowercase))
-        });
+    let status = all
+        .iter()
+        .find(|s| s["name"] == vm.name.as_str())
+        .map(|s| s["status"].as_str().map(str::to_lowercase).unwrap_or_default());
     match status.as_deref() {
-        None => return gone("msb has no such VM".into()),
+        None => return lost("gone: msb has no such VM".into()),
         Some("running") => {}
         Some(_) => {
-            // stopped or crashed: started again with its disk, under the same confinement as its create
+            // stopped or crashed: started again with its disk, in the run's namespace, as its create was
             if let Err(e) = vm.msb(
                 &Shape::Boot(vm.plan.store.clone()),
                 &["start".into(), vm.name.clone()],
             ) {
-                return gone(e);
+                let _ = vm.stop();
+                return lost(format!("unreachable: msb start: {e}"));
             }
         }
     }
@@ -1438,15 +1567,28 @@ fn recover(cfg: &Config, f: &Files) -> Result<(), String> {
     }
 }
 
-fn after(cfg: &Config, rundir: &Path) -> Result<(), Refusal> {
+fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
     let (p, l) = load(rundir)?;
     let refuse = |m: String| Refusal::new(&p.context, format!("the msb backend's after: {m}"));
     let abs = fs::canonicalize(rundir).map_err(|e| refuse(format!("{}: {e}", rundir.display())))?;
     let f = Files::new(&abs);
     if is_real_dir(&f.dir) {
-        let _lock = Lock::take(&f, Duration::from_secs(15)).map_err(|m| Refusal::new(&p.context, m))?;
-        let no_status = abs.join("status").symlink_metadata().is_err();
-        if no_status && f.has("created") && f.has("started") && !is_own_file(&f.look("collected")) {
+        let _lock = match Lock::take(&f, Duration::from_secs(15)) {
+            Ok(l) => l,
+            Err(NoLock::Busy(m)) => {
+                // core's AFTER_BUSY: nothing on stdout, and the run's after stays pending
+                eprintln!("{}", visible(&Refusal::new(&p.context, m).to_string()));
+                return Ok(AFTER_BUSY);
+            }
+            Err(e) => return Err(Refusal::new(&p.context, e.text())),
+        };
+        let again = lifecycle::needs_recovery(
+            f.has("created") && f.has("started"),
+            is_real_dir(&f.at("home")),
+            is_own_file(&f.look("collected")),
+            f.collect().as_ref(),
+        );
+        if again {
             recover(cfg, &f).map_err(refuse)?;
         }
         if f.collect().is_none() {
@@ -1467,7 +1609,7 @@ fn after(cfg: &Config, rundir: &Path) -> Result<(), Refusal> {
     let looked = look(cfg, &msblook, None, &abs).map_err(refuse)?;
     let ev = lifecycle::after_event(&l, looked).map_err(refuse)?;
     let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{ev}\n").as_bytes());
-    Ok(())
+    Ok(0)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1487,7 +1629,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
     if !is_real_dir(&f.dir) {
         return Err(refuse(format!("kept {}: not a folder", f.dir.display())));
     }
-    let _lock = Lock::take(&f, Duration::from_secs(15)).map_err(refuse)?;
+    let _lock = Lock::take(&f, Duration::from_secs(15)).map_err(|e| refuse(e.text()))?;
     let mut kept: Vec<String> = vec![];
     let collected = is_own_file(&f.look("collected"));
     let started = f.has("started");
@@ -1495,7 +1637,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
     let mut home_free = home.symlink_metadata().is_err();
     if is_real_dir(&home) {
         let plan = f.plan().unwrap_or_else(|_| empty_plan());
-        match cfg.map_err(Clone::clone).and_then(|c| vm_for(c, &f, plan)) {
+        match cfg.map_err(Clone::clone).and_then(|c| vm_for(c, &f, plan, false)) {
             Ok(vm) => {
                 let mut ok = vm.stop().map_err(|e| kept.push(e)).is_ok();
                 if lifecycle::may_remove_vm(collected, started) {
@@ -1551,11 +1693,16 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
             }
         }
     }
-    // `started` goes with the VM only: kept beside a kept disk, it keeps a second cleanup from removing that disk as
-    // a VM whose command never ran
-    let mut placed = vec!["create.argv", "plan.json"];
+    // no holder outlives cleanup (a vm_for's ended with its Vm; this is one a killed run left with no VM to stop)
+    if let Some(h) = f.holder() {
+        holder::kill(&h);
+    }
+    // `started` and the plan go with the VM only: kept beside a kept disk, `started` keeps a second cleanup from
+    // removing that disk as a VM whose command never ran, and `after` recovers from the plan (msblook reads its
+    // bundleMax)
+    let mut placed = vec!["create.argv", "holder"];
     if home_free {
-        placed.extend(["started", "created", "name"]);
+        placed.extend(["plan.json", "started", "created", "name"]);
     }
     for n in placed {
         if let Err(e) = remove_tree(&f.at(n)) {
@@ -1638,7 +1785,7 @@ fn main() -> ExitCode {
             Err(m) => Err(Refusal::new(&context_of(rundir), m.clone())),
         },
         Verb::After { rundir } => match &cfg {
-            Ok(c) => after(c, rundir),
+            Ok(c) => after(c, rundir).map(|code| exit = code),
             Err(m) => Err(Refusal::new(&context_of(rundir), m.clone())),
         },
         Verb::Cleanup { rundir } => cleanup(cfg.as_ref(), rundir),

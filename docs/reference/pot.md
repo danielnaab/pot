@@ -354,7 +354,9 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   branch gives that branch); a tag, a commit or a detached `HEAD` gives a branch `pot-<id>`. The clone keeps only
   that branch (its other local branches are deleted after the checkout), and each submodule's clone only its gitlink,
   on a detached `HEAD`, so only the refs a run moves come back.
-- **What the clone carries:** your `user.name` and `user.email`, the origin URL, and `core.hooksPath` when it is a
+- **What the clone carries:** your `user.name` and `user.email`, the origin URL without its credentials (a URL's
+  user and password are dropped, `https://user:token@host/x` becoming `https://host/x`; an ssh URL keeps its bare
+  user, `ssh://git@host/x`), the same for each submodule's, and `core.hooksPath` when it is a
   relative path naming a tracked folder (`.githooks`); nothing else of your config. So commits the run makes in the
   clone run the repository's [hook commands](#hook-commands), as siblings, as in place. The host's git runs every command
   in a clone with no global or system config and hooks disabled, so no hook or filter of the clone's runs on the
@@ -393,7 +395,8 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   as `pot: staging top: error: …`, one line per line. Such a run stays in `review`, and `keepDays` and `maxSize`
   never remove it. If the host's look itself fails, the run is recorded the same way, with `fetch failed: the
   host's look failed (TYPE: MESSAGE)`, and its exit line says `pot: run ID · fetch failed: …: pot review ID`: the
-  run is in `review`, `pot review` lists it, and the caps keep it. Each git call has a 600-second timeout. Host git
+  run is in `review`, `pot review` lists it, and the caps keep it. Each git call has a 600-second timeout. Each
+  submodule's staging is named for its path, never for another's or the top's (`scion-scions%2Fsbd.git`). Host git
   reads names as bytes and splits its output at newlines only, so a branch or path that is not UTF-8, or holds
   U+0085 or U+2028, is staged and fetched like any other (`1 on b\xfe`, `pot-ID/b\xfe`); paths are read
   NUL-separated (`diff-tree -z`, `git grep --null`), so a name such as `dossier-é/justfile` is never quoted, and
@@ -415,7 +418,9 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   as `running` with NOTE `recovering · pot runs ID again` (`pot runs ID`: `note       recovering: another pot is
   completing this run's staging; pot runs ID again`, and `its commits are being staged` in the clone row). A clone with commits is then in
   `review`, like any other; `pot runs ID` says `ended      unknown: pot ended without an exit (killed or
-  crashed)`.
+  crashed)`. When the run's backend still holds it (pot alone was killed, and the backend's run goes on: its `after`
+  exits 75, [policy.json/1](../../contracts/policy-1.md#for-backend-authors)), nothing is recorded: the run shows as
+  `recovering` the same way, and a reader after the backend's run ends completes it.
 - **Keeping clones.** A clone stays until `pot review ID --discard`. Removing a clone never follows a link: a link
   in it is removed, never entered, so a folder it points to keeps its contents and mode. At each clone-mode start, `clones.keepDays`
   (default 14) and `clones.maxSize` (default `"20G"`) remove clones that were fetched, discarded or have no
@@ -1766,7 +1771,13 @@ pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [-
   `sign:` appears only when your git config signs: it makes a local branch `pot-ID` of the run's commits and
   signs them, and `take it:` then merges that branch (`git merge pot-1ac1`); without signing, `take it:` is
   `git merge pot-1ac1/main`. `--fetch` fetches only the refs the run moved, and names the base's branch first,
-  then the others by name, as the exit line counts them. A submodule's line appears only for a submodule
+  then the others by name, as the exit line counts them. Each repository is fetched on its own, with only the refs
+  its staging holds (a submodule whose `HEAD` stayed at its gitlink has no `pot-<id>/detached`), so one that fails
+  does not stop the others. When any fails, or the run's staging had failed (`fetch_failed`), it names each failure
+  on stderr (`pot: fetching run 1ac1: scions/sbd: …`, `pot: fetching run 1ac1: main: not in the run's staging`),
+  then what did come over (`pot: fetched only refs/remotes/pot-1ac1/main`), and is refused (exit 1): `pot: run 1ac1
+  stays in review: not every commit was fetched (pot review 1ac1 --fetch again, or pot review 1ac1 --discard)`. The
+  run is not marked fetched, so its staging is kept. A submodule's line appears only for a submodule
   with commits; a run whose
   only commits are a submodule's says `…: its submodules' commits`. A second `--fetch` fetches the same refs again. With no
   commits: `pot: run 1ac1 has no commits to fetch` (exit 0). Refused (exit 1): `pot: run 1ac1 worked in place:
@@ -2389,7 +2400,7 @@ The message says why. `pot` never runs the command with a weaker policy, a weake
 |---|---|
 | `runs/<id>/` | Each run's `policy.json`, `log.jsonl` (its record, [runs/2](../../contracts/runs-2.md)), `README.md`, `denials` and its other files. `<id>` is four hex digits. A 125 leaves one too, with its `stop` event. |
 | `runs/<id>/clone/` | A [dispatch](#dispatch) run's clone, with its submodules in `clone/.git/modules/`. Removed by `pot review ID --discard`, or by `keepDays` and `maxSize` once it needs no review. |
-| `runs/<id>/staging/<key>.git` | The host's bare copies of the clone's branches and its detached `HEAD` (`top.git`, or a submodule's path with `/` as `-`), which `--fetch` reads. |
+| `runs/<id>/staging/<key>.git` | The host's bare copies of the clone's branches and its detached `HEAD` (`top.git`, or for a submodule `scion-` and its path with `%` as `%25` and `/` as `%2F`: `scions/sbd` is `scion-scions%2Fsbd.git`), which `--fetch` reads. A run staged by pot 0.11 or earlier has a submodule's under its path with `/` as `-`, which `--fetch` still reads. |
 | `runs/<id>/output.log` | A `--detach` run's output. |
 | `trees/<id>/slot-N` | The siblings' slots of the tree whose top run is `<id>` (16 files, each held with `flock` by a sibling's broker while it runs); removed when that run ends. |
 | `state/<hash>/<name>` | A `state` request's directory, one per kit, workspace (or `none`) and context; or per kit for `shared`. |

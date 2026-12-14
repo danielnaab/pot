@@ -27,6 +27,28 @@ v2.14.0's `sandbox` on).
 - **`pot review --fetch` of a run whose top commit records a scion's new commit.** git's fetch went on into the
   scion and asked its upstream for a commit only the run had, so the fetch failed (`upload-pack: not our ref`). The
   top-level fetch no longer recurses into submodules; the scions' commits come from their own staging, as before.
+- **A clone's origin URL carries no credentials.** The clone copied the source's resolved origin, so a token in it
+  (`https://user:token@host/x`) reached the run, and with the msb backend the VM, whose seed is the clone and its
+  `.git/config`. The clone's origin, and each submodule's, now has its user and password dropped (an ssh URL keeps
+  its bare user). A run that fetched over https with a token in the URL no longer can.
+- **`pot review --fetch` fetches each repository on its own and checks each.** A scion's failed fetch was ignored and
+  the run marked fetched, so its staging could be pruned with the commits still in it: a scion whose `HEAD` stayed at
+  its gitlink had no `refs/pot/head` to fetch (the msb backend's bundles). And a run whose top-level staging failed
+  never fetched its scions'. Now each repository is fetched with only the refs its staging holds; when any fails, or
+  the run's staging had failed, `--fetch` names each failure, exits 1, and the run stays in `review`.
+- **Scion staging names no longer collide.** A scion's staging was its path with `/` as `-`, so `a/b` and `a-b`
+  shared one, and a scion at `top` shared the top-level repository's. It is now `scion-` and its path with `%` as
+  `%25` and `/` as `%2F` (`staging/scion-a%2Fb.git`); the msb backend's bundles are named the same way
+  (`msb/look/scion-a%2Fb.bundle`). `--fetch` still reads a run staged by an earlier pot.
+- **A killed pot whose backend's run goes on no longer loses its commits.** With the msb backend, killing pot alone
+  left its backend's run going; a `pot runs` that came first got a failed look after 15 seconds and recorded it as
+  the run's `after` event, so the run's commits were never collected. A backend's `after` may now exit 75 when its
+  own run still holds the run ([policy.json/1](contracts/policy-1.md#for-backend-authors)): pot records nothing, shows the run as `recovering`,
+  and a later reader completes it.
+- **The msb backend's staging has one budget.** msblook read each bundle's whole ref list before counting it, and gave
+  each ref its own fetch and 600-second timeout. It now reads each header itself (at most 1 MiB), allows 1,000 refs
+  and `bundleMax` bytes across all the run's bundles, gives every git call one 600-second deadline and keeps at most
+  64 KiB of its output, and fetches each bundle once, fsck first, installing no ref of a bundle that fails.
 
 ## v0.11.1 - 2026-12-09
 

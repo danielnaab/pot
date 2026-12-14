@@ -45,7 +45,8 @@ pub struct Scion {
     pub name: String,
     pub path: String,
     pub commit: String,
-    /// Its bundle's name in `msb/look/`: `scion-KEY.bundle`, KEY the path with `/` as `-` (bwrap.py's staging name).
+    /// Its key ([`scion_key`]): its bundle is `msb/look/KEY.bundle`, its staging `staging/KEY.git` (core's
+    /// `pins.scion_key`).
     pub key: String,
 }
 
@@ -90,6 +91,12 @@ pub struct PlanLimits {
     pub disk: u64,
     pub bundle_max: u64,
     pub max_duration: u64,
+}
+
+/// A scion's key, one per path and never the top-level repository's (`top`): `scion-` and its path with `%` as `%25`
+/// and `/` as `%2F` (`a/b` is `scion-a%2Fb`, `a-b` `scion-a-b`, `top` `scion-top`), core's `pins.scion_key`.
+pub fn scion_key(path: &str) -> String {
+    format!("scion-{}", path.replace('%', "%25").replace('/', "%2F"))
 }
 
 /// bwrap's `in_home`: a leading `~` is the home.
@@ -270,7 +277,7 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             name: s.name.clone(),
             path: s.path.clone(),
             commit: s.commit.clone(),
-            key: s.path.replace('/', "-"),
+            key: scion_key(&s.path),
         });
     }
     if !gaps.is_empty() {
@@ -455,14 +462,10 @@ impl Plan {
         out
     }
 
-    /// The command's last hop, after the entry's records: `ENV -u … -C CWD -- ARGV`.
+    /// The command's last hop, after the entry's records: `ENV CWD ARGV`, which the entry runs as `ENV -i -C CWD --
+    /// RECORDS… ARGV` (the command's environment is the records, exactly).
     pub fn last_hop(&self, env: &str) -> Vec<String> {
-        let mut v = vec![env.to_string()];
-        for u in crate::guest::BASH_ADDS {
-            v.push("-u".into());
-            v.push((*u).to_string());
-        }
-        v.extend(["-C".into(), self.cwd.clone(), "--".into()]);
+        let mut v = vec![env.to_string(), self.cwd.clone()];
         v.extend(self.argv.iter().cloned());
         v
     }
@@ -703,9 +706,36 @@ mod tests {
         let hop = p.last_hop("/nix/store/c-coreutils/bin/env").join(" ");
         assert_eq!(
             hop,
-            "/nix/store/c-coreutils/bin/env -u _ -u SHLVL -u PWD -u OLDPWD -C /tmp/pot-test/nc/sub -- /nix/store/b-bash/bin/bash -c true"
+            "/nix/store/c-coreutils/bin/env /tmp/pot-test/nc/sub /nix/store/b-bash/bin/bash -c true"
         );
         assert!(!hop.contains("host-value"));
+    }
+
+    /// Scion keys never collide: `a/b` and `a-b` differ, a scion named `top` is not the top-level repository's, and
+    /// `%` is escaped first, so `a%2Fb` (a name) is not `a/b` (a path).
+    #[test]
+    fn scion_keys_never_collide() {
+        let paths = ["a/b", "a-b", "top", "a%2Fb", "a%b", "a/b/c", "a/b-c"];
+        let keys: BTreeSet<String> = paths.iter().map(|p| scion_key(p)).collect();
+        assert_eq!(keys.len(), paths.len(), "{keys:?}");
+        assert!(!keys.contains("top"));
+        assert_eq!(scion_key("a/b"), "scion-a%2Fb");
+        assert_eq!(scion_key("a-b"), "scion-a-b");
+        assert_eq!(scion_key("top"), "scion-top");
+        assert_eq!(scion_key("a%2Fb"), "scion-a%252Fb");
+        // and the plan uses them, two scions whose old keys were one
+        let mut l = launch();
+        let s = |name: &str, path: &str| serde_json::json!({ "name": name, "path": path, "commit": "b".repeat(40), "objects": "/y" });
+        l.clone = Some(
+            serde_json::from_value(
+                serde_json::json!({ "base": "a".repeat(40), "objects": "/x/objects",
+                "scions": [s("ab", "a/b"), s("a-b", "a-b")] }),
+            )
+            .unwrap(),
+        );
+        let p = try_plan(&offline(fixture()), &l).unwrap();
+        let keys: Vec<&str> = p.scions.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["scion-a%2Fb", "scion-a-b"]);
     }
 
     #[test]
@@ -725,7 +755,7 @@ mod tests {
             p.tools_path,
             "/nix/store/c-coreutils/bin:/nix/store/i-util-linux/bin:/nix/store/g-git/bin:/nix/store/h-tar/bin"
         );
-        assert_eq!(p.scions[0].key, "scions-nkp");
+        assert_eq!(p.scions[0].key, "scion-scions%2Fnkp");
         assert_eq!(p.workspace, "/tmp/pot-test/nc");
         assert_eq!(
             p.in_guest("/r/clone/.git/hooks").unwrap(),

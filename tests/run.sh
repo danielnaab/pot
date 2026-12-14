@@ -2352,6 +2352,38 @@ EOF
   ran "dispatch: and its --fetch" dl review "$r8" --fetch
   expect "the scion's commit, into the scion's repository" test "$(git_ -C scions/sbd log -1 --format=%s "refs/remotes/pot-$r8/detached")" = s8
   expect "and the top's, recording it" test "$(git_ log -1 --format=%s "refs/remotes/pot-$r8/main")" = t8
+  # a scion's commit on a side branch, its HEAD back at the seed: its staging without refs/pot/head (as pot-msb's
+  # bundle stages it) still fetches, with only the refs it holds
+  # shellcheck disable=SC2016 # the run's shell expands them
+  ran "dispatch: a scion commit on a side branch, HEAD at the seed" dl dispatch bash -c 'cd scions/sbd
+    git switch -q -c side5 && git commit -q --allow-empty -m s5 && git switch -q --detach HEAD~1'
+  local r5 && r5=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
+  expect "staged under the scion's key" test -d "$st/$r5/staging/scion-scions%2Fsbd.git"
+  git_ --git-dir "$st/$r5/staging/scion-scions%2Fsbd.git" update-ref -d refs/pot/head
+  ran "dispatch: its --fetch" dl review "$r5" --fetch
+  expect "the side branch, into the scion's repository" test "$(git_ -C scions/sbd log -1 --format=%s "refs/remotes/pot-$r5/side5")" = s5
+  expect "and the run is fetched" test "$(rec "$r5" '"\(.state) \(.clone.fetched | length)"')" = "exited 1"
+  # a scion whose staging lost the run's commit: --fetch fails, says which, and the run stays in review
+  ran "dispatch: a scion commit whose staging is broken" dl dispatch bash -c 'git -C scions/sbd commit -q --allow-empty -m s6'
+  local r6 && r6=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
+  local o6 && o6=$(git_ --git-dir "$st/$r6/staging/scion-scions%2Fsbd.git" rev-parse refs/pot/head)
+  local so6="$st/$r6/staging/scion-scions%2Fsbd.git/objects"
+  if [ -f "$so6/${o6:0:2}/${o6:2}" ]; then mv "$so6/${o6:0:2}/${o6:2}" "$st/$r6/lost-object"; else mv "$so6/pack" "$st/$r6/lost-pack"; fi
+  refused "dispatch: its --fetch" dl review "$r6" --fetch
+  expect "names the scion" holds "pot: fetching run $r6: scions/sbd: "
+  expect "and that the run stays in review" holds "pot: run $r6 stays in review: not every commit was fetched"
+  expect "the run is still in review" test "$(rec "$r6" .state)" = review
+  expect "with no fetch event" test "$(jq -s '[.[] | select(.ev == "fetch")] | length' "$st/$r6/log.jsonl")" = 0
+  # a top-level staging that is gone beside a scion's that is whole: the scion's commits still come over
+  # shellcheck disable=SC2016
+  ran "dispatch: a top commit and a scion commit" dl dispatch bash -c 'git -C scions/sbd commit -q --allow-empty -m s9
+    git commit -q --allow-empty -m t9'
+  local r9 && r9=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
+  mv "$st/$r9/staging/top.git" "$st/$r9/top-moved"
+  refused "dispatch: its --fetch, the top's staging gone" dl review "$r9" --fetch
+  expect "the scion's commit came over" test "$(git_ -C scions/sbd log -1 --format=%s "refs/remotes/pot-$r9/detached")" = s9
+  expect "the top's is named" holds "pot: fetching run $r9: main: not in the run's staging"
+  expect "the run stays in review" test "$(rec "$r9" .state)" = review
   # the repo kit label: a commit to a file the repo kit protects (AGENTS.md) is host-run, not a repo-kit change
   # shellcheck disable=SC2016
   ran "dispatch: a commit changing AGENTS.md" d_ dispatch bash -c 'b=$(echo changed | git hash-object -w --stdin)
@@ -3572,22 +3604,28 @@ EOF
   expect "with exit 2" test "$(exit_of m_ --backend msb true)" = 2
   expect "before any run folder" test -z "$(find "$st" -mindepth 1 -maxdepth 1 2>/dev/null)"
 
-  # a run in the VM: its own kernel, the clone at the original path, a scion commit and a top commit, a dirty file
+  # a run in the VM: its own kernel, the clone at the original path, a scion commit and a top commit, a dirty file;
+  # the source's origin names a token, which never reaches the VM (nor the host clone it is seeded from)
+  git_ remote add origin "https://user:s3cr3t-token@example.invalid/mc.git"
   local hostboot && hostboot=$(cat /proc/sys/kernel/random/boot_id)
   # shellcheck disable=SC2016 # the run's shell expands them
   ran "msb: a run in a VM" ml vm sh -c 'echo "kernel=$(uname -r)"; echo "boot=$(cat /proc/sys/kernel/random/boot_id)"; pwd
+    t=s3cr3t; echo "origin=$(git remote get-url origin)"; grep -rlF "$t-token" . | sed "s/^/token in /"
     g() { git -c user.name=t -c user.email=t@e -c commit.gpgsign=false "$@"; }
     g -C scions/smb commit -q --allow-empty -m "vm: scion" && echo new > made.txt && git add -A && g commit -qm "vm: made"
     echo dirty >> README.md; git log -1 --format=%s'
   expect "in the guest's kernel" has "kernel=6.12.118"
   refuse "with a boot of its own" has "boot=$hostboot"
   expect "at the original path" has "$c"
+  expect "the origin, without its token" has "origin=https://example.invalid/mc.git"
+  refuse "no file in the VM holds the token" holds "token in "
   expect "the commit is made in the VM" has "vm: made"
   local rid && rid=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
   expect "the exit line: the commits, and the uncommitted file gone with the VM" \
     holdsj "pot: run $rid · 1 commit on main, 1 in scions/smb · 1 uncommitted (discarded with the VM): pot review $rid, then pot review $rid --fetch"
   expect "nothing in the source tree" test ! -e made.txt
   expect "the host clone is the seed, unchanged" test "$(git_ -C "$st/$rid/clone" rev-parse HEAD)" = "$base"
+  refuse "the seed holds no token" grep -rqF "s3cr3t-token" "$st/$rid/clone"
   expect "staged at the run's end" test -d "$st/$rid/staging/top.git"
   expect "its collect says the guest's kernel" jq -e '.kernel == "6.12.118" and .bootIdDiffers' "$st/$rid/msb/look/collect.json"
   ran "msb: pot runs ID --json" m_ runs "$rid" --json
@@ -3596,6 +3634,18 @@ EOF
   expect "says the uncommitted file is gone" holds "1 uncommitted (discarded with the VM)"
   ran "msb: pot review --fetch" m_ review "$rid" --fetch
   expect "fetches the commit" test "$(git_ log -1 --format=%s "refs/remotes/pot-$rid/main")" = "vm: made"
+
+  # a scion commit on a side branch, the scion's HEAD back at the seed: its bundle has no HEAD, and --fetch takes the
+  # branch it has
+  # shellcheck disable=SC2016
+  ran "msb: a scion commit on a side branch, HEAD at the seed" ml vm sh -c 'cd scions/smb
+    g() { git -c user.name=t -c user.email=t@e -c commit.gpgsign=false "$@"; }
+    g switch -q -c side && g commit -q --allow-empty -m vm-side && g switch -q --detach HEAD~1'
+  local sid && sid=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
+  expect "staged under the scion's key" test -d "$st/$sid/staging/scion-scions%2Fsmb.git"
+  ran "msb: its --fetch" m_ review "$sid" --fetch
+  expect "the side branch, into the scion's repository" test "$(git_ -C scions/smb log -1 --format=%s "refs/remotes/pot-$sid/side")" = vm-side
+  expect "and the run is fetched" test "$(m_ runs "$sid" --json | jq -r '"\(.state) \(.clone.fetched | length)"')" = "exited 1"
 
   # a detached dispatch whose pot is killed with its process group (SIGKILL), once its command has committed: the
   # next pot runs recovers it (the VM's commits collected and staged)
@@ -3611,12 +3661,31 @@ EOF
   ran "msb: its discard" m_ review "$kid" --discard
   expect "removes its msb folder" test ! -e "$st/$kid/msb"
 
+  # the same, with only the outer pot killed: its backend's run goes on holding the run, so a pot runs that comes
+  # first leaves its after pending (recovering), and a later one, once the backend's run ended, recovers the commit
+  ran "msb: a detached run whose pot alone is killed" m_ vm --detach sh -c 'git -c user.name=t -c user.email=t@e commit -q --allow-empty -m alone && echo committed && sleep 25'
+  local aid=$out apid
+  for i in $(seq 1 120); do grep -qx committed "$st/$aid/output.log" 2>/dev/null && break; sleep 0.5; done
+  expect "it committed" grep -qx committed "$st/$aid/output.log"
+  apid=$(jq -r 'select(.ev == "start") | .pid' "$st/$aid/log.jsonl")
+  kill -9 "$apid" 2>/dev/null || true
+  for i in $(seq 1 50); do ! kill -0 "$apid" 2>/dev/null && break; sleep 0.1; done
+  ran "msb: pot runs ID while its backend's run goes on" m_ runs "$aid" --json
+  expect "running, recovering: no after event yet" test "$(jq -r '"\(.state) \(.recovering)"' <<<"$out")" = "running true"
+  expect "nothing logged as its after" test "$(jq -s '[.[] | select(.ev == "after")] | length' "$st/$aid/log.jsonl")" = 0
+  for i in $(seq 1 60); do
+    out=$(m_ runs "$aid" --json) && [ "$(jq -r .state <<<"$out")" != running ] && break
+    sleep 2
+  done
+  expect "recovered once its backend's run ended: review, its commit staged" test "$(jq -r '"\(.state) \(.clone.commits)"' <<<"$out")" = "review 1"
+  ran "msb: its discard" m_ review "$aid" --discard
+
   expect "msb: every policy.json validates" policies_valid "$work/mstate"
   expect "msb: every launch.json validates" launches_valid "$work/mstate"
   expect "msb: runs/2, every log line and record validates" runs_valid "$work/mstate" m_
   # no VM of these runs is left: no process names either run's sandbox (pot-RID-…)
   local n left=""
-  for n in "$rid" "$kid"; do
+  for n in "$rid" "$kid" "$sid" "$aid"; do
     left+=$(pgrep -af -- "pot-$n-" || true)
   done
   expect "msb: no VM of these runs is left" test -z "$left"

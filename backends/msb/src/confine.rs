@@ -4,6 +4,11 @@
 //! guest. No home of the caller's, no run folder beyond `msb/home`, no workspace, no `/etc` (so neither
 //! `/etc/microsandbox/managed.json` nor the host's resolver), and no network: the seed and the bundles travel over
 //! msb's stdio.
+//!
+//! A run's msb processes share one PID namespace of the run's own, the holder's ([`Confine::holder_argv`]): msb's
+//! clients find the machine by the pid it recorded, so they must see the pids it sees, and none of them, the machine
+//! least, sees a process of the host's. Each joins the holder's user namespace (which owns the PID namespace), then
+//! its inner one, where no further user namespace can be made (`--userns2`, `--assert-userns-disabled`).
 
 use std::path::Path;
 
@@ -16,6 +21,16 @@ pub const HOME: &str = "/pot-msb/home";
 pub const IMAGE: &str = "/pot-msb/image.tar";
 /// Where `create` and `start` see the store paths they share into the guest as its `/nix/store`.
 pub const STORE: &str = "/pot-store";
+
+/// The run's namespaces, each an inheritable descriptor in this process (`crate::holder::Joined`): the holder's user
+/// namespace (the PID namespace's owner), its inner user namespace (no user namespace can be made in it), its PID
+/// namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ns {
+    pub user: i32,
+    pub user2: i32,
+    pub pid: i32,
+}
 
 /// What one msb invocation needs beyond the common confinement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,19 +73,33 @@ impl Confine {
         })
     }
 
-    /// The command that runs `msb ARGS` confined, with HOME (the run's `msb/home`) as its `MSB_HOME`.
-    pub fn argv(&self, home: Option<&Path>, shape: &Shape, args: &[String]) -> Vec<String> {
+    /// The command that runs `msb ARGS` confined, with HOME (the run's `msb/home`) as its `MSB_HOME`: in the run's
+    /// namespaces NS (every msb of a run's VM), or in user and PID namespaces of its own (`--version`, no VM).
+    pub fn argv(&self, ns: Option<Ns>, home: Option<&Path>, shape: &Shape, args: &[String]) -> Vec<String> {
         let mut v: Vec<String> = vec![self.bwrap.clone()];
         let s = |v: &mut Vec<String>, a: &[&str]| v.extend(a.iter().map(|x| (*x).to_string()));
+        match ns {
+            Some(n) => s(
+                &mut v,
+                &[
+                    "--userns",
+                    &n.user.to_string(),
+                    "--userns2",
+                    &n.user2.to_string(),
+                    "--pidns",
+                    &n.pid.to_string(),
+                    "--assert-userns-disabled",
+                ],
+            ),
+            None => s(&mut v, &["--unshare-user", "--unshare-pid", "--disable-userns"]),
+        }
         s(
             &mut v,
             &[
-                "--unshare-user",
                 "--unshare-ipc",
                 "--unshare-uts",
                 "--unshare-net",
                 "--unshare-cgroup-try",
-                "--disable-userns",
                 "--clearenv",
                 "--setenv",
                 "MSB_HOME",
@@ -133,6 +162,59 @@ impl Confine {
         v.extend(args.iter().cloned());
         v
     }
+
+    /// The run's holder: PID 1 of the run's PID namespace, in the user namespace that owns it, and under it a second
+    /// bubblewrap whose `sleep SECS` is in an inner user namespace where none can be made; every msb of the run joins
+    /// the three ([`Ns`]). The PID namespace, and every msb process in it, ends with PID 1: when its sleep ends (the
+    /// run's time limit and msb's backstop past) or it is killed (the run's teardown). It outlives a killed `run`, so
+    /// the VM does too, for `after` to collect.
+    ///
+    /// No `/dev`: with one, bubblewrap maps the caller to root and makes a second user namespace, and PID 1 would not
+    /// be in the namespace that owns the PID namespace. The outer bubblewrap's root (the store, read-only) is the
+    /// host's and no process in the run's namespace can open it; the sleep's, which they can, holds BASE only (the run's
+    /// base closure: the guest's own store paths). NAME is in the environment of each, so the run's holder is found by
+    /// it. No `--die-with-parent`: a killed `run` leaves the holder.
+    pub fn holder_argv(&self, name: &str, base: &[String], sleep: &str, secs: u64) -> Vec<String> {
+        let mut v: Vec<String> = vec![self.bwrap.clone()];
+        let s = |v: &mut Vec<String>, a: &[&str]| v.extend(a.iter().map(|x| (*x).to_string()));
+        s(
+            &mut v,
+            &[
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--unshare-net",
+                "--unshare-cgroup-try",
+                "--clearenv",
+                "--setenv",
+                "POT_MSB_VM",
+                name,
+                "--ro-bind",
+                "/nix/store",
+                "/nix/store",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--new-session",
+                "--",
+                &self.bwrap,
+                "--unshare-user",
+                "--disable-userns",
+                "--die-with-parent",
+                "--clearenv",
+                "--setenv",
+                "POT_MSB_VM",
+                name,
+            ],
+        );
+        for p in base {
+            s(&mut v, &["--ro-bind", p, p]);
+        }
+        s(&mut v, &["--", sleep, &secs.to_string()]);
+        v
+    }
 }
 
 /// A store path's top (`/nix/store/NAME`), the only thing the guest's store shares.
@@ -162,19 +244,32 @@ mod tests {
     /// Design §5: no /etc, no network, no user namespace inside, the run's msb home only; the machine outlives only
     /// `create`'s and `start`'s bubblewrap.
     #[test]
+    #[allow(clippy::many_single_char_names)] // a, j, v, t, b: each argv, joined
     fn every_msb_runs_confined() {
+        let ns = Ns {
+            user: 3,
+            user2: 4,
+            pid: 5,
+        };
         let a = c().argv(
+            Some(ns),
             Some(Path::new("/r/msb/home")),
             &Shape::Exec { tty: false },
             &["ls".into()],
         );
         let j = a.join(" ");
+        // the run's namespaces, joined: no user or PID namespace of its own, none it could make
         assert!(
-            j.starts_with("/b/bwrap --unshare-user --unshare-ipc --unshare-uts --unshare-net"),
+            j.starts_with(
+                "/b/bwrap --userns 3 --userns2 4 --pidns 5 --assert-userns-disabled --unshare-ipc --unshare-uts --unshare-net"
+            ),
+            "{j}"
+        );
+        assert!(
+            !j.contains("--unshare-user") && !j.contains("--unshare-pid"),
             "{j}"
         );
         for want in [
-            "--disable-userns",
             "--clearenv",
             "--setenv MSB_HOME /pot-msb/home",
             "--ro-bind /nix/store/a-glibc /nix/store/a-glibc",
@@ -185,13 +280,24 @@ mod tests {
             assert!(j.contains(want), "{want}: {j}");
         }
         assert!(!j.contains("/etc"), "{j}");
-        let t = c().argv(None, &Shape::Exec { tty: true }, &[]).join(" ");
+        // no VM (msb --version): namespaces of its own
+        let v = c()
+            .argv(None, None, &Shape::Plain, &["--version".into()])
+            .join(" ");
+        assert!(
+            v.starts_with("/b/bwrap --unshare-user --unshare-pid --disable-userns --unshare-ipc"),
+            "{v}"
+        );
+        let t = c()
+            .argv(Some(ns), None, &Shape::Exec { tty: true }, &[])
+            .join(" ");
         assert!(
             !t.contains("--new-session") && t.contains("--die-with-parent"),
             "{t}"
         );
         let b = c()
             .argv(
+                Some(ns),
                 None,
                 &Shape::Boot(vec!["/nix/store/x-bash".into()]),
                 &["create".into()],
@@ -202,6 +308,45 @@ mod tests {
             "{b}"
         );
         assert!(!b.contains("--die-with-parent"), "{b}");
+    }
+
+    /// The holder: PID 1 in the user namespace that owns the run's PID namespace (no /dev, so no second one), its
+    /// sleep in an inner one where none can be made, which sees the base closure only; nothing ends it but its time or
+    /// a kill (no --die-with-parent outside).
+    #[test]
+    fn the_holder_owns_the_runs_pid_namespace() {
+        let a = c().holder_argv(
+            "pot-7446-dead001f",
+            &["/nix/store/c-coreutils".into()],
+            "/nix/store/c-coreutils/bin/sleep",
+            48_600,
+        );
+        let j = a.join(" ");
+        let (outer, inner) = j.split_once(" -- /b/bwrap ").unwrap();
+        assert!(
+            outer.starts_with(
+                "/b/bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-net"
+            ),
+            "{j}"
+        );
+        assert!(outer.contains("--setenv POT_MSB_VM pot-7446-dead001f"), "{j}");
+        assert!(
+            !outer.contains("--dev")
+                && !outer.contains("--die-with-parent")
+                && !outer.contains("--disable-userns"),
+            "{j}"
+        );
+        assert!(
+            inner.starts_with("--unshare-user --disable-userns --die-with-parent --clearenv"),
+            "{j}"
+        );
+        assert!(
+            inner.ends_with(
+                "--ro-bind /nix/store/c-coreutils /nix/store/c-coreutils -- /nix/store/c-coreutils/bin/sleep 48600"
+            ),
+            "{j}"
+        );
+        assert!(!inner.contains("/nix/store /nix/store"), "{j}");
     }
 
     #[test]

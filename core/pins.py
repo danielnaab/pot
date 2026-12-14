@@ -79,6 +79,28 @@ def fold(name):
 
 GIT = fold(".git")
 
+TOP_KEY = "top"
+
+
+def scion_key(path):
+    """A scion's key, one for each path and never the top-level repository's (`top`): `scion-` and its path with `%`
+    as `%25` and `/` as `%2F` (`a/b` is scion-a%2Fb, `a-b` scion-a-b, `top` scion-top). It names the scion's staging
+    (RUNDIR/staging/KEY.git) and, in the msb backend, its bundle (msb/look/KEY.bundle), as pot-msb names it too."""
+    return "scion-" + path.replace("%", "%25").replace("/", "%2F")
+
+
+def scion_path(key):
+    """scion_key's path again, or None for the top-level repository's key (or a key that is no scion's)."""
+    if not key.startswith("scion-"):
+        return None
+    return key[len("scion-"):].replace("%2F", "/").replace("%25", "%")
+
+
+def old_scion_key(path):
+    """The key pot 0.11 and earlier staged a scion under (its path with / as -), which could collide: read only, so
+    a run staged by an older pot is still fetched."""
+    return path.replace("/", "-")
+
 
 def walk_named(top, names):
     """The .git entries under TOP, and the entries a **/NAME pattern names (NAMES), each compared folded; never below

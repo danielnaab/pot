@@ -1182,7 +1182,8 @@ def host_git_z(cfg, gitdir, *args):
 
 def stage(cfg, rundir, clone, gitdir, name, alternates):
     """Fetch refs/heads/* of one git directory of the clone into <run dir>/staging/<name>.git (host-owned,
-    bare), through the sandboxed upload-pack, with fsck. Returns the staging directory, or None."""
+    bare), through the sandboxed upload-pack, with fsck. NAME is `top` or a scion's key (pins.scion_key). Returns the
+    staging directory, or None."""
     sd = os.path.join(rundir, "staging", f"{name}.git")
     if not os.path.isdir(sd):
         os.makedirs(os.path.dirname(sd), exist_ok=True)
@@ -1200,9 +1201,9 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     def failed(what, r):
         lines = [l for l in (r.stderr if r else "").strip().splitlines() if l.strip()] if r else []
         for l in lines[-6:]:     # F8: one line per line, never \x0a
-            print(visible(f"pot: staging {name}: {l}"), file=sys.stderr)
+            print(visible(f"pot: staging {P.scion_path(name) or name}: {l}"), file=sys.stderr)
         first = next((l for l in lines if l.startswith("error:")), lines[0] if lines else None)   # git's own error (F8)
-        FETCH_FAILED.append((f"{name} " if name != "top" else "") + what + ": "
+        FETCH_FAILED.append((f"{P.scion_path(name)} " if P.scion_path(name) is not None else "") + what + ": "
                             + (visible(first)[:200] if first else ("timed out" if r is None else f"git exit {r.returncode}")))
 
     try:
@@ -1358,7 +1359,7 @@ def clone_after(cfg, rundir, policy, launch, b, ev):
         gd = os.path.join(clone, ".git", "modules", m["name"])
         if not os.path.isdir(gd):
             continue
-        key = m["path"].replace("/", "-")
+        key = P.scion_key(m["path"])     # never `top`, never another scion's (a/b and a-b)
         ssd = stage(cfg, rundir, clone, gd, key, m.get("objects"))
         if not ssd:
             continue

@@ -44,8 +44,12 @@ def write(path, text):
         f.write(text)
 
 
-@unittest.skipUnless(GIT and FIND, "needs git and find")
-class MsbLook(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A source with a submodule at each of SUBS, its host clone and the guest's copy, and the two looks."""
+    SUBS = ("sub",)
+    ORIGIN = None
+    MODULE_ORIGIN = None
+
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(lambda: shutil.rmtree(self.d, ignore_errors=True))
@@ -63,17 +67,21 @@ class MsbLook(unittest.TestCase):
         git(d, "init", "-q", "-b", "main", self.src)
         for n, t in (("AGENTS.md", "# agents\n"), (".envrc", "use nix\n"), ("notes.md", "notes\n")):
             write(os.path.join(self.src, n), t)
-        git(self.src, "submodule", "add", "-q", prov, "sub")
+        for path in self.SUBS:
+            git(self.src, "submodule", "add", "-q", prov, path)
         git(self.src, "add", "-A")
         git(self.src, "commit", "-qm", "base")
         self.base = git(self.src, "rev-parse", "HEAD")
+        if self.MODULE_ORIGIN:
+            for path in self.SUBS:
+                git(os.path.join(self.src, path), "remote", "set-url", "origin", self.MODULE_ORIGIN)
         # the host clone (msb's seed; it never changes on the host)
         self.rd = os.path.join(d, "state", "runs", "abcd")
         os.makedirs(self.rd)
-        self.info = CL.make_clone(GIT, self.src, os.path.join(self.src, ".git"), None, os.path.join(self.rd, "clone"),
-                                  self.base, "main", "abcd", {})
+        self.info = CL.make_clone(GIT, self.src, os.path.join(self.src, ".git"), self.ORIGIN,
+                                  os.path.join(self.rd, "clone"), self.base, "main", "abcd", {})
         self.clone = self.info["path"]
-        self.assertEqual(len(self.info["scions"]), 1)
+        self.assertEqual(len(self.info["scions"]), len(self.SUBS))
         # the guest's copy: the VM's disk, where the run works
         self.guest = os.path.join(d, "guest")
         shutil.copytree(self.clone, self.guest, symlinks=True)
@@ -146,9 +154,9 @@ class MsbLook(unittest.TestCase):
         st["gits.z"] = "ok"
         st["top.bundle"] = self.bundle(os.path.join(g, ".git"), self.base, os.path.join(look, "top.bundle"))
         for m in self.info["scions"]:
-            key = m["path"].replace("/", "-")
-            st[f"scion-{key}.bundle"] = self.bundle(os.path.join(g, ".git", "modules", m["name"]), m["commit"],
-                                                    os.path.join(look, f"scion-{key}.bundle"))
+            key = P.scion_key(m["path"])        # pot-msb's name: look/KEY.bundle
+            st[f"{key}.bundle"] = self.bundle(os.path.join(g, ".git", "modules", m["name"]), m["commit"],
+                                              os.path.join(look, f"{key}.bundle"))
         st.update(items or {})
         with open(os.path.join(look, "collect.json"), "w") as f:
             json.dump({"kernel": "6.12.118", "bootIdDiffers": True, "items": st, "vm": "stopped"}, f)
@@ -191,6 +199,9 @@ class MsbLook(unittest.TestCase):
     def staged(self, rd=None):
         return os.path.lexists(os.path.join(rd or self.rd, "msb", "look", "staged"))
 
+
+@unittest.skipUnless(GIT and FIND, "needs git and find")
+class MsbLook(Fixture):
     # ------------------------------------------------------------------ equivalence
 
     def test_the_look_is_bubblewraps(self):
@@ -215,7 +226,7 @@ class MsbLook(unittest.TestCase):
         # staged as bubblewrap stages: a bare repository per git directory, with the source's objects as alternates
         self.assertEqual(git(self.d, "--git-dir", os.path.join(self.rd, "staging", "top.git"), "rev-parse", "refs/heads/feature"),
                          git(self.guest, "rev-parse", "feature"))
-        self.assertTrue(os.path.isdir(os.path.join(self.rd, "staging", "sub.git")))
+        self.assertTrue(os.path.isdir(os.path.join(self.rd, "staging", "scion-sub.git")))
         # the host clone was never touched
         self.assertEqual(git(self.clone, "rev-parse", "HEAD"), self.base)
 
@@ -348,6 +359,7 @@ class MsbLook(unittest.TestCase):
         self.run_dir("abcd", self.clone)
         look = self.collect(self.rd, {"scion-sub.bundle": "failed: timed out"})
         os.unlink(os.path.join(look, "scion-sub.bundle"))
+        # the failure names the scion by its path, never its key
         got = self.msb_look()
         self.assertIn("sub the run's bundle failed: timed out", got["fetch_failed"])
         self.assertEqual(got["refCommits"], {"main": 2, "feature": 3})
@@ -389,10 +401,133 @@ class MsbLook(unittest.TestCase):
         self.msb_look()
         self.assertEqual(sorted(set(files()) - set(was)), ["msb/look/staged"])
 
+    # ------------------------------------------------------------------ one budget for the run's bundles
+
+    def test_a_header_past_its_bound(self):
+        # a ref name of 2 MiB: refused from the header, before git reads it
+        look = self.one_commit()
+        self.rewrite_header(look, b"refs/heads/main", b"refs/heads/" + b"x" * (2 << 20))
+        self.failed(self.msb_look(), "the run's bundle header is over")
+
+    def test_too_many_refs_in_one_bundle(self):
+        look = self.one_commit()
+        head = git(self.guest, "rev-parse", "HEAD")
+        self.rewrite_header(look, f"{head} HEAD\n".encode(),
+                            b"".join(f"{head} refs/heads/b{i}\n".encode() for i in range(1001)))
+        self.failed(self.msb_look(), "names more than 1000 refs")
+
+    def test_too_many_refs_across_the_bundles(self):
+        # 600 branches at the top and 600 in the scion: each bundle under the bound, the two together over it
+        self.work()
+        sub = os.path.join(self.guest, "sub")
+        for repo in (self.guest, sub):
+            head = git(repo, "rev-parse", "HEAD")
+            git(repo, "update-ref", "--stdin", inp="".join(f"create refs/heads/m{i} {head}\n" for i in range(600)).encode())
+        self.run_dir("abcd", self.clone)
+        self.collect(self.rd)
+        got = self.msb_look()
+        self.assertIn("more than 1000 refs", got.get("fetch_failed") or "")
+        self.assertFalse(self.staged())
+
+    def test_one_fetch_validates_the_whole_pack(self):
+        # a good main beside a branch whose commit fsck refuses: neither is installed
+        write(os.path.join(self.guest, "x.txt"), "x\n")
+        git(self.guest, "add", "-A")
+        git(self.guest, "commit", "-qm", "good")
+        blob = git(self.guest, "hash-object", "-w", "--stdin", inp=b"y\n")
+        ent = b"100644 a\0" + bytes.fromhex(blob)
+        tree = git(self.guest, "hash-object", "-t", "tree", "-w", "--literally", "--stdin", inp=ent + ent)
+        c = git(self.guest, "commit-tree", tree, "-p", self.base, "-m", "bad")
+        git(self.guest, "update-ref", "refs/heads/bad", c)
+        self.run_dir("abcd", self.clone)
+        self.collect(self.rd)
+        got = self.msb_look()
+        self.failed(got, "duplicateEntries")
+        heads = os.path.join(self.rd, "staging", "top.git")
+        self.assertEqual(subprocess.run([GIT, "--git-dir", heads, "for-each-ref"], capture_output=True, text=True).stdout, "")
+
+    def test_a_bounded_run(self):
+        import time
+        import msblook as M
+        # its output kept to its cap, the rest read and dropped
+        r = M.run_bounded([sys.executable, "-c", "import sys; sys.stdout.write('x' * (8 << 20))"], time.monotonic() + 60)
+        self.assertEqual((r.returncode, len(r.stdout)), (0, M.OUTPUT_MAX))
+        # the run's one deadline, not a fresh timeout for each call
+        t = time.monotonic()
+        self.assertIsNone(M.run_bounded([sys.executable, "-c", "import time; time.sleep(30)"], t + 0.5))
+        self.assertLess(time.monotonic() - t, 10)
+        self.assertIsNone(M.run_bounded([sys.executable, "-c", "pass"], t - 1))
+
     def test_usage(self):
         r = subprocess.run([sys.executable, "-I", "-S", os.path.join(HERE, "msblook.py")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stderr.strip(), "usage: msblook.py GIT RUNDIR")
+
+
+@unittest.skipUnless(GIT and FIND, "needs git and find")
+class ScionKeys(Fixture):
+    """Scions at a/b, a-b and top: three keys (scion-a%2Fb, scion-a-b, scion-top), none the top-level repository's."""
+    SUBS = ("a/b", "a-b", "top")
+
+    def test_keys(self):
+        self.assertEqual([P.scion_key(p) for p in ("a/b", "a-b", "top", "50%")],
+                         ["scion-a%2Fb", "scion-a-b", "scion-top", "scion-50%25"])
+        for p in ("a/b", "a-b", "top", "a%2Fb", "%/%25"):
+            self.assertEqual(P.scion_path(P.scion_key(p)), p)
+        self.assertIsNone(P.scion_path("top"))
+
+    def test_each_scion_staged_apart(self):
+        g = self.guest
+        for path in self.SUBS:
+            write(os.path.join(g, path, "lib.txt"), f"{path}\n")
+            git(os.path.join(g, path), "commit", "-qam", f"scion {path}")
+        write(os.path.join(g, "x.txt"), "x\n")
+        git(g, "add", "x.txt")
+        git(g, "commit", "-qm", "top")
+        want = self.bwrap_look()
+        self.run_dir("abcd", self.clone)
+        self.collect(self.rd)
+        got = self.msb_look()
+        for k in FIELDS:
+            self.assertEqual(got.get(k), want.get(k), k)
+        self.assertNotIn("fetch_failed", got)
+        self.assertEqual(sorted(got["scions"]), ["a-b", "a/b", "top"])
+        self.assertTrue(all(len(v["commits"]) == 1 for v in got["scions"].values()))
+        self.assertEqual(got["refCommits"], {"main": 1})
+        self.assertEqual(sorted(os.listdir(os.path.join(self.rd, "staging"))),
+                         ["scion-a%2Fb.git", "scion-a-b.git", "scion-top.git", "top.git"])
+
+
+@unittest.skipUnless(GIT and FIND, "needs git and find")
+class NoCredentials(Fixture):
+    """The host clone (bubblewrap's clone, and pot-msb's seed) carries no credential of the source's remote URLs."""
+    ORIGIN = "https://user:s3cr3t-token@example.invalid/x.git"
+
+    # the source's own submodule repository names a credential too (its config, which a clone never copies)
+    MODULE_ORIGIN = "https://u2:m0dule-token@example.invalid/sub.git"
+
+    def test_no_token_anywhere_in_the_clone(self):
+        found = []
+        for d, _, fs in os.walk(self.clone):
+            for f in fs:
+                with open(os.path.join(d, f), "rb") as fh:
+                    data = fh.read()
+                if b"s3cr3t-token" in data or b"m0dule-token" in data:
+                    found.append(os.path.relpath(os.path.join(d, f), self.clone))
+        self.assertEqual(found, [])
+        self.assertEqual(git(self.clone, "remote", "get-url", "origin"), "https://example.invalid/x.git")
+
+    def test_urls(self):
+        for url, want in (("https://user:tok@example.invalid/x.git", "https://example.invalid/x.git"),
+                          ("https://tok@github.com/o/r", "https://github.com/o/r"),
+                          ("http://u:p@host:8080/r", "http://host:8080/r"),
+                          ("ssh://git@host/r.git", "ssh://git@host/r.git"),
+                          ("ssh://git:pw@host/r.git", "ssh://host/r.git"),
+                          ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+                          ("/srv/repos/r.git", "/srv/repos/r.git"),
+                          ("file:///srv/r.git", "file:///srv/r.git"),
+                          ("https://example.invalid/x.git", "https://example.invalid/x.git")):
+            self.assertEqual(CL.without_credentials(url), want, url)
 
 
 class RemoveClone(unittest.TestCase):

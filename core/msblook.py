@@ -8,15 +8,18 @@ collect has already copied out of the VM, into RUNDIR/msb/look/, what the look n
 
     collect.json        {"items": {FILE: "ok" | "none" | "over cap (N bytes)" | "failed: …"}, …}, written by pot-msb
     top.bundle          git bundle create - HEAD --branches --not BASE, in the clone's git directory ("none": no commits)
-    scion-KEY.bundle    the same in a scion's (KEY: its path, / as -), --not its gitlink's commit
+    KEY.bundle          the same in a scion's, --not its gitlink's commit (KEY: pins.scion_key, scion-a%2Fb for a/b)
     status.txt          git status --porcelain --ignore-submodules=dirty, in the clone
     gits.z              the clone's .git entries, NUL-separated, relative to it (find . -iname .git -prune -print0)
 
 Three of bwrap's module globals are replaced. `stage` stages from a bundle instead of a sandboxed upload-pack, into the
 same RUNDIR/staging/<name>.git (bare, the same alternates): the bundle opened never through a link and a regular
-file; only HEAD and refs/heads/* that git's check-ref-format accepts, at most 1,000; its prerequisites present
-(`git bundle verify`, through the alternates); each ref fetched on its own with stage's options, which fsck every
-object (fetch.fsckObjects holds for a bundle: tests/test_msblook.py checks it). `sandboxed_git`, used for the status
+file; its header read by pot, at most 1 MiB; only HEAD and refs/heads/* that git's check-ref-format accepts; its
+prerequisites present (`git bundle verify`, through the alternates); then one fetch of every accepted ref with stage's
+options, which fsck every object (fetch.fsckObjects holds for a bundle: tests/test_msblook.py checks it) before any
+ref is installed (--atomic). One budget holds for all the run's bundles together: 1,000 refs, msb/plan.json's
+bundle_max bytes (2 GiB when it names none), and one 600-second deadline for every git call; pot keeps at most 64 KiB
+of a call's output. `sandboxed_git`, used for the status
 alone, prints status.txt. `walk_named` lists gits.z's entries at the host clone's path. A bundle that failed, was over
 its cap, or did not stage is `fetch_failed` (K1), never "no commits". Host GIT runs only in the staging repositories.
 
@@ -26,16 +29,39 @@ stderr when RUNDIR's own files can't be read. Reads RUNDIR's files never through
 """
 import json
 import os
+import selectors
 import stat
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bwrap as B  # noqa: E402
 import pins as P  # noqa: E402
 
-MAX_REFS = 1000
+MAX_REFS = 1000                 # refs, in all the run's bundles together
+HEADER_MAX = 1 << 20            # a bundle's header, bytes
+OUTPUT_MAX = 64 << 10           # what pot keeps of a git call's stdout, and of its stderr
+STAGE_SECONDS = 600             # the run's staging, all its bundles, from msblook's start
+BYTES_DEFAULT = 2 << 30         # the run's bundles together, when msb/plan.json names no bundle_max
 NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def plan_bundle_max(msbfd):
+    """msb/plan.json's limits.bundle_max (pot-msb's prepare wrote it: the root's bundleMax), opened never through a
+    link; None when it is not there or names none."""
+    try:
+        fd = os.open("plan.json", NOFOLLOW, dir_fd=msbfd)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        try:
+            v = json.loads(f.read(16 << 20)).get("limits", {}).get("bundle_max")
+        except (ValueError, AttributeError):
+            return None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
 class Look:
@@ -45,10 +71,13 @@ class Look:
         self.fd = None
         self.items = None
         self.vm = None
+        self.bundle_max = None
         fd = os.open(rundir, NOFOLLOW | os.O_DIRECTORY)
         try:
             for name in ("msb", "look"):
                 nfd = os.open(name, NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
+                if name == "look":
+                    self.bundle_max = plan_bundle_max(fd)
                 os.close(fd)
                 fd = nfd
         except FileNotFoundError:
@@ -99,6 +128,7 @@ class Look:
 
 
 LOOK = None
+BUDGET = {"deadline": 0.0, "refs": MAX_REFS, "bytes": BYTES_DEFAULT}     # main sets it: one for the run's bundles
 BUNDLES_FAILED = []     # each bundle that did not stage: no `staged` marker
 
 
@@ -115,16 +145,89 @@ def staging_repo(cfg, rundir, name, alternates):
     return sd
 
 
+def run_bounded(argv, deadline, pass_fds=(), env=None):
+    """ARGV, with no input, killed at DEADLINE (time.monotonic()): its stdout and stderr, each kept to OUTPUT_MAX
+    bytes (the rest read and dropped), as a CompletedProcess; None when the deadline came first."""
+    if time.monotonic() >= deadline:
+        return None
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         pass_fds=pass_fds, env=env)
+    kept = {p.stdout: bytearray(), p.stderr: bytearray()}
+    sel = selectors.DefaultSelector()
+    for f in kept:
+        os.set_blocking(f.fileno(), False)
+        sel.register(f, selectors.EVENT_READ)
+    try:
+        while sel.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                p.kill()
+                p.wait()
+                return None
+            for key, _ in sel.select(min(left, 1.0)):
+                chunk = os.read(key.fileobj.fileno(), 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                buf = kept[key.fileobj]
+                if len(buf) < OUTPUT_MAX:
+                    buf += chunk[:OUTPUT_MAX - len(buf)]
+        try:
+            code = p.wait(timeout=max(deadline - time.monotonic(), 0.01))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            return None
+    finally:
+        sel.close()
+        p.stdout.close()
+        p.stderr.close()
+    return subprocess.CompletedProcess(argv, code, bytes(kept[p.stdout]), bytes(kept[p.stderr]))
+
+
+def read_header(fd):
+    """A bundle's header (v2 or v3), read by pot from the file pot opened, at most HEADER_MAX bytes: (prerequisites,
+    [(id, ref)]); ValueError when it is not one."""
+    data = b""
+    while b"\n\n" not in data:
+        chunk = os.pread(fd, 65536, len(data))
+        if not chunk:
+            raise ValueError("not a git bundle (no end to its header)")
+        data += chunk
+        if len(data) > HEADER_MAX and b"\n\n" not in data[:HEADER_MAX + 2]:
+            raise ValueError(f"the run's bundle header is over {HEADER_MAX >> 20} MiB")
+    head = data[:data.index(b"\n\n")]
+    if len(head) > HEADER_MAX:
+        raise ValueError(f"the run's bundle header is over {HEADER_MAX >> 20} MiB")
+    lines = head.split(b"\n")
+    if lines[0] not in (b"# v2 git bundle", b"# v3 git bundle"):
+        raise ValueError("not a git bundle")
+    prereq, heads = 0, []
+    for line in lines[1:]:
+        if lines[0] == b"# v3 git bundle" and line.startswith(b"@"):
+            continue
+        if line.startswith(b"-"):
+            prereq += 1
+            continue
+        sha, _, ref = line.decode("utf-8", "surrogateescape").partition(" ")
+        heads.append((sha, ref))
+        if len(heads) > MAX_REFS:
+            raise ValueError(f"the run's bundle names more than {MAX_REFS} refs")
+    return prereq, heads
+
+
 def stage(cfg, rundir, clone, gitdir, name, alternates):
     """bwrap's stage, from the run's bundle: refs/heads/* and HEAD (as refs/pot/head) into
-    <run dir>/staging/<name>.git. Returns the staging directory, or None (a failure is in FETCH_FAILED)."""
-    file = "top.bundle" if name == "top" else f"scion-{name}.bundle"
-    prefix = f"{name} " if name != "top" else ""
+    <run dir>/staging/<name>.git. NAME is `top` or a scion's key (pins.scion_key), the bundle look/NAME.bundle.
+    Returns the staging directory, or None (a failure is in FETCH_FAILED)."""
+    file = f"{name}.bundle"
+    shown = P.scion_path(name)
+    prefix = f"{shown} " if shown is not None else ""
 
     def fail(text):
         BUNDLES_FAILED.append(name)
         B.FETCH_FAILED.append(prefix + P.visible(text)[:300])
-        print(P.visible(f"pot: staging {name}: {text}"), file=sys.stderr)
+        print(P.visible(f"pot: staging {shown if shown is not None else name}: {text}"), file=sys.stderr)
         return None
     item = LOOK.item(file)
     if item is None:
@@ -153,59 +256,62 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
 
 
 def stage_fd(cfg, rundir, name, alternates, fd, fail):
+    """One bundle, within the run's one budget (BUDGET: its deadline, refs and bytes, shared by all its bundles): the
+    header read and bounded here, every ref checked, the prerequisites verified, then one fetch of every accepted ref,
+    which validates the whole pack (fsck) before any ref is installed (--atomic)."""
+    size = os.fstat(fd).st_size
+    if size > BUDGET["bytes"]:
+        return fail(f"the run's bundles are over their budget together ({size} bytes, {max(BUDGET['bytes'], 0)} left)")
+    BUDGET["bytes"] -= size
+    try:
+        _, heads = read_header(fd)
+    except ValueError as e:
+        return fail(str(e) if str(e).startswith("the run's") else f"reading the run's bundle: {e}")
+    except OSError as e:
+        return fail(f"reading the run's bundle: {e.strerror}")
+    if len(heads) > BUDGET["refs"]:
+        return fail(f"the run's bundles name more than {MAX_REFS} refs together")
+    BUDGET["refs"] -= len(heads)
     sd = staging_repo(cfg, rundir, name, alternates)
     os.set_inheritable(fd, True)
     path = f"/dev/fd/{fd}"     # git opens the file pot opened (never a path the run could swap)
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_") and k != "GIT_CONFIG_COUNT"},
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_LITERAL_PATHSPECS": "1"}
 
     def run(*args):
-        try:
-            return subprocess.run([cfg["git"], "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                                   "--git-dir", sd] + list(args), capture_output=True, pass_fds=(fd,), timeout=600,
-                                  env={**{k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")
-                                          and k != "GIT_CONFIG_COUNT"},
-                                       "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-                                       "GIT_LITERAL_PATHSPECS": "1"})
-        except subprocess.TimeoutExpired:
-            return None
+        return run_bounded([cfg["git"], "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                            "--git-dir", sd] + list(args), BUDGET["deadline"], pass_fds=(fd,), env=env)
 
     def why(r):
         if r is None:
-            return "timed out"
+            return "timed out (the run's staging has one deadline)"
         lines = [l for l in r.stderr.decode("utf-8", "surrogateescape").splitlines() if l.strip()]
         first = next((l for l in lines if l.startswith(("error:", "fatal:"))), lines[0] if lines else None)
         return first[:200] if first else f"git exit {r.returncode}"
-    r = run("bundle", "list-heads", path)
-    if r is None or r.returncode != 0:
-        return fail(f"reading the run's bundle: {why(r)}")
-    heads = []
-    for line in r.stdout.decode("utf-8", "surrogateescape").split("\n"):
-        if not line:
-            continue
-        sha, _, ref = line.partition(" ")
-        heads.append((sha, ref))
-    if len(heads) > MAX_REFS:
-        return fail(f"the run's bundle names {len(heads)} refs (at most {MAX_REFS})")
     for sha, ref in heads:
         ok = len(sha) in (40, 64) and all(c in "0123456789abcdef" for c in sha)
         if ok and ref != "HEAD":
-            ok = ref.startswith("refs/heads/") and ref.isprintable() and getattr(run("check-ref-format", ref), "returncode", 1) == 0
+            ok = ref.startswith("refs/heads/") and ref.isprintable()
+            if ok:
+                r = run("check-ref-format", ref)
+                if r is None:
+                    return fail(f"checking the run's bundle: {why(r)}")
+                ok = r.returncode == 0
         if not ok:
             return fail(f"a ref the run's bundle names is not a branch: {ref[:120]}")
+    if not heads:
+        return sd
     r = run("bundle", "verify", "-q", path)
     if r is None or r.returncode != 0:
         return fail(f"verifying the run's bundle: {why(r)}")
     # bwrap's stage's options: every object fscked; no transport but the bundle file
     opts = ["-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "-c", "protocol.allow=never",
             "-c", "protocol.file.allow=always"]
-    good = 0
-    for _, ref in heads:
-        spec = "+HEAD:refs/pot/head" if ref == "HEAD" else f"+{ref}:{ref}"
-        r = run(*opts, "fetch", "-q", "--no-tags", path, spec)
-        if r is None or r.returncode != 0:
-            fail(f"{ref}: {why(r)}")
-            continue
-        good += 1
-    return sd if good or not heads else None
+    specs = ["+HEAD:refs/pot/head" if ref == "HEAD" else f"+{ref}:{ref}" for _, ref in heads]
+    r = run(*opts, "fetch", "-q", "--atomic", "--no-tags", path, *specs)
+    if r is None or r.returncode != 0:
+        return fail(f"fetching the run's bundle: {why(r)}")
+    return sd
 
 
 def status_argv(cfg, rundir, clone, args, cwd="/clone", timeout=600):
@@ -264,6 +370,8 @@ def main(argv):
             raise OSError("policy.json or launch.json is missing")
         before = P.read_own(rundir, "before.json") or {}
         LOOK = Look(rundir)
+        BUDGET.update(deadline=time.monotonic() + STAGE_SECONDS, refs=MAX_REFS,
+                      bytes=LOOK.bundle_max if LOOK.bundle_max is not None else BYTES_DEFAULT)
     except (OSError, ValueError) as e:
         print(P.visible(f"msblook.py: {e}"), file=sys.stderr)
         return 1

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_pot-msb");
 
 /// mkRoot's msb config for a root offering the msb backend (what `tests/run.sh msb` builds): pot-msb itself is the
-/// cargo build's, so the root's own backend program is never built (`msbFor` names coreutils, unused).
+/// cargo build's, so the root's own backend program is never built (`msbFor` names coreutils, unused). Beside it the
+/// root's own `pot` (its launcher in the guest) and a kit bundle with one command, `nk` (a wrapper's manifest).
 const CONFIG_NIX: &str = r#"{ pot }:
 let
   nixpkgs = (builtins.getFlake pot).inputs.nixpkgs;
@@ -29,13 +30,22 @@ let
   mkRoot = import (pot + "/nix/root.nix") { inherit potSrc; containerFor = unused; msbFor = unused; };
   root = mkRoot { inherit pkgs; name = "vmtest"; msb = { cpus = 1; memory = "1G"; disk = "2G"; };
     contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
-in root.passthru.msbBackend"#;
+  kit = pkgs.runCommand "pot-msb-test-kit" { } ''
+    mkdir -p $out/commands
+    echo '{"version":1,"command":"nk","kit":"self"}' > $out/commands/nk.json
+    echo '{"self":{"commands":{"nk":{}}}}' > $out/kit.json
+  '';
+in pkgs.linkFarm "pot-msb-vmtest" [ { name = "backend"; path = root.passthru.msbBackend; }
+  { name = "pot"; path = root; } { name = "kit"; path = kit; } ]"#;
 
 struct Setup {
     /// The config, `msb` and `msbClosure` the tested msb's.
     config: serde_json::Value,
     msb: String,
     dir: PathBuf,
+    /// The root's pot (its folder of bin/pot) and the test kit's bundle.
+    pot: String,
+    kit: String,
 }
 
 static SETUP: OnceLock<Option<Setup>> = OnceLock::new();
@@ -80,8 +90,10 @@ fn setup() -> Option<&'static Setup> {
             "nix build: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let wrapper =
-            PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("bin/pot-backend-msb");
+        let farm = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+        let wrapper = farm.join("backend/bin/pot-backend-msb");
+        let pot = fs::canonicalize(farm.join("pot")).unwrap().display().to_string();
+        let kit = fs::canonicalize(farm.join("kit")).unwrap().display().to_string();
         let text = fs::read_to_string(&wrapper).unwrap();
         let path = text
             .split_whitespace()
@@ -100,7 +112,13 @@ fn setup() -> Option<&'static Setup> {
             config["msb"] = msb.clone().into();
             config["msbClosure"] = dir.join("msb-closure").display().to_string().into();
         }
-        Some(Setup { config, msb, dir })
+        Some(Setup {
+            config,
+            msb,
+            dir,
+            pot,
+            kit,
+        })
     });
     if s.is_none() {
         eprintln!("skipped: POT_TEST_MSB names no msb, or /dev/kvm can't be opened read-write: no VM booted");
@@ -159,6 +177,9 @@ fn git(s: &Setup, dir: &Path, args: &[&str]) -> String {
 struct Opts {
     scion: bool,
     config: Vec<(&'static str, &'static str)>,
+    /// The root's pot as the run's launcher, with its closure; a children row for the test kit's `nk` (a sibling);
+    /// and the run's explain.txt.
+    pot: bool,
 }
 
 /// A run folder whose command is SCRIPT (bash -c, in the workspace), prepared, and the guard that removes its VM.
@@ -177,7 +198,11 @@ impl World {
         let top = s.dir.join(test);
         if top.exists() {
             assert!(top.starts_with(Path::new(env!("CARGO_TARGET_TMPDIR"))));
-            kill_machines(&format!("pot-{}-", run_id(test)));
+            let prefix = format!("pot-{}-", run_id(test));
+            kill_machines(&prefix);
+            for pid in holders(&prefix) {
+                let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+            }
             fs::remove_dir_all(&top).unwrap();
         }
         let (src, run) = (top.join("src"), top.join("run"));
@@ -269,13 +294,42 @@ impl World {
         p["items"] = serde_json::json!([package("shell"), package("env"), package("git")]);
         p["children"] = serde_json::json!({});
         p["grants"] = serde_json::json!([]);
-        fs::write(run.join("policy.json"), p.to_string()).unwrap();
         let (uid, gid) = (id_of("Uid:"), id_of("Gid:"));
-        let l = serde_json::json!({
+        let mut l = serde_json::json!({
             "argv": [cfg(s, "shell"), "-c", script], "cwd": w, "home": top.join("home"),
             "user": "u", "group": "g", "uid": uid, "gid": gid, "closure": [],
             "clone": clone
         });
+        if opts.pot {
+            // the fixture's sibling row, for the test kit's command
+            let fixture: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(repo().join("contracts/fixtures/policy-1/dispatch-clone.json")).unwrap(),
+            )
+            .unwrap();
+            let mut row = fixture["children"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|r| r["how"] == "sibling")
+                .unwrap()
+                .clone();
+            row["slot"] = "self".into();
+            row["command"] = "nk".into();
+            p["children"] = serde_json::json!({ "self:nk": row });
+            fs::write(run.join("explain.txt"), "explain: the run's own text\n").unwrap();
+            let closure = Command::new("nix-store")
+                .args(["-qR", &s.pot, &s.kit])
+                .output()
+                .unwrap();
+            assert!(closure.status.success());
+            l["potBin"] = format!("{}/bin", s.pot).into();
+            l["closure"] = String::from_utf8(closure.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>()
+                .into();
+        }
+        fs::write(run.join("policy.json"), p.to_string()).unwrap();
         fs::write(run.join("launch.json"), l.to_string()).unwrap();
         let mut world = World {
             top,
@@ -357,6 +411,11 @@ impl World {
             "an msb machine of {} is left",
             self.name
         );
+        assert!(
+            holders(&self.name).is_empty(),
+            "the holder of {} is left",
+            self.name
+        );
         assert!(!self.listed(s), "msb still lists {}", self.name);
     }
 }
@@ -369,6 +428,9 @@ impl Drop for World {
         }
         let _ = self.output("cleanup");
         kill_machines(&self.name);
+        for pid in holders(&self.name) {
+            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        }
         // a disk cleanup kept (its commits uncollected): removed with the test's own msb, in the run's msb home
         let home = self.run.join("msb/home");
         if home.is_dir() {
@@ -410,6 +472,44 @@ fn machines(name: &str) -> Vec<i32> {
             let cmd = fs::read(e.path().join("cmdline")).ok()?;
             let cmd = String::from_utf8_lossy(&cmd);
             (cmd.contains("machine") && cmd.contains(name)).then(|| pid.parse().ok())?
+        })
+        .collect()
+}
+
+/// The host's processes of NAME's holder: bubblewrap's, PID 1 of the run's PID namespace among them (its environment
+/// names the VM: `--setenv POT_MSB_VM NAME`).
+fn holders(name: &str) -> Vec<i32> {
+    let me = std::process::id().to_string();
+    let want = format!("\0POT_MSB_VM\0{name}");
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_string_lossy().into_owned();
+            if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
+                return None;
+            }
+            let cmd = fs::read(e.path().join("cmdline")).ok()?;
+            String::from_utf8_lossy(&cmd)
+                .contains(&want)
+                .then(|| pid.parse().ok())?
+        })
+        .collect()
+}
+
+/// The host pids of NAME's VMM (`msb machine … --name NAME`).
+fn vmm(name: &str) -> Vec<i32> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let cmd = fs::read(e.path().join("cmdline")).ok()?;
+            let args: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
+            let named = args
+                .windows(2)
+                .any(|w| w[0] == b"--name" && w[1] == name.as_bytes());
+            (args.get(1) == Some(&&b"machine"[..]) && named).then_some(pid)
         })
         .collect()
 }
@@ -540,8 +640,8 @@ fn commits_come_back_as_bundles() {
     assert!(out.contains("vm: made"), "{out}");
     let c = w.collect();
     assert_eq!(c["items"]["top.bundle"], "ok", "{c}");
-    assert_eq!(c["items"]["scion-scions-sub.bundle"], "ok", "{c}");
-    assert!(w.look("top.bundle").is_file() && w.look("scion-scions-sub.bundle").is_file());
+    assert_eq!(c["items"]["scion-scions%2Fsub.bundle"], "ok", "{c}");
+    assert!(w.look("top.bundle").is_file() && w.look("scion-scions%2Fsub.bundle").is_file());
     assert!(
         !w.src.join("made.txt").exists(),
         "the VM wrote the host's workspace"
@@ -621,6 +721,15 @@ fn sigterm_ends_the_run_with_143_and_keeps_its_commits() {
         .spawn()
         .unwrap();
     wait_line(&mut child, "committed");
+    // `after` while `run` holds the run: busy (75), nothing on stdout, and pot asks again later
+    let o = w.output("after");
+    assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
+    assert!(o.stdout.is_empty(), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("the msb backend's run is still running"),
+        "{}",
+        lines(&o)
+    );
     signal(&child, "-TERM");
     let code = wait(&mut child, Duration::from_secs(90));
     let mut err = String::new();
@@ -681,6 +790,31 @@ fn after_recovers_a_killed_run() {
     let _ = child.wait();
     assert!(!w.run.join("status").exists());
     assert!(!machines(&w.name).is_empty(), "the VM went with pot-msb");
+    assert!(!holders(&w.name).is_empty(), "the run's holder went with pot-msb");
+    // msb's listing fails: after can't tell whether the VM is there, so it says so and records no VM gone; the VM
+    // and its holder run on
+    let o = Command::new(BIN)
+        .arg("--config")
+        .arg(failing_ls(s, &w))
+        .args(["after"])
+        .arg(&w.run)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .env("HOME", &w.top)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("msb ls failed, so the VM may be there still"),
+        "{}",
+        lines(&o)
+    );
+    assert!(
+        !w.look("collect.json").exists(),
+        "a failed listing wrote a collect"
+    );
+    assert!(!machines(&w.name).is_empty() && !holders(&w.name).is_empty());
     let ev = w.after();
     assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
     assert_eq!(w.collect()["vm"], "collected");
@@ -777,5 +911,190 @@ fn a_child_holding_stdout_does_not_hang_the_run() {
     assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
     assert_eq!(String::from_utf8_lossy(&o.stdout), "started\n");
     assert!(w.look("collected").is_file());
+    w.gone(s);
+}
+
+/// A config whose msb fails `msb ls` (exit 1, as msb does when its database can't be read) and is msb otherwise: a
+/// script, with bash's closure beside msb's in its bubblewrap.
+fn failing_ls(s: &Setup, w: &World) -> PathBuf {
+    let dir = w.top.join("failing-ls");
+    fs::create_dir_all(&dir).unwrap();
+    let shell = cfg(s, "shell");
+    let script = dir.join("msb");
+    fs::write(
+        &script,
+        format!(
+            "#!{shell}\ncase $1 in ls) echo 'error: database is locked' >&2; exit 1 ;; esac\nexec {} \"$@\"\n",
+            s.msb
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let bash = Command::new("nix-store")
+        .args(["-qR", &top_of(&shell)])
+        .output()
+        .unwrap();
+    let mut closure = fs::read_to_string(cfg(s, "msbClosure")).unwrap();
+    closure.push_str(&String::from_utf8(bash.stdout).unwrap());
+    closure.push_str(&dir.display().to_string());
+    closure.push('\n');
+    fs::write(dir.join("closure"), closure).unwrap();
+    let mut c: serde_json::Value = serde_json::from_str(&fs::read_to_string(&w.config).unwrap()).unwrap();
+    c["msb"] = script.display().to_string().into();
+    c["msbClosure"] = dir.join("closure").display().to_string().into();
+    let path = dir.join("config.json");
+    fs::write(&path, c.to_string()).unwrap();
+    path
+}
+
+/// The run's msb processes, its VMM among them, share one PID namespace of the run's own (review finding 1): joined
+/// mid-run as msb's clients join it, /proc shows the holder, the VMM and the clients, no process of the host's, and
+/// the holder's roots are closed to them but the sleep's, which holds the store paths of the base closure only.
+#[test]
+fn the_runs_msb_processes_see_no_host_process() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m ns && echo committed && sleep 300");
+    let w = World::new(s, "pidns", &script, &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    let inside = r#"for d in /proc/[0-9]*; do p=${d#/proc/}; a=(); while IFS= read -r -d '' x; do a+=("$x"); done <"$d/cmdline"; echo "proc $p ${a[0]##*/} ${a[1]-}"; done;
+        shopt -s nullglob; for p in 1 2 3; do e=("/proc/$p/root/"*); if [ "${#e[@]}" = 0 ]; then echo "root $p closed"; else echo "root $p open:" "${e[@]}"; fi; done"#;
+    let o = Command::new(cfg(s, "shell"))
+        .arg("-c")
+        .arg(r#"set -eu; read -r p1 sl _ <"$1"; exec "$2" --userns 3 --userns2 4 --pidns 5 --assert-userns-disabled --ro-bind /nix/store /nix/store --proc /proc -- "$3" -c "$4" 3<"/proc/$p1/ns/user" 4<"/proc/$sl/ns/user" 5<"/proc/$p1/ns/pid""#)
+        .arg("join")
+        .arg(w.run.join("msb/holder"))
+        .arg(cfg(s, "bwrap"))
+        .arg(cfg(s, "shell"))
+        .arg(inside)
+        .env_clear()
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{}", lines(&o));
+    let procs: Vec<&str> = out.lines().filter(|l| l.starts_with("proc ")).collect();
+    assert!(procs.iter().any(|l| l.ends_with(" msb machine")), "{out}");
+    for l in &procs {
+        let prog = l.split(' ').nth(2).unwrap_or_default();
+        assert!(
+            ["bwrap", "sleep", "msb", "bash"].contains(&prog),
+            "a process not the run's: {l}\n{out}"
+        );
+    }
+    assert!(procs.len() < 12, "{out}");
+    // PID 1 and the inner bubblewrap are the host's mount namespace: closed; the sleep's root has the store only
+    assert!(out.contains("root 1 closed\nroot 2 closed\n"), "{out}");
+    assert!(
+        out.contains("root 3 closed\n") || out.contains("root 3 open: /proc/3/root/nix\n"),
+        "{out}"
+    );
+    signal(&child, "-TERM");
+    assert_eq!(wait(&mut child, Duration::from_secs(90)), 143);
+    w.gone(s);
+}
+
+/// The VMM killed mid-run (a crash): `run` can't collect and still writes its status; `after` goes by the collect,
+/// not the status: it starts the VM again from its disk and collects the commit the guest had written to it.
+#[test]
+fn after_recovers_a_crashed_vmm() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m crash && sync && echo committed && sleep 300");
+    let w = World::new(s, "vmm", &script, &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    let pids = vmm(&w.name);
+    assert!(!pids.is_empty());
+    for pid in pids {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    wait(&mut child, Duration::from_secs(120));
+    assert!(!w.look("collected").exists());
+    assert_ne!(w.collect()["items"]["top.bundle"], "ok", "{}", w.collect());
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    assert_eq!(w.collect()["vm"], "collected");
+    w.gone(s);
+    let o = w.output("cleanup");
+    assert!(o.status.success(), "{}", lines(&o));
+    assert!(!w.run.join("msb/home").exists() && !w.run.join("msb/plan.json").exists());
+}
+
+/// The run's holder killed mid-run (its PID 1, and the VM with the namespace): `after` starts a new holder, starts the
+/// VM again from its disk there and collects the commit.
+#[test]
+fn after_recovers_when_the_holder_died() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m holder && sync && echo committed && sleep 300");
+    let w = World::new(s, "holder", &script, &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    let rec = fs::read_to_string(w.run.join("msb/holder")).unwrap();
+    let pid1 = rec.split(' ').next().unwrap().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid1])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait(&mut child, Duration::from_secs(120));
+    assert!(vmm(&w.name).is_empty(), "the VM outlived its namespace");
+    assert!(!w.look("collected").exists());
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    assert_eq!(w.collect()["vm"], "collected");
+    w.gone(s);
+}
+
+/// The guest's pot knows it is in a run (policy.json on a read-only mount): `pot explain --json` prints the policy,
+/// plain `pot explain` the run's explain.txt, and a kit wrapper's command whose row is a sibling fails as documented,
+/// 126 (no children broker in the VM yet).
+#[test]
+fn the_guests_pot_knows_it_is_in_a_run() {
+    let Some(s) = setup() else { return };
+    let script = format!(
+        "j=$(pot explain --json); echo json=$?; case $j in *'\"context\": \"dispatch\"'*) echo json-policy ;; esac; \
+         pot explain; echo explain=$?; pot run --command nk --manifest {}/commands/nk.json --; echo sibling=$?",
+        s.kit
+    );
+    let w = World::new(
+        s,
+        "potin",
+        &script,
+        &Opts {
+            pot: true,
+            ..Opts::default()
+        },
+    );
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("json=0\njson-policy\n"), "{}", lines(&o));
+    assert!(
+        out.contains("explain: the run's own text\nexplain=0\n"),
+        "{}",
+        lines(&o)
+    );
+    assert!(out.contains("sibling=126\n"), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("nk: this run's broker does not answer"),
+        "{}",
+        lines(&o)
+    );
     w.gone(s);
 }

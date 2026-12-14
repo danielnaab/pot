@@ -96,7 +96,7 @@ Costs accepted:
 - **In place, the repository's history is not protected.** A `work` run can commit, and can delete refs. Push what
   you need to keep. New git metadata, gitlinks and changed host-run files are reported after the run, not
   prevented. **`dispatch` removes this cost** for unattended work: the run works in a clone in pot's state, which
-  carries only `user.*` and the origin URLs, so it never reaches the repository's history, hooks or config. Its
+  carries only `user.*` and the origin URLs (without their credentials), so it never reaches the repository's history, hooks or config. Its
   commits reach the host only through a sandboxed `upload-pack` with fsck, which runs no hook, config or filter of
   the clone's, and only into `refs/remotes/pot-<id>/*` when the person runs `pot review ID --fetch`. A nested
   repository planted in the clone stays there.

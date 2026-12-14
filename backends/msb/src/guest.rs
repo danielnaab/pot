@@ -30,18 +30,32 @@ pub const SETUP: &str = concat!(
     r#"for w; do mkuser "$w"; chown "$u:$g" -- "$w"; done"#
 );
 
-/// Root: `PATH HOME UID GID POTBIN HIDDEN`, stdin the run's policy.json. Writes `/run/pot/policy.json` (0444), and with
-/// POTBIN the launcher (`/run/pot/launcher`, the run's own pot) and `~/.config/pot/launcher` naming it; `~/.pot-hidden`
-/// lists the hidden items (as the other backends place it). Each read-only, root's.
+/// Root: `PATH HOME UID GID POTBIN HIDDEN`, stdin [`policy_records`]: the run's policy.json, explain.txt and why.json,
+/// each written to `/run/pot/` (0444) and bound read-only onto itself, so core's `pot` in the guest knows it is in a
+/// run (`inside_run`: policy.json on a read-only mount) and plain `pot explain` and `pot why` read theirs. With POTBIN,
+/// the launcher (`/run/pot/launcher`, the run's own pot) and `~/.config/pot/launcher` naming it; `~/.pot-hidden` lists
+/// the hidden items (as the other backends place it). Each read-only, root's.
 pub const POLICY: &str = concat!(
     r#"set -eu; PATH=$1 home=$2 u=$3 g=$4 potbin=$5 hidden=$6; umask 022; "#,
-    r#"cat >/run/pot/policy.json; chmod 0444 /run/pot/policy.json; "#,
     r#"ro() { mount --bind -- "$1" "$1"; mount -o remount,bind,ro -- "$1"; }; "#,
+    r#"for n in policy.json explain.txt why.json; do IFS= read -r -d '' t || { echo "pot: the run's $n did not arrive" >&2; exit 2; }; "#,
+    r#"printf '%s' "$t" >"/run/pot/$n"; chmod 0444 "/run/pot/$n"; ro "/run/pot/$n"; done; "#,
     r#"printf '%s' "$hidden" >"$home/.pot-hidden"; ro "$home/.pot-hidden"; "#,
     r#"if [ -n "$potbin" ]; then ln -sfn -- "$potbin/pot" /run/pot/launcher; "#,
     r#"if [ ! -d "$home/.config" ]; then mkdir -- "$home/.config"; chown "$u:$g" -- "$home/.config"; fi; "#,
     r#"mkdir -p -- "$home/.config/pot"; ln -sfn -- /run/pot/launcher "$home/.config/pot/launcher"; ro "$home/.config/pot"; fi"#
 );
+
+/// [`POLICY`]'s stdin: policy.json, explain.txt and why.json (`{}` when the run folder has none, as bwrap writes it),
+/// each NUL-terminated (none holds a NUL: JSON and core's text).
+pub fn policy_records(policy: &[u8], explain: Option<&[u8]>, why: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in [policy, explain.unwrap_or(b""), why.unwrap_or(b"{}")] {
+        out.extend(part.iter().copied().filter(|b| *b != 0));
+        out.push(0);
+    }
+    out
+}
 
 /// Root: `PATH UID GID HOME`, stdin NUL-separated records, in order: `P KIND PATH TEXT` (a placeholder, created
 /// exclusively, the user's), `D PATH` (a folder bound writable onto itself: a mount point, never renamed or removed),
@@ -67,15 +81,18 @@ pub const ENV: &str = r"set -eu; PATH=$1; umask 077; cat >/run/pot-env/env";
 /// Where [`ENV`] writes the records.
 pub const ENV_FILE: &str = "/run/pot-env/env";
 
-/// The user, the command: `RECORDS N NAMES… ENV -u … -C CWD -- ARGV`. Reads the records (`NAME=value`, or `NAME` for
-/// a variable that stays unset, in NAMES' order, then `.`), empties their file, and refuses (125) any other stream.
-/// Every variable msb set goes; each record is declared in bash (`unset -v`, then `declare -x`), never an argument.
-/// The command runs as bash's child, so its status is a shell's (128 + a signal: msb says 255 for any signal); when it
-/// ends, every other process of the user's goes too (`kill -KILL -1`: a background child holding the output open
-/// would keep `msb exec` from returning, and the look must see the clone still).
+/// The user, the command: `RECORDS N NAMES… ENV CWD ARGV`. Reads the records (`NAME=value`, or `NAME` for a variable
+/// that stays unset, in NAMES' order, then `.`), empties their file, and refuses (125) any other stream. The command's
+/// environment is the records and nothing else: `ENV -i -C CWD -- RECORDS… ARGV`, which execs ARGV with exactly
+/// that environment, so nothing msb or bash set reaches it and bash never takes a record's name as its own (BASHOPTS,
+/// SHELLOPTS, PWD, SHLVL, `_`: each the record's value). The values are `env`'s arguments in the guest only: what the
+/// run's user can read there, it can read in the command's own `/proc/PID/environ`; msb's command line on the host
+/// holds none. The command runs as bash's child, so its status is a shell's (128 + a signal: msb says 255 for any
+/// signal); when it ends, every other process of the user's goes too (`kill -KILL -1`: a background child holding the
+/// output open would keep `msb exec` from returning, and the look must see the clone still).
 /// Only ever in the guest: on a host it kills everything the user has running (the tests' `run` isolates it).
 pub const ENTRY: &str = concat!(
-    r#"__pot_f=$1 __pot_n=$2; shift 2; __pot_names=("${@:1:__pot_n}"); shift "$__pot_n"; "#,
+    r#"__pot_f=$1 __pot_n=$2; shift 2; __pot_names=("${@:1:__pot_n}"); shift "$__pot_n"; __pot_env=$1 __pot_cwd=$2; shift 2; "#,
     r#"__pot_recs=(); __pot_whole=; __pot_i=0; "#,
     r#"exec {__pot_fd}<"$__pot_f" || exit 125; "#,
     r#"while IFS= read -r -d '' -u "$__pot_fd" __pot_r; do "#,
@@ -84,17 +101,8 @@ pub const ENTRY: &str = concat!(
     r#"case $__pot_r in *=*) __pot_recs+=("$__pot_r") ;; esac; __pot_i=$((__pot_i + 1)); done; "#,
     r#"exec {__pot_fd}<&-; : >"$__pot_f"; "#,
     r#"[ "$__pot_whole" = 1 ] || { echo "pot: the run's variables did not arrive as planned: nothing runs" >&2; exit 125; }; "#,
-    // every exported variable, by each first letter a name may have (no compgen: bash without readline lacks it, and
-    // a missing compgen would drop nothing)
-    r#"for __pot_v in "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" "${!Q@}" "${!R@}" "${!S@}" "${!T@}" "${!U@}" "${!V@}" "${!W@}" "${!X@}" "${!Y@}" "${!Z@}" "${!a@}" "${!b@}" "${!c@}" "${!d@}" "${!e@}" "${!f@}" "${!g@}" "${!h@}" "${!i@}" "${!j@}" "${!k@}" "${!l@}" "${!m@}" "${!n@}" "${!o@}" "${!p@}" "${!q@}" "${!r@}" "${!s@}" "${!t@}" "${!u@}" "${!v@}" "${!w@}" "${!x@}" "${!y@}" "${!z@}" "${!_@}"; do "#,
-    r#"[[ ${!__pot_v@a} != *x* ]] || unset -v "$__pot_v" 2>/dev/null; done; "#,
-    r#"for __pot_r in "${__pot_recs[@]}"; do unset -v "${__pot_r%%=*}" && declare -x -- "$__pot_r" || exit 125; done; "#,
-    r#"unset -v __pot_r __pot_recs __pot_whole __pot_fd __pot_f __pot_n __pot_names __pot_i __pot_v; "#,
-    r#"trap : INT TERM HUP QUIT; "$@"; __pot_s=$?; kill -KILL -1 2>/dev/null; exit "$__pot_s""#
+    r#"trap : INT TERM HUP QUIT; "$__pot_env" -i -C "$__pot_cwd" -- "${__pot_recs[@]}" "$@"; __pot_s=$?; kill -KILL -1 2>/dev/null; exit "$__pot_s""#
 );
-
-/// What bash adds to the environment of what it runs: the last hop's `env -u` removes it (T1).
-pub const BASH_ADDS: &[&str] = &["_", "SHLVL", "PWD", "OLDPWD"];
 
 /// The user: `PATH SECONDS`. Every process of the user's gets SIGTERM, then SIGKILL once none is left or after
 /// SECONDS: nothing of the run's goes on before the look (the container's "only once the container is gone", N7).
@@ -299,8 +307,10 @@ mod tests {
         d
     }
 
-    /// The entry declares each record (a value holding shell syntax, a newline and `=` among them), drops msb's
-    /// variables, empties the records' file and runs the command as its child, with its status.
+    /// The command's environment is the records, exactly (a value holding shell syntax, a newline and `=` among them):
+    /// bash's special names are the records' values (BASHOPTS and SHELLOPTS, which bash won't unset or set, PWD, SHLVL
+    /// and `_`, which it sets for what it runs), nothing msb or bash set is there, the records' file is emptied, and
+    /// the command runs as bash's child, with its status.
     #[test]
     fn the_entry_takes_its_variables_from_the_records_only() {
         let d = tmp("entry");
@@ -309,19 +319,31 @@ mod tests {
             ("A".into(), Some("$(touch /tmp/no) 'it''s'\nb=c".into())),
             ("UNSET".into(), None),
             ("PATH".into(), Some("/nonexistent".into())),
+            ("BASHOPTS".into(), Some("mine".into())),
+            ("SHELLOPTS".into(), Some("mine too".into())),
+            ("PWD".into(), Some("/elsewhere".into())),
+            ("SHLVL".into(), Some("9".into())),
+            ("_".into(), Some("underscore".into())),
         ]);
         std::fs::write(&f, recs).unwrap();
-        let env = Command::new("sh")
-            .arg("-c")
-            .arg("command -v env")
-            .output()
-            .unwrap();
-        let env = String::from_utf8_lossy(&env.stdout).trim().to_string();
-        let mut args = vec![f.to_str().unwrap(), "3", "A", "UNSET", "PATH", &env];
-        for u in BASH_ADDS {
-            args.extend(["-u", u]);
-        }
-        args.extend(["-C", "/", "--", &env]);
+        let env = on_path("env").unwrap();
+        let env = env.to_str().unwrap();
+        let args = [
+            f.to_str().unwrap(),
+            "8",
+            "A",
+            "UNSET",
+            "PATH",
+            "BASHOPTS",
+            "SHELLOPTS",
+            "PWD",
+            "SHLVL",
+            "_",
+            env,
+            "/",
+            env,
+            "-0",
+        ];
         // KRUN_BOOT_START_NS stands for msb's variables, whatever their first letter: gone
         let Some((code, out, err)) = run(
             &format!("export KRUN_BOOT_START_NS=1 TERM=linux lower=1 _u=1 Z9=1; {ENTRY}"),
@@ -331,31 +353,72 @@ mod tests {
             return;
         };
         assert_eq!(code, 0, "{err}");
-        let mut lines: Vec<&str> = out.lines().collect();
-        lines.sort_unstable();
-        assert_eq!(lines, ["A=$(touch /tmp/no) 'it''s'", "PATH=/nonexistent", "b=c"]);
+        let mut got: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [
+                "A=$(touch /tmp/no) 'it''s'\nb=c",
+                "BASHOPTS=mine",
+                "PATH=/nonexistent",
+                "PWD=/elsewhere",
+                "SHELLOPTS=mine too",
+                "SHLVL=9",
+                "_=underscore"
+            ]
+        );
         assert_eq!(std::fs::read(&f).unwrap(), b"");
         // a record out of order, or no sentinel: nothing runs
         std::fs::write(&f, b"B=1\0.\0").unwrap();
-        let (code, _, err) = run(ENTRY, &[f.to_str().unwrap(), "1", "A", "/bin/true"], b"").unwrap();
+        let (code, _, err) = run(
+            ENTRY,
+            &[f.to_str().unwrap(), "1", "A", env, "/", "/bin/true"],
+            b"",
+        )
+        .unwrap();
         assert_eq!(code, 125);
         assert!(err.contains("did not arrive as planned"), "{err}");
-        // a signal's status is a shell's (no record, so no PATH: the program by its path)
+        // a signal's status is a shell's (no record, so no PATH: the program by its path), in CWD
         std::fs::write(&f, b".\0").unwrap();
         let sh = on_path("sh").unwrap();
-        let (code, _, _) = run(
+        let (code, out, _) = run(
             ENTRY,
             &[
                 f.to_str().unwrap(),
                 "0",
+                env,
+                d.to_str().unwrap(),
                 sh.to_str().unwrap(),
                 "-c",
-                "kill -TERM $$",
+                "echo \"$(pwd -P)\"; kill -TERM $$",
             ],
             b"",
         )
         .unwrap();
         assert_eq!(code, 143);
+        assert_eq!(out.trim(), std::fs::canonicalize(&d).unwrap().to_str().unwrap());
+        let _ = pot_backend::files::remove_tree(&d);
+    }
+
+    /// policy.json, explain.txt and why.json reach the policy script as three NUL-terminated records, in that order
+    /// (why.json `{}` and explain.txt empty when the run folder has none), each read back whole.
+    #[test]
+    fn the_policy_files_arrive_whole() {
+        let recs = policy_records(b"{\"a\": 1}\n", Some(b"line 1\nline 2\n"), None);
+        assert_eq!(recs, b"{\"a\": 1}\n\0line 1\nline 2\n\0{}\0");
+        // the script's loop, reading the same records into files (no mount)
+        let d = tmp("policy");
+        let script = r#"cd "$1"; for n in policy.json explain.txt why.json; do IFS= read -r -d '' t || exit 2; printf '%s' "$t" >"$n"; done"#;
+        if run(script, &[d.to_str().unwrap()], &recs).is_none() {
+            return;
+        }
+        assert_eq!(std::fs::read(d.join("policy.json")).unwrap(), b"{\"a\": 1}\n");
+        assert_eq!(std::fs::read(d.join("explain.txt")).unwrap(), b"line 1\nline 2\n");
+        assert_eq!(std::fs::read(d.join("why.json")).unwrap(), b"{}");
+        assert!(
+            POLICY.contains(r#"ro "/run/pot/$n""#),
+            "policy.json is bound read-only (inside_run)"
+        );
         let _ = pot_backend::files::remove_tree(&d);
     }
 

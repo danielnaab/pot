@@ -109,15 +109,34 @@ def tracked_hooks(gitbin, top, base, value):
     return v if r.returncode == 0 and r.stdout.strip() == "tree" else None
 
 
+def without_credentials(url):
+    """A remote URL with no credential in it: a URL's user and password dropped (https://user:token@host/x is
+    https://host/x), except an ssh URL's bare user (ssh://git@host/x, and the scp form git@host:x, stay as they are,
+    an ssh user being no secret). A clone carries origin URLs this way only: the source's resolved origin may hold a
+    token, and a clone reaches places the source's config never does (pot-msb's seed is the clone, .git/config and
+    all)."""
+    u = url.strip()
+    if "://" not in u:
+        return u
+    scheme, _, rest = u.partition("://")
+    auth, slash, path = rest.partition("/")
+    if "@" not in auth:
+        return u
+    user, _, host = auth.rpartition("@")
+    keep = scheme.lower() in ("ssh", "git+ssh", "ssh+git") and ":" not in user
+    return f"{scheme}://{user + '@' if keep else ''}{host}{slash}{path}"
+
+
 def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks=None):
     """runs/<id>/clone: a full clone of TOP at BASE (no hard links), its submodules from the source's own
-    module directories, carrying user.* and the raw origin URLs only (§9.1, §9.2)."""
+    module directories, carrying user.* and the origin URLs only (§9.1, §9.2), each without its credentials
+    (without_credentials)."""
     r = git(gitbin, os.path.dirname(dest), "clone", "-q", "--no-hardlinks", "--no-checkout", top, dest)
     if r.returncode != 0:
         raise CloneError(f"git clone failed: {r.stderr.strip()}")
     name = branch or f"pot-{rid}"
     if origin:
-        git(gitbin, dest, "remote", "set-url", "origin", origin, check=True)
+        git(gitbin, dest, "remote", "set-url", "origin", without_credentials(origin), check=True)
     else:
         git(gitbin, dest, "remote", "remove", "origin")
     for k, v in (user or {}).items():
@@ -147,7 +166,7 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
         git(gitbin, wt, "checkout", "-q", "--detach", s["commit"])
         drop_heads(gitbin, wt)                  # F1: a scion's clone has its gitlink only (a detached HEAD)
         if s.get("url"):
-            git(gitbin, wt, "remote", "set-url", "origin", s["url"])
+            git(gitbin, wt, "remote", "set-url", "origin", without_credentials(s["url"]))
         scions.append({"name": s["name"], "path": s["path"], "commit": s["commit"], "objects": os.path.join(src, "objects")})
         if submodules_at(gitbin, wt, s["commit"]):
             nested.append(s["path"])

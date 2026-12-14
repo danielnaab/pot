@@ -43,10 +43,11 @@ pub struct Collect {
     pub kernel: Option<String>,
     /// The guest's boot id was not the host's: the command ran under another kernel.
     pub boot_id_differs: Option<bool>,
-    /// Each file of `msb/look/` by name (`status.txt`, `gits.z`, `top.bundle`, `scion-KEY.bundle`): `ok`, `none` (no
-    /// commits past the base: no bundle), `over cap (N bytes)` or `failed: …`.
+    /// Each file of `msb/look/` by name (`status.txt`, `gits.z`, `top.bundle`, `KEY.bundle`): `ok`, `none` (no
+    /// commits past the base: no bundle), `over cap (N bytes)`, `failed: …`, or the VM's word when nothing came back.
     pub items: BTreeMap<String, String>,
-    /// How the VM was: `collected` (the collect ran), `gone: …` (it could not be reached), `not started`.
+    /// How the VM was: `collected` (the collect ran), `gone: …` (msb has no such VM), `unreachable: …` (it is there
+    /// but could not be started again: its disk is kept, and a later `after` tries again), `not started`.
     pub vm: String,
 }
 
@@ -54,6 +55,36 @@ impl Collect {
     /// Every item collected (ok or none): `msb/look/collected`, and the VM's disk may go.
     pub fn complete(&self) -> bool {
         self.vm == "collected" && self.items.values().all(|v| v == "ok" || v == "none")
+    }
+
+    /// Nothing came back from the VM (VM, `gone: …` or `unreachable: …`): each item the collect takes (FILES) is that
+    /// word, so the look says why for each bundle rather than that it is missing.
+    pub fn lost(vm: &str, files: &[String]) -> Collect {
+        Collect {
+            vm: vm.to_string(),
+            items: files.iter().map(|f| (f.clone(), vm.to_string())).collect(),
+            ..Collect::default()
+        }
+    }
+}
+
+/// Whether `after` starts the VM again and collects (finding 4): the command started, its VM's disk is still there
+/// and not every item came back, and the last collect did not settle it. A collect settles it when it reached the VM
+/// and each item is ok, none or over the cap (collecting again would find the same), or when msb confirmed it has no
+/// such VM. No collect, one that failed an item, or a VM that could not be reached: collected again. `run`'s status
+/// has nothing to do with it.
+pub fn needs_recovery(started: bool, disk: bool, collected: bool, last: Option<&Collect>) -> bool {
+    if !started || !disk || collected {
+        return false;
+    }
+    match last {
+        None => true,
+        Some(c) if c.vm.starts_with("gone:") => false,
+        Some(c) if c.vm != "collected" => true,
+        Some(c) => c
+            .items
+            .values()
+            .any(|v| !(v == "ok" || v == "none" || v.starts_with("over cap"))),
     }
 }
 
@@ -167,6 +198,52 @@ mod tests {
         let j = serde_json::to_value(&c).unwrap();
         assert_eq!(j["bootIdDiffers"], serde_json::Value::Null);
         assert_eq!(j["items"]["top.bundle"], "ok");
+    }
+
+    /// Recovery follows the collect's state, never the status: a failed item, an unreachable VM or no collect at all
+    /// is collected again; a collect that settled it (ok, none, over the cap) or a VM msb confirmed gone is not.
+    #[test]
+    fn when_after_collects_again() {
+        let with = |vm: &str, item: &str| {
+            let mut c = Collect {
+                vm: vm.into(),
+                ..Collect::default()
+            };
+            c.items.insert("top.bundle".into(), item.into());
+            c.items.insert("status.txt".into(), "ok".into());
+            c
+        };
+        assert!(needs_recovery(true, true, false, None));
+        assert!(needs_recovery(
+            true,
+            true,
+            false,
+            Some(&with("collected", "failed: exit 1"))
+        ));
+        assert!(needs_recovery(
+            true,
+            true,
+            false,
+            Some(&with("unreachable: msb start: x", "unreachable: msb start: x"))
+        ));
+        assert!(!needs_recovery(
+            true,
+            true,
+            false,
+            Some(&with("collected", "over cap (9 bytes)"))
+        ));
+        assert!(!needs_recovery(
+            true,
+            true,
+            false,
+            Some(&with("gone: msb has no such VM", "gone: msb has no such VM"))
+        ));
+        assert!(!needs_recovery(true, true, true, None));
+        assert!(!needs_recovery(false, true, false, None));
+        assert!(!needs_recovery(true, false, false, None));
+        let l = Collect::lost("gone: x", &["top.bundle".into(), "scion-a%2Fb.bundle".into()]);
+        assert_eq!(l.items["scion-a%2Fb.bundle"], "gone: x");
+        assert!(!l.complete());
     }
 
     /// Only the clone fields of the look reach the event, over bwrap's defaults.

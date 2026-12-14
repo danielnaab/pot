@@ -127,7 +127,7 @@ pub fn probe(cfg: &Config) -> Result<Vec<&'static str>, String> {
     }
     // the pinned msb, under the bubblewrap that wraps every msb process (no home: --version touches none)
     let c = confine::Confine::new(cfg).map_err(|e| format!("msb's confinement: {e}"))?;
-    let argv = c.argv(None, &confine::Shape::Plain, &["--version".into()]);
+    let argv = c.argv(None, None, &confine::Shape::Plain, &["--version".into()]);
     match quiet(&argv) {
         Ok(out) if version_gap(want, &out).is_none() => {}
         Ok(_) => return Err("msb under bubblewrap printed another version".into()),
