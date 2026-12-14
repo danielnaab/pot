@@ -110,21 +110,26 @@ def tracked_hooks(gitbin, top, base, value):
 
 
 def without_credentials(url):
-    """A remote URL with no credential in it: a URL's user and password dropped (https://user:token@host/x is
-    https://host/x), except an ssh URL's bare user (ssh://git@host/x, and the scp form git@host:x, stay as they are,
-    an ssh user being no secret). A clone carries origin URLs this way only: the source's resolved origin may hold a
-    token, and a clone reaches places the source's config never does (pot-msb's seed is the clone, .git/config and
-    all)."""
+    """A remote URL with nothing in it that can carry a credential. In a URL with a scheme (scheme://…): the user and
+    password (userinfo, up to the last @ before the path), the query (from the first ?) and the fragment (from the
+    first #) are dropped, so https://user:token@host/x.git?X-Amz-Signature=…#f is https://host/x.git; an ssh URL keeps
+    a bare user (ssh://git@host/x, no password), an ssh user being no secret. Anything else (the scp form git@host:x,
+    a local path) is kept as it is: it has no password, query or fragment. A clone carries origin URLs this way only:
+    the source's resolved origin may hold a token, and a clone reaches places the source's config never does."""
     u = url.strip()
     if "://" not in u:
         return u
     scheme, _, rest = u.partition("://")
     auth, slash, path = rest.partition("/")
-    if "@" not in auth:
-        return u
-    user, _, host = auth.rpartition("@")
-    keep = scheme.lower() in ("ssh", "git+ssh", "ssh+git") and ":" not in user
-    return f"{scheme}://{user + '@' if keep else ''}{host}{slash}{path}"
+    if "@" in auth:
+        # the userinfo first, up to the authority's last @: a password may hold ? or # as git takes it, unencoded
+        user, _, auth = auth.rpartition("@")
+        keep = scheme.lower() in ("ssh", "git+ssh", "ssh+git") and not any(c in user for c in ":?#")
+        auth = (user + "@" if keep else "") + auth
+    rest = auth + slash + path
+    for c in "?#":
+        rest = rest.split(c, 1)[0]
+    return f"{scheme}://{rest}"
 
 
 def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks=None):

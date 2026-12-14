@@ -96,6 +96,32 @@ def scion_path(key):
     return key[len("scion-"):].replace("%2F", "/").replace("%25", "%")
 
 
+LAYOUT = "scion-keys 1\n"     # staging/layout: the staging names its scions by scion_key
+
+
+def mark_staging(rundir):
+    """RUNDIR/staging/layout, written once as the staging is made (before any repository in it): the staging names
+    its scions by scion_key. A staging without it is an older pot's (old_scion_key)."""
+    d = os.path.join(rundir, "staging")
+    os.makedirs(d, exist_ok=True)
+    try:
+        fd = os.open(os.path.join(d, "layout"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, "w") as f:
+        f.write(LAYOUT)
+
+
+def staging_marked(rundir):
+    """Whether RUNDIR's staging is marked (mark_staging): read never through a link."""
+    try:
+        fd = os.open(os.path.join(rundir, "staging", "layout"), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    with os.fdopen(fd) as f:
+        return stat.S_ISREG(os.fstat(f.fileno()).st_mode) and f.read(64) == LAYOUT
+
+
 def old_scion_key(path):
     """The key pot 0.11 and earlier staged a scion under (its path with / as -), which could collide: read only, so
     a run staged by an older pot is still fetched."""

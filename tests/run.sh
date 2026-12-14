@@ -2363,6 +2363,14 @@ EOF
   ran "dispatch: its --fetch" dl review "$r5" --fetch
   expect "the side branch, into the scion's repository" test "$(git_ -C scions/sbd log -1 --format=%s "refs/remotes/pot-$r5/side5")" = s5
   expect "and the run is fetched" test "$(rec "$r5" '"\(.state) \(.clone.fetched | length)"')" = "exited 1"
+  expect "its staging is marked" test -f "$st/$r5/staging/layout"
+  # a scion branch named detached, HEAD at the seed: that branch, under its own name
+  # shellcheck disable=SC2016
+  ran "dispatch: a scion branch named detached" dl dispatch bash -c 'cd scions/sbd
+    git switch -q -c detached && git commit -q --allow-empty -m sd && git switch -q --detach HEAD~1'
+  local rd5 && rd5=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
+  ran "dispatch: its --fetch" dl review "$rd5" --fetch
+  expect "the branch named detached comes over" test "$(git_ -C scions/sbd log -1 --format=%s "refs/remotes/pot-$rd5/detached")" = sd
   # a scion whose staging lost the run's commit: --fetch fails, says which, and the run stays in review
   ran "dispatch: a scion commit whose staging is broken" dl dispatch bash -c 'git -C scions/sbd commit -q --allow-empty -m s6'
   local r6 && r6=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
@@ -3605,19 +3613,19 @@ EOF
   expect "before any run folder" test -z "$(find "$st" -mindepth 1 -maxdepth 1 2>/dev/null)"
 
   # a run in the VM: its own kernel, the clone at the original path, a scion commit and a top commit, a dirty file;
-  # the source's origin names a token, which never reaches the VM (nor the host clone it is seeded from)
+  # the source's origin names a token: the host clone keeps the URL without it, and the VM gets no URL at all
   git_ remote add origin "https://user:s3cr3t-token@example.invalid/mc.git"
   local hostboot && hostboot=$(cat /proc/sys/kernel/random/boot_id)
   # shellcheck disable=SC2016 # the run's shell expands them
   ran "msb: a run in a VM" ml vm sh -c 'echo "kernel=$(uname -r)"; echo "boot=$(cat /proc/sys/kernel/random/boot_id)"; pwd
-    t=s3cr3t; echo "origin=$(git remote get-url origin)"; grep -rlF "$t-token" . | sed "s/^/token in /"
+    t=s3cr3t; echo "origin=$(git config --get remote.origin.url || echo none)"; grep -rlF "$t-token" . | sed "s/^/token in /"
     g() { git -c user.name=t -c user.email=t@e -c commit.gpgsign=false "$@"; }
     g -C scions/smb commit -q --allow-empty -m "vm: scion" && echo new > made.txt && git add -A && g commit -qm "vm: made"
     echo dirty >> README.md; git log -1 --format=%s'
   expect "in the guest's kernel" has "kernel=6.12.118"
   refuse "with a boot of its own" has "boot=$hostboot"
   expect "at the original path" has "$c"
-  expect "the origin, without its token" has "origin=https://example.invalid/mc.git"
+  expect "the VM's clone names no origin URL" has "origin=none"
   refuse "no file in the VM holds the token" holds "token in "
   expect "the commit is made in the VM" has "vm: made"
   local rid && rid=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
@@ -3626,6 +3634,7 @@ EOF
   expect "nothing in the source tree" test ! -e made.txt
   expect "the host clone is the seed, unchanged" test "$(git_ -C "$st/$rid/clone" rev-parse HEAD)" = "$base"
   refuse "the seed holds no token" grep -rqF "s3cr3t-token" "$st/$rid/clone"
+  expect "the host clone's origin, without its token" test "$(git_ -C "$st/$rid/clone" config --get remote.origin.url)" = https://example.invalid/mc.git
   expect "staged at the run's end" test -d "$st/$rid/staging/top.git"
   expect "its collect says the guest's kernel" jq -e '.kernel == "6.12.118" and .bootIdDiffers' "$st/$rid/msb/look/collect.json"
   ran "msb: pot runs ID --json" m_ runs "$rid" --json
@@ -3671,7 +3680,8 @@ EOF
   kill -9 "$apid" 2>/dev/null || true
   for i in $(seq 1 50); do ! kill -0 "$apid" 2>/dev/null && break; sleep 0.1; done
   ran "msb: pot runs ID while its backend's run goes on" m_ runs "$aid" --json
-  expect "running, recovering: no after event yet" test "$(jq -r '"\(.state) \(.recovering)"' <<<"$out")" = "running true"
+  expect "running, recovering: no after event yet" test "$(tail -n1 <<<"$out" | jq -r '"\(.state) \(.recovering)"')" = "running true"
+  expect "it says why, on stderr" holds "pot: run $aid: recovery pending: the msb backend's run is still running"
   expect "nothing logged as its after" test "$(jq -s '[.[] | select(.ev == "after")] | length' "$st/$aid/log.jsonl")" = 0
   for i in $(seq 1 60); do
     out=$(m_ runs "$aid" --json) && [ "$(jq -r .state <<<"$out")" != running ] && break

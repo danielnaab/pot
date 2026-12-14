@@ -18,8 +18,11 @@ file; its header read by pot, at most 1 MiB; only HEAD and refs/heads/* that git
 prerequisites present (`git bundle verify`, through the alternates); then one fetch of every accepted ref with stage's
 options, which fsck every object (fetch.fsckObjects holds for a bundle: tests/test_msblook.py checks it) before any
 ref is installed (--atomic). One budget holds for all the run's bundles together: 1,000 refs, msb/plan.json's
-bundle_max bytes (2 GiB when it names none), and one 600-second deadline for every git call; pot keeps at most 64 KiB
-of a call's output. `sandboxed_git`, used for the status
+bundle_max bytes (2 GiB when it names none), and one 600-second deadline for every git call, the look after the
+staging's (bwrap's clone_after, its git_run replaced) included. Each call runs in its own process group, killed whole at
+the deadline, with RLIMIT_CPU to the deadline and RLIMIT_FSIZE (64 MiB, twice the bundle more for its fetch); pot keeps
+at most 64 KiB of a staging call's output, and a look call that prints more than 64 MiB fails the look. Memory is not
+limited by rlimit: git maps the source's packs (the alternates), which an address-space limit would break. `sandboxed_git`, used for the status
 alone, prints status.txt. `walk_named` lists gits.z's entries at the host clone's path. A bundle that failed, was over
 its cap, or did not stage is `fetch_failed` (K1), never "no commits". Host GIT runs only in the staging repositories.
 
@@ -41,7 +44,9 @@ import pins as P  # noqa: E402
 
 MAX_REFS = 1000                 # refs, in all the run's bundles together
 HEADER_MAX = 1 << 20            # a bundle's header, bytes
-OUTPUT_MAX = 64 << 10           # what pot keeps of a git call's stdout, and of its stderr
+OUTPUT_MAX = 64 << 10           # what pot keeps of a staging git call's stdout, and of its stderr
+LOOK_OUTPUT_MAX = 64 << 20      # what a git call of the look after the staging may print (more fails the look)
+FSIZE_MAX = 64 << 20            # the largest file a git call may write, but the bundle's fetch (twice the bundle more)
 STAGE_SECONDS = 600             # the run's staging, all its bundles, from msblook's start
 BYTES_DEFAULT = 2 << 30         # the run's bundles together, when msb/plan.json names no bundle_max
 NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -136,23 +141,50 @@ def staging_repo(cfg, rundir, name, alternates):
     """bwrap's stage's staging repository: <run dir>/staging/<name>.git, bare, the source's objects as alternates."""
     sd = os.path.join(rundir, "staging", f"{name}.git")
     if not os.path.isdir(sd):
-        os.makedirs(os.path.dirname(sd), exist_ok=True)
-        subprocess.run([cfg["git"], "init", "-q", "--bare", sd], capture_output=True,
-                       env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+        P.mark_staging(rundir)
+        run_bounded([cfg["git"], "init", "-q", "--bare", sd], BUDGET["deadline"],
+                    env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         if alternates and os.path.isdir(alternates):
             with open(os.path.join(sd, "objects", "info", "alternates"), "w") as f:
                 f.write(alternates + "\n")
     return sd
 
 
-def run_bounded(argv, deadline, pass_fds=(), env=None):
-    """ARGV, with no input, killed at DEADLINE (time.monotonic()): its stdout and stderr, each kept to OUTPUT_MAX
-    bytes (the rest read and dropped), as a CompletedProcess; None when the deadline came first."""
+class OverBudget(Exception):
+    """The run's staging budget is spent (its deadline, or a call's output past its cap): the look fails (K1)."""
+
+
+def limits(deadline, fsize):
+    """The child's limits, set between fork and exec: CPU seconds to the deadline, and the largest file it may write."""
+    def apply():
+        import resource
+        cpu = max(1, int(deadline - time.monotonic()) + 1)
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+    return apply
+
+
+def run_bounded(argv, deadline, pass_fds=(), env=None, cap=None, fsize=None):
+    """ARGV, with no input, in a session of its own (its own process group: git and every child it starts, such as
+    index-pack), the whole group killed at DEADLINE (time.monotonic()), and again once it exits, so nothing of it
+    outlives the call; with RLIMIT_CPU to the deadline and RLIMIT_FSIZE FSIZE (FSIZE_MAX by default). Its stdout and
+    stderr, each kept to CAP bytes (OUTPUT_MAX; the rest read and dropped, and the result's `overflow` true), as a
+    CompletedProcess; None when the deadline came first."""
+    import signal
+    cap = OUTPUT_MAX if cap is None else cap
     if time.monotonic() >= deadline:
         return None
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         pass_fds=pass_fds, env=env)
+                         pass_fds=pass_fds, env=env, start_new_session=True,
+                         preexec_fn=limits(deadline, FSIZE_MAX if fsize is None else fsize))
+
+    def kill_group():
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     kept = {p.stdout: bytearray(), p.stderr: bytearray()}
+    over = False
     sel = selectors.DefaultSelector()
     for f in kept:
         os.set_blocking(f.fileno(), False)
@@ -161,7 +193,7 @@ def run_bounded(argv, deadline, pass_fds=(), env=None):
         while sel.get_map():
             left = deadline - time.monotonic()
             if left <= 0:
-                p.kill()
+                kill_group()
                 p.wait()
                 return None
             for key, _ in sel.select(min(left, 1.0)):
@@ -170,19 +202,39 @@ def run_bounded(argv, deadline, pass_fds=(), env=None):
                     sel.unregister(key.fileobj)
                     continue
                 buf = kept[key.fileobj]
-                if len(buf) < OUTPUT_MAX:
-                    buf += chunk[:OUTPUT_MAX - len(buf)]
+                if len(buf) + len(chunk) > cap:
+                    over = True
+                if len(buf) < cap:
+                    buf += chunk[:cap - len(buf)]
         try:
             code = p.wait(timeout=max(deadline - time.monotonic(), 0.01))
         except subprocess.TimeoutExpired:
-            p.kill()
+            kill_group()
             p.wait()
             return None
     finally:
+        kill_group()
         sel.close()
         p.stdout.close()
         p.stderr.close()
-    return subprocess.CompletedProcess(argv, code, bytes(kept[p.stdout]), bytes(kept[p.stderr]))
+    r = subprocess.CompletedProcess(argv, code, bytes(kept[p.stdout]), bytes(kept[p.stderr]))
+    r.overflow = over
+    return r
+
+
+def look_git_run(argv, env=None, timeout=None):
+    """bwrap's git_run, for the host's look after the staging (clone_after's every host git call, the one per commit
+    included): under the run's one deadline and limits, at most LOOK_OUTPUT_MAX of output. OverBudget when either is
+    spent, which fails the look (K1), never cuts its answer short."""
+    env = {**(os.environ if env is None else env), "GIT_LITERAL_PATHSPECS": "1"}
+    r = run_bounded(argv, BUDGET["deadline"], env=env, cap=LOOK_OUTPUT_MAX)
+    if r is None:
+        raise OverBudget(f"the run's staging deadline ({STAGE_SECONDS} s) passed during the host's look")
+    if r.overflow:
+        raise OverBudget(f"a git call of the host's look printed more than {LOOK_OUTPUT_MAX >> 20} MiB")
+    r.stdout = r.stdout.decode("utf-8", "surrogateescape")
+    r.stderr = r.stderr.decode("utf-8", "surrogateescape")
+    return r
 
 
 def read_header(fd):
@@ -280,7 +332,8 @@ def stage_fd(cfg, rundir, name, alternates, fd, fail):
 
     def run(*args):
         return run_bounded([cfg["git"], "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                            "--git-dir", sd] + list(args), BUDGET["deadline"], pass_fds=(fd,), env=env)
+                            "--git-dir", sd] + list(args), BUDGET["deadline"], pass_fds=(fd,), env=env,
+                           fsize=FSIZE_MAX + 2 * size)
 
     def why(r):
         if r is None:
@@ -375,7 +428,7 @@ def main(argv):
     except (OSError, ValueError) as e:
         print(P.visible(f"msblook.py: {e}"), file=sys.stderr)
         return 1
-    B.stage, B.sandboxed_git, B.walk_named = stage, status_argv, guest_gits
+    B.stage, B.sandboxed_git, B.walk_named, B.git_run = stage, status_argv, guest_gits, look_git_run
     ev = {"commits": [], "unsigned": 0, "touches_host_run": [], "repo_kit_change": [], "root_repo_change": False,
           "new_git_metadata": [], "agent_config": []}
     failed = False

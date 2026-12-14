@@ -57,14 +57,29 @@ impl Collect {
         self.vm == "collected" && self.items.values().all(|v| v == "ok" || v == "none")
     }
 
-    /// Nothing came back from the VM (VM, `gone: …` or `unreachable: …`): each item the collect takes (FILES) is that
+    /// The VM could not be reached (VM, `gone: …` or `unreachable: …`): what an earlier collect took (PREV's items
+    /// [`kept`], their files still there: HAVE) stays as it was, and each other item the collect takes (FILES) is that
     /// word, so the look says why for each bundle rather than that it is missing.
-    pub fn lost(vm: &str, files: &[String]) -> Collect {
+    pub fn lost(vm: &str, files: &[String], prev: Option<&Collect>, have: impl Fn(&str) -> bool) -> Collect {
         Collect {
             vm: vm.to_string(),
-            items: files.iter().map(|f| (f.clone(), vm.to_string())).collect(),
-            ..Collect::default()
+            items: files
+                .iter()
+                .map(|f| (f.clone(), kept(prev, f, &have).unwrap_or_else(|| vm.to_string())))
+                .collect(),
+            kernel: prev.and_then(|p| p.kernel.clone()),
+            boot_id_differs: prev.and_then(|p| p.boot_id_differs),
         }
+    }
+}
+
+/// What an earlier collect (PREV) already took of FILE, which a later one keeps and never takes again: `ok` while its
+/// file is still there (HAVE), or `none`. Anything else (failed, over the cap, gone, unreachable) is taken again.
+pub fn kept(prev: Option<&Collect>, file: &str, have: impl Fn(&str) -> bool) -> Option<String> {
+    match prev?.items.get(file)?.as_str() {
+        "ok" if have(file) => Some("ok".into()),
+        "none" => Some("none".into()),
+        _ => None,
     }
 }
 
@@ -133,6 +148,18 @@ const CLONE_LOOKED: &[&str] = &[
     "size",
     "fetch_failed",
 ];
+
+/// The git config keys the seed leaves out (`git config --get-regexp`'s, names as git prints them, lower case but the
+/// subsection): every URL, a remote's, a submodule's, a mirror's.
+pub const URL_KEYS: &str =
+    r"^(remote\..*\.(url|pushurl)|submodule\..*\.url|url\..*\.(insteadof|pushinsteadof))$";
+
+/// The submodule a `submodule.NAME.url` key names.
+pub fn submodule_of_url(key: &str) -> Option<&str> {
+    key.strip_prefix("submodule.")?
+        .strip_suffix(".url")
+        .filter(|n| !n.is_empty())
+}
 
 /// `msb` says this, exit 1, of a name it does not have: a stop or a removal of it is done.
 pub fn not_found(stderr: &str) -> bool {
@@ -241,8 +268,52 @@ mod tests {
         assert!(!needs_recovery(true, true, true, None));
         assert!(!needs_recovery(false, true, false, None));
         assert!(!needs_recovery(true, false, false, None));
-        let l = Collect::lost("gone: x", &["top.bundle".into(), "scion-a%2Fb.bundle".into()]);
+        let l = Collect::lost(
+            "gone: x",
+            &["top.bundle".into(), "scion-a%2Fb.bundle".into()],
+            None,
+            |_| true,
+        );
         assert_eq!(l.items["scion-a%2Fb.bundle"], "gone: x");
+        assert!(!l.complete());
+    }
+
+    /// A later collect keeps what an earlier one took (an ok item whose file is there, a none) and takes the rest
+    /// again; a VM unreachable later never replaces those entries (review round 2, finding 1).
+    #[test]
+    fn a_later_collect_keeps_what_came_back() {
+        let mut prev = Collect {
+            vm: "collected".into(),
+            kernel: Some("6.12.118".into()),
+            ..Collect::default()
+        };
+        for (f, v) in [
+            ("top.bundle", "ok"),
+            ("status.txt", "ok"),
+            ("gits.z", "none"),
+            ("scion-a.bundle", "failed: exit 1"),
+            ("scion-b.bundle", "over cap (9 bytes)"),
+        ] {
+            prev.items.insert(f.into(), v.into());
+        }
+        let have = |f: &str| f != "status.txt";
+        assert_eq!(kept(Some(&prev), "top.bundle", have).as_deref(), Some("ok"));
+        assert_eq!(
+            kept(Some(&prev), "status.txt", have),
+            None,
+            "its file is gone: taken again"
+        );
+        assert_eq!(kept(Some(&prev), "gits.z", have).as_deref(), Some("none"));
+        assert_eq!(kept(Some(&prev), "scion-a.bundle", have), None);
+        assert_eq!(kept(Some(&prev), "scion-b.bundle", have), None);
+        assert_eq!(kept(None, "top.bundle", have), None);
+        let files: Vec<String> = prev.items.keys().cloned().collect();
+        let l = Collect::lost("unreachable: msb start: x", &files, Some(&prev), have);
+        assert_eq!(l.items["top.bundle"], "ok");
+        assert_eq!(l.items["gits.z"], "none");
+        assert_eq!(l.items["scion-a.bundle"], "unreachable: msb start: x");
+        assert_eq!(l.items["status.txt"], "unreachable: msb start: x");
+        assert_eq!(l.kernel.as_deref(), Some("6.12.118"));
         assert!(!l.complete());
     }
 
@@ -270,6 +341,16 @@ mod tests {
         assert_eq!(run_of("pot-7446-dead001f"), Some("7446"));
         assert_eq!(run_of("pot-7446"), None);
         assert_eq!(run_of("other-7446-dead001f"), None);
+    }
+
+    /// The seed's configs lose every URL key and no other: a submodule's name is read back from its URL key.
+    #[test]
+    fn the_seeds_url_keys() {
+        assert_eq!(submodule_of_url("submodule.scions/sub.url"), Some("scions/sub"));
+        assert_eq!(submodule_of_url("submodule.a.b.url"), Some("a.b"));
+        assert_eq!(submodule_of_url("remote.origin.url"), None);
+        assert_eq!(submodule_of_url("submodule..url"), None);
+        assert!(URL_KEYS.contains(r"remote\..*\.(url|pushurl)") && URL_KEYS.contains(r"url\..*\.(insteadof"));
     }
 
     #[test]

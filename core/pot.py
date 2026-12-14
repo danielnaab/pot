@@ -2883,9 +2883,9 @@ def run(host, root, context, flags, cmd):
                      **({"killed": "caller"} if never else {})})
         ev = after_event(bprog, rundir)
         if ev is None:
-            # the backend still held the run (not its run, which returned): nothing logged, so the next pot runs
+            # not final (the backend still held the run, or a recovery to retry): nothing logged, so the next pot runs
             # completes the after event
-            ev = {"fetch_failed": f"the backend still holds the run: pot runs {rid}"}
+            ev = {"fetch_failed": f"{PENDING.get(rundir, 'pending')}: pot runs {rid}"}
         shown = dict(ev)
         if run_git(host, launch["cwd"], "config", "--bool", "commit.gpgsign").stdout.strip() != "true" or cinfo:
             shown["unsigned"] = 0    # the host does not sign (a clone's: at --fetch)
@@ -3377,15 +3377,21 @@ def net_events(ev):
     return out
 
 
-AFTER_BUSY = 75     # a backend's after: the run is still the backend's (its run goes on); ask again later
+AFTER_PENDING = 75  # a backend's after: not final, ask again later (busy, or a recovery that can be retried)
+PENDING = {}        # run dir: the line of the backend's last after that left it pending (pot runs, pot review show it)
 
 
 def after_event(bprog, rundir, recovered=False):
     """The backend's after event (for a clone: the staging fetch and what it found), logged. None, with nothing
-    logged, when the backend says its run still holds the run (exit AFTER_BUSY, nothing on stdout: pot-msb's run
-    goes on after a pot killed alone): the run's after stays pending, for a later reader to complete."""
+    logged, when the backend says it is not final (exit AFTER_PENDING, nothing on stdout): its own run still holds the
+    run (pot-msb's run goes on after a pot killed alone), or a recovery it can retry (msb unreachable, a collection
+    still incomplete with the VM's disk kept). The run's after stays pending for a later reader; the backend's one line
+    of why is in PENDING."""
     a = subprocess.run([bprog, "after", rundir], capture_output=True, text=True)
-    if a.returncode == AFTER_BUSY and not a.stdout.strip():
+    if a.returncode == AFTER_PENDING and not a.stdout.strip():
+        why = (a.stderr.strip().splitlines() or [""])[-1]
+        why = re.sub(r"^pot \([^)]*\): (the msb backend's after: )?", "", why)
+        PENDING[rundir] = visible(why)[:300] or "the backend did not finish"
         return None
     try:
         ev = json.loads(a.stdout)
@@ -4713,7 +4719,8 @@ def load_record(host, rid, rundir, recover=True):
                             time.sleep(0.2)
                     if got and R.needs_after(R.read_log(lf), R.process_alive):
                         if after_event(prog, rundir, recovered=True) is None:
-                            busy = True     # the backend's run still goes on: no after yet, no cleanup
+                            busy = True     # not final (busy, or a recovery to retry): no after yet, no cleanup
+                            err(f"pot: run {rid}: recovery pending: {PENDING[rundir]}")
                         else:
                             cleanup_run(host, prog, rundir, lost=True)
                 except OSError:
@@ -4892,7 +4899,9 @@ def record_text(rec, ev, rd=None, review=False):
     for p_ in (c or {}).get("nested") or []:
         lines.append(f"note       {p_}: its own submodules are not cloned")
     if rec.get("recovering"):
-        lines.append(f"note       recovering: another pot is completing this run's staging; pot runs {rec['id']} again")
+        why = PENDING.get(rd) if rd else None
+        lines.append(f"note       recovering: {why or 'another pot is completing this run' + chr(39) + 's staging'}; "
+                     f"pot runs {rec['id']} again")
     if rec["attention"]:
         lines.append("attention  " + visible(" · ".join(rec["attention"])))
     nxt = None
@@ -5007,36 +5016,59 @@ def staging_of(rd, name="top"):
     return p if os.path.isdir(p) else None
 
 
-def scion_staging(rd, path):
-    """A scion's staging (staging/KEY.git, pins.scion_key), else where pot 0.11 and earlier staged it (its path with
-    / as -: a run staged by an older pot is still fetched; only in a staging with no new key at all, so an old name
-    is never taken from a new run's other scion)."""
-    sd = staging_of(rd, P.scion_key(path))
-    if sd:
-        return sd
-    try:
-        new = any(n.startswith("scion-") for n in os.listdir(os.path.join(rd, "staging")))
-    except OSError:
-        return None
-    return None if new else staging_of(rd, P.old_scion_key(path))
+def scion_staging(rd, path, paths):
+    """A scion's staging, by the staging's layout: a marked one (staging/layout, pins.mark_staging) names it by its key
+    alone (staging/KEY.git); an unmarked one, an older pot's, by its path with / as - (pins.old_scion_key), refused
+    when another of the run's scions PATHS (or the top) shares that name, since an older pot staged them together.
+    Returns (staging or None, why not)."""
+    if P.staging_marked(rd):
+        sd = staging_of(rd, P.scion_key(path))
+        return sd, None if sd else "not in the run's staging"
+    old = P.old_scion_key(path)
+    others = sorted(p for p in set(paths) - {path} if P.old_scion_key(p) == old)
+    if others or old == "top":
+        shared = " and ".join([path] + others) if others else f"{path} and the top-level repository"
+        return None, f"an older pot staged {shared} together ({old}.git): pot review --discard"
+    sd = staging_of(rd, old)
+    return sd, None if sd else "not in the run's staging"
 
 
-def staged_specs(host, sd, rn, refs=None):
-    """The refspecs to fetch from staging SD into refs/remotes/RN/: each staged branch (only REFS', when given: the
-    branches the run moved, `detached` for refs/pot/head), and refs/pot/head as RN/detached. Only refs the staging
-    holds: a scion whose HEAD stayed at the seed has no refs/pot/head in pot-msb's bundle. Returns (specs, missing)."""
-    out = run_git(host, sd, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/pot/head").stdout
-    have = set(git_lines(out))
-    specs, missing = [], []
-    wanted = refs if refs is not None else (["detached"] if "refs/pot/head" in have else []) + \
-        sorted(r[len("refs/heads/"):] for r in have if r.startswith("refs/heads/"))
-    for b in wanted:
-        ref = "refs/pot/head" if b == "detached" else f"refs/heads/{b}"
-        if ref in have:
-            specs.append(f"+{ref}:refs/remotes/{rn}/{b}")
+def staged_specs(host, sd, rn, moved=None, seed=None):
+    """The refspecs that fetch staging SD into refs/remotes/RN/, each staged ref under its own name: refs/heads/B as
+    RN/B, and the detached HEAD (refs/pot/head) as RN/detached. MOVED (the top's after event's refs, {name: commit
+    prefix}): only those; `detached` is whichever of refs/heads/detached and refs/pot/head holds its commit. Else
+    (a scion) every branch, and the HEAD unless it is still SEED. A detached HEAD whose destination a branch named
+    detached takes, at another commit, is a collision. Returns (specs, missing, collisions)."""
+    out = run_git(host, sd, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/pot/head").stdout
+    have = dict(l.split(" ", 1) for l in git_lines(out) if " " in l)
+    head, named = have.get("refs/pot/head"), have.get("refs/heads/detached")
+    specs, missing, clash = [], [], []
+
+    def take(ref, dest):
+        specs.append(f"+{ref}:refs/remotes/{rn}/{dest}")
+    if moved is not None:
+        for b, want in moved.items():
+            want = str(want or "")
+            if b == "detached" and head and head.startswith(want) and not (named and named.startswith(want)):
+                if named and named != head:
+                    clash.append("a branch named detached and the detached HEAD both come back as "
+                                 f"{rn}/detached")
+                    continue
+                take("refs/pot/head", "detached")
+            elif f"refs/heads/{b}" in have and have[f"refs/heads/{b}"].startswith(want):
+                take(f"refs/heads/{b}", b)
+            else:
+                missing.append(b)
+        return specs, missing, clash
+    for ref in sorted(have):
+        if ref.startswith("refs/heads/"):
+            take(ref, ref[len("refs/heads/"):])
+    if head and head != seed and head != named:
+        if named:
+            clash.append(f"a branch named detached and the detached HEAD both come back as {rn}/detached")
         else:
-            missing.append(b)
-    return specs, missing
+            take("refs/pot/head", "detached")
+    return specs, missing, clash
 
 
 def sealed_left_line(left):
@@ -5153,14 +5185,15 @@ def fetch_back(host, rec, ev, rd):
     failed = []
     rn = ref_name(rid)
     # G3: only the refs the run moved (a scion-only run moved none at the top: no top-level fetch)
-    moved = list(after.get("refs") or {})
+    moved = after.get("refs") or {}
     refs = []
     if moved:
         sd = staging_of(rd)
-        specs, missing = staged_specs(host, sd, rn, moved) if sd else ([], moved)
+        specs, missing, clash = staged_specs(host, sd, rn, moved) if sd else ([], list(moved), [])
         if missing:
             failed.append(f"{', '.join(missing)}: not in the run's staging")
-        if specs:
+        failed += clash
+        if specs and not clash:
             # F2: never into the submodules: a top commit may record a scion commit only the run has, which the
             # scion's upstream refuses; the scions' commits come from their own staging below
             r = run_git(host, src, "-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "fetch", "-q",
@@ -5172,17 +5205,26 @@ def fetch_back(host, rec, ev, rd):
     # the scions' commits, into each scion's own repository
     common = run_git(host, src, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
     mods = CL.submodules_at(host.git, src, c["base"]) if scions else []
+    paths = set(scions) | {m["path"] for m in mods}
+    try:
+        with open(os.path.join(rd, "launch.json")) as f:
+            paths |= {s_["path"] for s_ in ((json.load(f).get("clone") or {}).get("scions") or []) if s_.get("path")}
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
     for path in scions:
-        ssd = scion_staging(rd, path)
+        ssd, why = scion_staging(rd, path, paths)
         m = next((m for m in mods if m["path"] == path), None)
         gd = os.path.join(common, "modules", m["name"]) if m else None
         if not ssd:
-            failed.append(f"{path}: not in the run's staging")
+            failed.append(f"{path}: {why}")
             continue
         if not gd or not os.path.isdir(gd):
             failed.append(f"{path}: no submodule repository at {C.canon_path(gd or os.path.join(src, path), host.home)}")
             continue
-        specs, _ = staged_specs(host, ssd, rn)
+        specs, missing, clash = staged_specs(host, ssd, rn, seed=m["commit"])
+        failed += [f"{path}: {x}" for x in clash] + [f"{path}: {b}: not in the run's staging" for b in missing]
+        if clash or missing:
+            continue
         if not specs:
             failed.append(f"{path}: its staging holds no refs")
             continue
@@ -5231,8 +5273,36 @@ def fetch_back(host, rec, ev, rd):
     return 0
 
 
+def backend_holds(rd):
+    """The pid in RD/msb/run.lock when pot-msb's run still holds it (its flock), else None."""
+    import fcntl
+    try:
+        fd = os.open(os.path.join(rd, "msb", "run.lock"), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return None
+    except OSError:
+        return (os.read(fd, 32).decode(errors="replace").strip() or "?")
+    finally:
+        os.close(fd)
+
+
 def discard(host, rec, ev, rd):
     rid = rec["id"]
+    if rec.get("recovering") and rd in PENDING:
+        # a recovery left pending (its backend said so): --discard is the way out, once no run of the backend's
+        # holds it; the backend's cleanup first (its VM stopped, what it may remove removed), then the clone
+        pid = backend_holds(rd)
+        if pid:
+            raise C.Refusal(f"pot: run {rid}: its backend's run still holds it (pid {pid}): pot review {rid} --discard "
+                            "once it ends")
+        try:
+            cleanup_run(host, backend_cmd(host, (R.first(ev, "start") or {}).get("backend"))[1], rd, lost=True)
+        except C.Refusal:
+            pass
+        rec = {**rec, "state": "review"}
     if rec["state"] == "running":
         raise C.Refusal(f"pot: run {rid} is running")
     c = rec.get("clone")

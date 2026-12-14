@@ -29,26 +29,36 @@ v2.14.0's `sandbox` on).
   top-level fetch no longer recurses into submodules; the scions' commits come from their own staging, as before.
 - **A clone's origin URL carries no credentials.** The clone copied the source's resolved origin, so a token in it
   (`https://user:token@host/x`) reached the run, and with the msb backend the VM, whose seed is the clone and its
-  `.git/config`. The clone's origin, and each submodule's, now has its user and password dropped (an ssh URL keeps
-  its bare user). A run that fetched over https with a token in the URL no longer can.
+  `.git/config`. The clone's origin, and each submodule's, now has its user and password, its query and its fragment
+  dropped (an ssh URL keeps a bare user); a signed query string (`?X-Amz-Signature=…`) no longer reaches it either.
+  A run that fetched over https with a token in the URL no longer can.
 - **`pot review --fetch` fetches each repository on its own and checks each.** A scion's failed fetch was ignored and
   the run marked fetched, so its staging could be pruned with the commits still in it: a scion whose `HEAD` stayed at
   its gitlink had no `refs/pot/head` to fetch (the msb backend's bundles). And a run whose top-level staging failed
   never fetched its scions'. Now each repository is fetched with only the refs its staging holds; when any fails, or
-  the run's staging had failed, `--fetch` names each failure, exits 1, and the run stays in `review`.
+  the run's staging had failed, `--fetch` names each failure, exits 1, and the run stays in `review`. Branch names come
+  over as they are: a branch named `detached` is that branch (it was taken for the detached `HEAD`, and dropped), and
+  a detached `HEAD` that would land where a branch named `detached` does is refused, not fetched over it.
 - **Scion staging names no longer collide.** A scion's staging was its path with `/` as `-`, so `a/b` and `a-b`
   shared one, and a scion at `top` shared the top-level repository's. It is now `scion-` and its path with `%` as
   `%25` and `/` as `%2F` (`staging/scion-a%2Fb.git`); the msb backend's bundles are named the same way
-  (`msb/look/scion-a%2Fb.bundle`). `--fetch` still reads a run staged by an earlier pot.
-- **A killed pot whose backend's run goes on no longer loses its commits.** With the msb backend, killing pot alone
-  left its backend's run going; a `pot runs` that came first got a failed look after 15 seconds and recorded it as
-  the run's `after` event, so the run's commits were never collected. A backend's `after` may now exit 75 when its
-  own run still holds the run ([policy.json/1](contracts/policy-1.md#for-backend-authors)): pot records nothing, shows the run as `recovering`,
-  and a later reader completes it.
+  (`msb/look/scion-a%2Fb.bundle`). New staging is marked (`staging/layout`), and `--fetch` reads an unmarked run, an
+  earlier pot's, by the old names, refusing a name two of its scions shared.
+- **A recovery that can be retried is no longer recorded as final.** With the msb backend, killing pot alone left its
+  backend's run going; a `pot runs` that came first got a failed look after 15 seconds and recorded it as the run's
+  `after` event, so the run's commits were never collected. The same happened when a recovery failed for a reason
+  that passes (msb unreachable, a collection still incomplete with the VM's disk kept). A backend's `after` may now
+  exit 75, not final ([policy.json/1](contracts/policy-1.md#for-backend-authors)): pot records nothing, shows the
+  run as `recovering` with the backend's line (`note       recovering: msb ls failed …; pot runs ID again`, and
+  `pot: run ID: recovery pending: …` on stderr), and a later reader tries again. `pot review ID --discard` stays the
+  way out: it runs the backend's cleanup first, and waits while the backend's own run still holds the run.
 - **The msb backend's staging has one budget.** msblook read each bundle's whole ref list before counting it, and gave
   each ref its own fetch and 600-second timeout. It now reads each header itself (at most 1 MiB), allows 1,000 refs
   and `bundleMax` bytes across all the run's bundles, gives every git call one 600-second deadline and keeps at most
-  64 KiB of its output, and fetches each bundle once, fsck first, installing no ref of a bundle that fails.
+  64 KiB of its output, and fetches each bundle once, fsck first, installing no ref of a bundle that fails. Each git
+  call runs in its own process group, killed whole at the deadline, with CPU-time and file-size limits; the host's
+  look after the staging (the same as bubblewrap's) runs under the same deadline, and bubblewrap's look reads every
+  commit's header in one call, not one call per commit.
 
 ## v0.11.1 - 2026-12-09
 

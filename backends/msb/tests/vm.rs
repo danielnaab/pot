@@ -180,6 +180,8 @@ struct Opts {
     /// The root's pot as the run's launcher, with its closure; a children row for the test kit's `nk` (a sibling);
     /// and the run's explain.txt.
     pot: bool,
+    /// The source's origin URL, which pot's clone records.
+    origin: Option<&'static str>,
 }
 
 /// A run folder whose command is SCRIPT (bash -c, in the workspace), prepared, and the guard that removes its VM.
@@ -240,8 +242,8 @@ impl World {
             .args(["-I", "-S", "-c"])
             .arg(
                 "import json, sys; sys.path.insert(0, sys.argv[1]); import clones; \
-                 g, top, dest, base, rid = sys.argv[2:]; \
-                 print(json.dumps(clones.make_clone(g, top, top + '/.git', None, dest, base, None, rid, None)))",
+                 g, top, dest, base, rid, origin = sys.argv[2:]; \
+                 print(json.dumps(clones.make_clone(g, top, top + '/.git', origin or None, dest, base, None, rid, None)))",
             )
             .arg(repo().join("core"))
             .arg(cfg(s, "git"))
@@ -249,6 +251,7 @@ impl World {
             .arg(run.join("clone"))
             .arg(&base)
             .arg(&id)
+            .arg(opts.origin.unwrap_or(""))
             .env_clear()
             .env("HOME", &top)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -791,20 +794,11 @@ fn after_recovers_a_killed_run() {
     assert!(!w.run.join("status").exists());
     assert!(!machines(&w.name).is_empty(), "the VM went with pot-msb");
     assert!(!holders(&w.name).is_empty(), "the run's holder went with pot-msb");
-    // msb's listing fails: after can't tell whether the VM is there, so it says so and records no VM gone; the VM
-    // and its holder run on
-    let o = Command::new(BIN)
-        .arg("--config")
-        .arg(failing_ls(s, &w))
-        .args(["after"])
-        .arg(&w.run)
-        .env_clear()
-        .env("PATH", "/nonexistent")
-        .env("HOME", &w.top)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    // msb's listing fails: after can't tell whether the VM is there, so it says so, records no VM gone and is not
+    // final (75, nothing on stdout: pot asks again later); the VM and its holder run on
+    let o = with(&w, &failing_ls(s, &w), "after");
+    assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
+    assert!(o.stdout.is_empty(), "{}", lines(&o));
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("msb ls failed, so the VM may be there still"),
         "{}",
@@ -914,17 +908,22 @@ fn a_child_holding_stdout_does_not_hang_the_run() {
     w.gone(s);
 }
 
-/// A config whose msb fails `msb ls` (exit 1, as msb does when its database can't be read) and is msb otherwise: a
-/// script, with bash's closure beside msb's in its bubblewrap.
+/// A config whose msb fails `msb ls` (exit 1, as msb does when its database can't be read) and is msb otherwise.
 fn failing_ls(s: &Setup, w: &World) -> PathBuf {
-    let dir = w.top.join("failing-ls");
+    failing(s, w, "ls", "$1", "ls", "error: database is locked")
+}
+
+/// A config whose msb fails (exit 1, saying WHY) when SUBJECT (`$1`, `$*`) matches the case pattern PATTERN, and is
+/// msb otherwise: a script, with bash's closure beside msb's in its bubblewrap.
+fn failing(s: &Setup, w: &World, tag: &str, subject: &str, pattern: &str, why: &str) -> PathBuf {
+    let dir = w.top.join(format!("failing-{tag}"));
     fs::create_dir_all(&dir).unwrap();
     let shell = cfg(s, "shell");
     let script = dir.join("msb");
     fs::write(
         &script,
         format!(
-            "#!{shell}\ncase $1 in ls) echo 'error: database is locked' >&2; exit 1 ;; esac\nexec {} \"$@\"\n",
+            "#!{shell}\ncase \"{subject}\" in {pattern}) echo '{why}' >&2; exit 1 ;; esac\nexec {} \"$@\"\n",
             s.msb
         ),
     )
@@ -1097,4 +1096,170 @@ fn the_guests_pot_knows_it_is_in_a_run() {
         lines(&o)
     );
     w.gone(s);
+}
+
+/// `pot-msb VERB` on the world's run with another config.
+fn with(w: &World, config: &Path, verb: &str) -> Output {
+    Command::new(BIN)
+        .arg("--config")
+        .arg(config)
+        .arg(verb)
+        .arg(&w.run)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .env("HOME", &w.top)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// A later item failing after the top bundle came back (review round 2, finding 1): `after` takes again only what did
+/// not come back, never removing the top bundle or its entry; while the scion's still fails, `after` is not final
+/// (75, one line, the disk kept); once it comes back, both stage.
+#[test]
+fn recovery_keeps_what_came_back() {
+    let Some(s) = setup() else { return };
+    let script = format!(
+        "{COMMIT} -C scions/sub commit -q --allow-empty -m 'vm: scion' && {COMMIT} commit -q --allow-empty -m 'vm: top' && sync"
+    );
+    let w = World::new(
+        s,
+        "keep",
+        &script,
+        &Opts {
+            scion: true,
+            ..Opts::default()
+        },
+    );
+    // every exec of the scion's git directory fails: its bundle, in the run and in a first after
+    let bad = failing(
+        s,
+        &w,
+        "scion",
+        "$*",
+        "*/.git/modules/*",
+        "error: agent connection reset",
+    );
+    let o = with(&w, &bad, "run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let c = w.collect();
+    assert_eq!(c["items"]["top.bundle"], "ok", "{c}");
+    assert!(
+        c["items"]["scion-scions%2Fsub.bundle"]
+            .as_str()
+            .unwrap()
+            .starts_with("failed"),
+        "{c}"
+    );
+    assert!(!w.look("collected").exists());
+    let top = fs::read(w.look("top.bundle")).unwrap();
+    let when = fs::metadata(w.look("top.bundle")).unwrap().modified().unwrap();
+    let o = with(&w, &bad, "after");
+    assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
+    assert!(o.stdout.is_empty(), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains("the collect is still incomplete (its disk is kept): scion-scions%2Fsub.bundle failed"),
+        "{}",
+        lines(&o)
+    );
+    assert_eq!(fs::read(w.look("top.bundle")).unwrap(), top);
+    assert_eq!(
+        fs::metadata(w.look("top.bundle")).unwrap().modified().unwrap(),
+        when,
+        "the top bundle was taken again"
+    );
+    assert_eq!(w.collect()["items"]["top.bundle"], "ok");
+    assert!(w.run.join("msb/home").is_dir() && w.run.join("msb/plan.json").is_file());
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    assert_eq!(
+        ev["scions"]["scions/sub"]["commits"].as_array().map(Vec::len),
+        Some(1),
+        "{ev}"
+    );
+    assert_eq!(
+        fs::metadata(w.look("top.bundle")).unwrap().modified().unwrap(),
+        when
+    );
+    assert!(w.look("collected").is_file());
+    w.gone(s);
+}
+
+/// msb's stop failing in cleanup (review round 2, finding 3): the VM keeps running, its holder and the holder's record
+/// with it, and cleanup says so; a later after collects from it.
+#[test]
+fn cleanup_never_kills_a_vm_it_could_not_stop() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m kept && echo committed && sleep 300");
+    let w = World::new(s, "nostop", &script, &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    signal(&child, "-KILL");
+    let _ = child.wait();
+    let bad = failing(s, &w, "stop", "$1", "stop", "error: agent connection reset");
+    let o = with(&w, &bad, "cleanup");
+    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("kept the run's holder") && err.contains("its VM still runs"),
+        "{}",
+        lines(&o)
+    );
+    assert!(
+        !vmm(&w.name).is_empty(),
+        "cleanup killed the VM it could not stop"
+    );
+    assert!(!holders(&w.name).is_empty() && w.run.join("msb/holder").is_file());
+    assert!(w.run.join("msb/home").is_dir() && w.run.join("msb/plan.json").is_file());
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    w.gone(s);
+}
+
+/// The seed's git configs hold no URL (review round 2, finding 6): an origin with a signed query string never reaches
+/// the guest, in any file of the clone; git in the guest works as before, the scion's change counted.
+#[test]
+fn no_url_reaches_the_guest() {
+    let Some(s) = setup() else { return };
+    let script = format!(
+        "shopt -s globstar dotglob nullglob; for f in ./** ; do [ -f \"$f\" ] || continue; c=$(<\"$f\") 2>/dev/null; \
+         case $c in *sekrit*|*example.invalid*) echo \"found: $f\" ;; esac; done; git config --list | sort; \
+         {COMMIT} -C scions/sub commit -q --allow-empty -m 'vm: scion' && git status --porcelain && echo done"
+    );
+    let w = World::new(
+        s,
+        "nourl",
+        &script,
+        &Opts {
+            scion: true,
+            origin: Some("https://example.invalid/r.git?X-Amz-Signature=sekrit"),
+            ..Opts::default()
+        },
+    );
+    let host = fs::read_to_string(w.run.join("clone/.git/config")).unwrap();
+    assert!(
+        host.contains("example.invalid"),
+        "the test's origin is not in pot's clone: {host}"
+    );
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        !out.contains("found:") && !out.contains("sekrit"),
+        "{}",
+        lines(&o)
+    );
+    assert!(out.contains("submodule.scions/sub.active=true"), "{}", lines(&o));
+    assert!(
+        out.contains(" M scions/sub\n") && out.ends_with("done\n"),
+        "{}",
+        lines(&o)
+    );
+    assert_eq!(w.collect()["items"]["scion-scions%2Fsub.bundle"], "ok");
 }

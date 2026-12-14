@@ -176,7 +176,7 @@ A path that a repo kit protects (`AGENTS.md` in flexion-assistant, say) stays re
 - Your commit (the base) and its branch, and no other branch of yours; its submodules (the first level) at their gitlinks. The
   submodules folder is read-only when the bundle protects it, as in place; a commit made in a submodule's git directory comes back into that submodule's
   `refs/remotes/pot-<id>/*`, and one on its detached `HEAD` as `pot-<id>/detached`.
-- Your `user.name`, `user.email`, the origin URL (without a token or password in it), and a relative `core.hooksPath` that names a tracked folder
+- Your `user.name`, `user.email`, the origin URL (without its user, password, query or fragment), and a relative `core.hooksPath` that names a tracked folder
   (`.githooks`), so the run's commits there run your hook commands, as siblings. None of your other git config. Your
   hooks never run on the host for the clone: pot's git there runs with hooks disabled.
 - No LFS content: pot's git runs no filters, so LFS files are pointer files.

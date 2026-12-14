@@ -457,6 +457,53 @@ class MsbLook(Fixture):
         self.assertIsNone(M.run_bounded([sys.executable, "-c", "import time; time.sleep(30)"], t + 0.5))
         self.assertLess(time.monotonic() - t, 10)
         self.assertIsNone(M.run_bounded([sys.executable, "-c", "pass"], t - 1))
+        # git's whole process tree: a child it leaves running is killed with it at the deadline
+        pidf = os.path.join(self.d, "child.pid")
+        t = time.monotonic()
+        self.assertIsNone(M.run_bounded(["sh", "-c", f"sleep 60 & echo $! > {pidf}; wait"], t + 1))
+        child = int(open(pidf).read())
+        for _ in range(50):
+            if not os.path.exists(f"/proc/{child}") or open(f"/proc/{child}/stat").read().split()[2] == "Z":
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the child outlived the deadline")
+        # and limits on what it may spend: CPU time and the size of a file it writes
+        r = M.run_bounded([sys.executable, "-c", "import resource as r; print(r.getrlimit(r.RLIMIT_CPU)[0], "
+                           "r.getrlimit(r.RLIMIT_FSIZE)[0])"], time.monotonic() + 30, fsize=1 << 30)
+        cpu, fsize = map(int, r.stdout.split())
+        self.assertTrue(0 < cpu <= 31, cpu)
+        self.assertEqual(fsize, 1 << 30)
+
+    def test_the_look_after_the_staging_keeps_the_deadline(self):
+        import time
+        import msblook as M
+        saved = dict(M.BUDGET)
+        self.addCleanup(M.BUDGET.update, saved)
+        M.BUDGET["deadline"] = time.monotonic() + 30
+        r = M.look_git_run([GIT, "--version"])
+        self.assertEqual((r.returncode, r.stdout.startswith("git version")), (0, True))
+        M.BUDGET["deadline"] = time.monotonic() - 1
+        with self.assertRaises(M.OverBudget):
+            M.look_git_run([GIT, "--version"])
+
+    def test_a_signed_commit_is_not_unsigned(self):
+        # a commit with a gpgsig header (its signature not checked here): both looks count it signed, read in one call
+        write(os.path.join(self.guest, "x.txt"), "x\n")
+        git(self.guest, "add", "-A")
+        git(self.guest, "commit", "-qm", "one")
+        raw = git(self.guest, "cat-file", "commit", "HEAD").encode()
+        head, _, body = raw.partition(b"\n\n")
+        signed = head + b"\ngpgsig -----BEGIN PGP SIGNATURE-----\n -----END PGP SIGNATURE-----\n\n" + body \
+            + b"\n\ngpgsig in the message is no header\n"
+        c = git(self.guest, "hash-object", "-t", "commit", "-w", "--stdin", inp=signed)
+        git(self.guest, "update-ref", "refs/heads/main", c)
+        git(self.guest, "commit", "-q", "--allow-empty", "-m", "unsigned on top")
+        want = self.bwrap_look()
+        self.run_dir("abcd", self.clone)
+        self.collect(self.rd)
+        got = self.msb_look()
+        self.assertEqual((want["unsigned"], got["unsigned"], len(got["commits"])), (1, 1, 2))
 
     def test_usage(self):
         r = subprocess.run([sys.executable, "-I", "-S", os.path.join(HERE, "msblook.py")], capture_output=True, text=True)
@@ -495,7 +542,7 @@ class ScionKeys(Fixture):
         self.assertTrue(all(len(v["commits"]) == 1 for v in got["scions"].values()))
         self.assertEqual(got["refCommits"], {"main": 1})
         self.assertEqual(sorted(os.listdir(os.path.join(self.rd, "staging"))),
-                         ["scion-a%2Fb.git", "scion-a-b.git", "scion-top.git", "top.git"])
+                         ["layout", "scion-a%2Fb.git", "scion-a-b.git", "scion-top.git", "top.git"])
 
 
 @unittest.skipUnless(GIT and FIND, "needs git and find")
@@ -526,7 +573,12 @@ class NoCredentials(Fixture):
                           ("git@github.com:o/r.git", "git@github.com:o/r.git"),
                           ("/srv/repos/r.git", "/srv/repos/r.git"),
                           ("file:///srv/r.git", "file:///srv/r.git"),
-                          ("https://example.invalid/x.git", "https://example.invalid/x.git")):
+                          ("https://example.invalid/x.git", "https://example.invalid/x.git"),
+                          ("https://host/r.git?X-Amz-Signature=abc&t=1", "https://host/r.git"),
+                          ("https://u:p@host/r.git#frag", "https://host/r.git"),
+                          ("https://host/r.git#?x", "https://host/r.git"),
+                          ("ssh://git@host/r.git?x=1", "ssh://git@host/r.git"),
+                          ("https://host?tok=1", "https://host")):
             self.assertEqual(CL.without_credentials(url), want, url)
 
 

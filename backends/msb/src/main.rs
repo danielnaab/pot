@@ -658,7 +658,7 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     );
     let _ = writeln!(
         out,
-        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system -cf - . | msb exec --stream -u {ug} NAME -- {} -C {} -xf -",
+        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system --anchored --no-wildcards --exclude=./.git/config --exclude=./.git/modules/NAME/config… -cf - .; then the git configs with no URL (remote.*.url, pushurl, submodule.*.url, url.*.insteadOf) | msb exec --stream -u {ug} NAME -- {} -C {} --ignore-zeros -xf -",
         quote(&paths.tar),
         quote(&plan.clone),
         quote(&paths.tar),
@@ -922,13 +922,13 @@ impl Vm {
         self.wait_machine()
     }
 
-    /// Wait until no `msb machine` of this VM's runs (msb's VM process outlives `stop` for a moment); SIGKILL after
-    /// 30 s.
+    /// Wait until no `msb machine` of this VM's runs in the run's namespace (msb's VM process outlives `stop` for a
+    /// moment); SIGKILL after 30 s. Only ever after a stop msb said succeeded: never under a VM that may be running.
     fn wait_machine(&self) -> Result<(), String> {
         let start = Instant::now();
         let mut killed = false;
         loop {
-            let left = machines(&self.confine.msb, &self.name);
+            let left = holder::machines(&self.holder, &self.name);
             if left.is_empty() {
                 return Ok(());
             }
@@ -972,14 +972,18 @@ impl Vm {
     }
 
     /// The collect (design §3): the guest's facts, the clone's status, its git folders and a bundle per git directory,
-    /// each its own exec, capped; `msb/look/collect.json`, and `collected` when every item came back.
+    /// each its own exec, capped; `msb/look/collect.json`, and `collected` when every item came back. What an earlier
+    /// collect (PREV) took is kept, never taken again or removed (review round 2, finding 1: a bundle may be the only
+    /// copy of its commits); each other item is written to `NAME.part` and renamed into place once whole, and
+    /// collect.json is replaced the same way.
     #[allow(clippy::many_single_char_names)] // c, p, t, o, f: the collect, plan, tools' PATH, outcome, files
-    fn collect(&self, f: &Files) -> Result<Collect, String> {
+    fn collect(&self, f: &Files, prev: Option<&Collect>) -> Result<Collect, String> {
         let look = f.dir.join("look");
-        remove_tree(&look).map_err(|e| format!("{}: {e}", look.display()))?;
-        fs::create_dir(&look).map_err(|e| format!("{}: {e}", look.display()))?;
+        dir_new(&look).map_err(|e| format!("{}: {e}", look.display()))?;
         let mut c = Collect {
             vm: "collected".into(),
+            kernel: prev.and_then(|p| p.kernel.clone()),
+            boot_id_differs: prev.and_then(|p| p.boot_id_differs),
             ..Collect::default()
         };
         let p = &self.plan;
@@ -992,33 +996,43 @@ impl Vm {
             Input::Null,
         ) {
             let mut it = out.lines();
-            c.kernel = it.next().map(String::from);
+            c.kernel = it.next().map(String::from).or(c.kernel);
             let host = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-            c.boot_id_differs = it.next().map(|b| b.trim() != host.trim());
+            c.boot_id_differs = it.next().map(|b| b.trim() != host.trim()).or(c.boot_id_differs);
         }
         let user = self.user();
+        let have = |name: &str| is_own_file(&f.look(name));
         let mut item = |name: &str, script: &str, args: Vec<String>, cap: u64| -> u64 {
+            if let Some(said) = lifecycle::kept(prev, name, have) {
+                let bytes = fs::symlink_metadata(f.look(name)).map_or(0, |m| m.len());
+                c.items.insert(name.to_string(), said);
+                return bytes;
+            }
+            let part = f.look(&format!("{name}.part"));
+            let _ = fs::remove_file(&part);
             let o = self.script(
                 &user,
                 script,
                 &args,
                 Input::Null,
-                Sink::File(&f.look(name)),
+                Sink::File(&part),
                 cap,
                 ITEM_WAIT,
             );
             let (said, bytes) = match &o {
-                Outcome::Done { code: 0, bytes, .. } => ("ok".to_string(), *bytes),
-                Outcome::Done { code: 3, .. } if name.ends_with(".bundle") => {
-                    let _ = fs::remove_file(f.look(name));
-                    ("none".to_string(), 0)
-                }
+                Outcome::Done { code: 0, bytes, .. } => match fs::rename(&part, f.look(name)) {
+                    Ok(()) => ("ok".to_string(), *bytes),
+                    Err(e) => (format!("failed: {name}: {e}"), 0),
+                },
+                Outcome::Done { code: 3, .. } if name.ends_with(".bundle") => ("none".to_string(), 0),
                 Outcome::OverCap(_) => (o.why(), 0),
-                _ => {
-                    let _ = fs::remove_file(f.look(name));
-                    (format!("failed: {}", o.why()), 0)
-                }
+                _ => (format!("failed: {}", o.why()), 0),
             };
+            let _ = fs::remove_file(&part);
+            if said != "ok" {
+                // an earlier, partial or failed take of it (never one kept above)
+                let _ = fs::remove_file(f.look(name));
+            }
             c.items.insert(name.to_string(), said);
             bytes
         };
@@ -1057,39 +1071,26 @@ impl Vm {
     }
 }
 
-/// `msb/look/collect.json`, and `msb/look/collected` once every item came back (the VM's disk may go).
+/// BYTES at PATH, whole or not at all: written to `PATH.part`, then renamed over PATH.
+fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    write_new(&part, bytes, 0o600).map_err(|e| e.to_string())?;
+    fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `msb/look/collect.json` (replaced whole), and `msb/look/collected` once every item came back (the VM's disk may
+/// go).
 fn write_collect(f: &Files, c: &Collect) -> Result<(), String> {
     let look = f.dir.join("look");
     dir_new(&look).map_err(|e| e.to_string())?;
     let text = serde_json::to_string(c).map_err(|e| e.to_string())?;
-    write_new(&f.look("collect.json"), format!("{text}\n").as_bytes(), 0o600).map_err(|e| e.to_string())?;
+    publish(&f.look("collect.json"), format!("{text}\n").as_bytes())?;
     if c.complete() {
         write_new(&f.look("collected"), b"", 0o600).map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-/// The host's processes that are this VM's `msb machine`: msb's own program, `machine … --name NAME`.
-fn machines(msb: &str, name: &str) -> Vec<i32> {
-    let real = fs::canonicalize(msb).unwrap_or_else(|_| PathBuf::from(msb));
-    let me = std::process::id().to_string();
-    fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let pid = e.file_name().to_string_lossy().into_owned();
-            if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
-                return None;
-            }
-            let exe = fs::read_link(e.path().join("exe")).ok()?;
-            if exe != real {
-                return None;
-            }
-            let cmd = fs::read(e.path().join("cmdline")).ok()?;
-            lifecycle::is_machine(&cmd, name).then(|| pid.parse().ok())?
-        })
-        .collect()
 }
 
 /// The files the collect takes, by name: what [`Collect::lost`] names when nothing came back.
@@ -1266,20 +1267,21 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         ],
         Input::Bytes(guest::policy_records(&policy, explain.as_deref(), why.as_deref())),
     )?;
-    // the seed: pot's clone, as tar, into the guest at the workspace's path, the user's
+    // the seed: pot's clone, as tar, into the guest at the workspace's path, the user's; its git configs with no URL
+    // (round 2, finding 6: a remote's URL can carry a credential, and the guest is offline)
     let tar = paths.tar.clone();
-    let mut host_tar = Command::new(&tar)
-        .args([
-            "-C",
-            &p.clone,
-            "--numeric-owner",
-            "--no-xattrs",
-            "--no-acls",
-            "--one-file-system",
-            "-cf",
-            "-",
-            ".",
-        ])
+    let configs = private_dir("seed")?;
+    let made = seed_configs(&paths.git, p, &configs);
+    let argv = made.map(|rel| seed_tar_argv(&p.shell, &tar, &p.clone, &configs, &rel));
+    let argv = match argv {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = remove_tree(&configs);
+            return Err(e);
+        }
+    };
+    let mut host_tar = Command::new(&argv[0])
+        .args(&argv[1..])
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1301,6 +1303,7 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
                 &tar,
                 "-C",
                 &p.workspace,
+                "--ignore-zeros",
                 "-xf",
                 "-",
             ]
@@ -1311,7 +1314,9 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         SMALL,
         Duration::from_secs(3600),
     );
-    let host = host_tar.wait_with_output().map_err(|e| e.to_string())?;
+    let host = host_tar.wait_with_output().map_err(|e| e.to_string());
+    let _ = remove_tree(&configs);
+    let host = host?;
     if !host.status.success() {
         let why = String::from_utf8_lossy(&host.stderr);
         return Err(format!(
@@ -1361,6 +1366,98 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         Input::Bytes(recs),
     )?;
     Ok(())
+}
+
+/// The clone's git configs as the seed carries them (the top's `.git/config` and each scion's
+/// `.git/modules/NAME/config`), copied into DIR at the same paths with every URL removed: `remote.*.url` and
+/// `pushurl`, `submodule.*.url` and `url.*.insteadOf` (a remote's or a mirror's URL can hold a credential or a signed
+/// query, and the guest is offline). A submodule whose URL went stays active (`submodule.NAME.active`), as its URL
+/// made it. Host git, on pot's own copies only, reading no config but the file; no value is ever an argument.
+/// The paths written, relative (`./.git/config`, …).
+fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> {
+    let mut rels = vec!["./.git/config".to_string()];
+    rels.extend(
+        p.scions
+            .iter()
+            .map(|s| format!("./.git/modules/{}/config", s.name)),
+    );
+    let mut made = vec![];
+    for rel in rels {
+        let Ok(bytes) = read_own(&Path::new(&p.clone).join(&rel)) else {
+            continue;
+        };
+        let dst = dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        write_new(&dst, &bytes, 0o600).map_err(|e| e.to_string())?;
+        let cfg = |args: &[&str]| {
+            Command::new(git)
+                .arg("config")
+                .arg("--file")
+                .arg(&dst)
+                .args(args)
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("HOME", "/nonexistent")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("can't run {git}: {e}"))
+        };
+        let names = cfg(&["-z", "--name-only", "--get-regexp", lifecycle::URL_KEYS])?;
+        // 1: none matched
+        if !names.status.success() && names.status.code() != Some(1) {
+            return Err(format!(
+                "the seed's {rel}: git config failed: {}",
+                visible(
+                    String::from_utf8_lossy(&names.stderr)
+                        .lines()
+                        .last()
+                        .unwrap_or("")
+                )
+            ));
+        }
+        let names = String::from_utf8_lossy(&names.stdout).into_owned();
+        for name in names.split('\0').filter(|n| !n.is_empty()) {
+            let o = cfg(&["--unset-all", name])?;
+            if !o.status.success() {
+                return Err(format!("the seed's {rel}: git config --unset-all failed"));
+            }
+            if let Some(sub) = lifecycle::submodule_of_url(name) {
+                let active = format!("submodule.{sub}.active");
+                if !cfg(&["--get", &active])?.status.success() {
+                    cfg(&[&active, "true"])?;
+                }
+            }
+        }
+        made.push(rel);
+    }
+    Ok(made)
+}
+
+/// The seed's host side: one stream of two tar archives, pot's clone without the git configs RELS, then their copies
+/// in DIR ([`seed_configs`]), which the guest's `tar --ignore-zeros` unpacks as one. Run by bash, every value an
+/// argument.
+fn seed_tar_argv(bash: &str, tar: &str, clone: &str, dir: &Path, rels: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = vec![
+        bash.into(),
+        "-c".into(),
+        concat!(
+            r#"set -e; t=$1 c=$2 d=$3 k=$4; shift 4; x=("${@:1:k}"); shift "$k"; "#,
+            r#""$t" -C "$c" --numeric-owner --no-xattrs --no-acls --one-file-system --anchored --no-wildcards "${x[@]}" -cf - .; "#,
+            r#"if [ "$#" != 0 ]; then "$t" -C "$d" --numeric-owner --no-xattrs --no-acls --no-recursion -cf - "$@"; fi"#
+        )
+        .into(),
+        "pot-msb-seed".into(),
+        tar.into(),
+        clone.into(),
+        dir.to_string_lossy().into_owned(),
+        rels.len().to_string(),
+    ];
+    v.extend(rels.iter().map(|r| format!("--exclude={r}")));
+    v.extend(rels.iter().cloned());
+    v
 }
 
 /// Run the command (step 8): the caller's stdio, `-t` when stdin is a terminal. SIGTERM or SIGHUP, or the run's time
@@ -1467,7 +1564,7 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         if let Err(e) = vm.kill_user(2) {
             problems.push(e);
         }
-        match vm.collect(&f) {
+        match vm.collect(&f, None) {
             Ok(c) => collected = c.complete(),
             Err(e) => problems.push(format!("the collect: {e}")),
         }
@@ -1481,10 +1578,11 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         );
     }
     if reached.created {
+        // a VM msb could not stop is left running in its holder (never waited for and killed: its guest may not have
+        // written everything to its disk yet), for `after`
         if let Err(e) = vm.stop() {
             problems.push(e);
-        }
-        if lifecycle::may_remove_vm(collected, reached.started) {
+        } else if lifecycle::may_remove_vm(collected, reached.started) {
             if let Err(e) = vm.remove() {
                 problems.push(e);
             }
@@ -1520,31 +1618,44 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
 // ---------------------------------------------------------------------------------------------------------------
 // after
 
+/// How a recovery ended that left the run's commits where they were.
+enum Again {
+    /// It may yet succeed (msb's listing failed, the VM would not start, an item failed again): `after` exits 75 with
+    /// this line, the disk and the plan kept, and pot asks again later.
+    Later(String),
+    /// It can't (its plan is gone): exit 1.
+    Never(String),
+}
+
 /// A run whose commits did not all come back (pot killed, the VM or its holder crashed, an item failed): its VM is
-/// started again from its disk when it is not running, what the user left running is stopped, and the commits are
-/// collected. msb listing the VMs without it is a VM gone (`gone: …`); a VM it lists but can't start again is
-/// `unreachable: …`, its disk kept, for a later `after`. `Err` when it can't tell (msb's listing failed): nothing is
-/// written then, and the disk stays.
-fn recover(cfg: &Config, f: &Files) -> Result<(), String> {
-    let plan = f.plan()?;
+/// started again from its disk when it is not running, what the user left running is stopped, and what did not come
+/// back is collected (what did is kept: [`Vm::collect`]). msb listing the VMs without it is final (`gone: …`). msb's
+/// listing failing, a VM it lists but can't start (`unreachable: …`) and a collect that is still not complete are
+/// [`Again::Later`]: the disk, the plan and every item already collected stay.
+fn recover(cfg: &Config, f: &Files) -> Result<(), Again> {
+    let plan = f.plan().map_err(Again::Never)?;
     let files = collect_files(&plan);
-    let vm = vm_for(cfg, f, plan, false)?;
-    let lost = |why: String| write_collect(f, &Collect::lost(&why, &files));
+    let prev = f.collect();
+    let have = |name: &str| is_own_file(&f.look(name));
+    let vm = vm_for(cfg, f, plan, false).map_err(Again::Later)?;
     let unknown = "so the VM may be there still (its disk is kept)";
     let listed = vm
         .msb(&Shape::Plain, &["ls".into(), "--format".into(), "json".into()])
-        .map_err(|e| format!("msb ls failed, {unknown}: {e}"))?;
-    let all: serde_json::Value =
-        serde_json::from_str(&listed).map_err(|e| format!("msb ls printed no list, {unknown}: {e}"))?;
+        .map_err(|e| Again::Later(format!("msb ls failed, {unknown}: {e}")))?;
+    let all: serde_json::Value = serde_json::from_str(&listed)
+        .map_err(|e| Again::Later(format!("msb ls printed no list, {unknown}: {e}")))?;
     let Some(all) = all.as_array() else {
-        return Err(format!("msb ls printed no list, {unknown}"));
+        return Err(Again::Later(format!("msb ls printed no list, {unknown}")));
     };
     let status = all
         .iter()
         .find(|s| s["name"] == vm.name.as_str())
         .map(|s| s["status"].as_str().map(str::to_lowercase).unwrap_or_default());
     match status.as_deref() {
-        None => return lost("gone: msb has no such VM".into()),
+        None => {
+            let c = Collect::lost("gone: msb has no such VM", &files, prev.as_ref(), have);
+            return write_collect(f, &c).map_err(Again::Never);
+        }
         Some("running") => {}
         Some(_) => {
             // stopped or crashed: started again with its disk, in the run's namespace, as its create was
@@ -1553,17 +1664,34 @@ fn recover(cfg: &Config, f: &Files) -> Result<(), String> {
                 &["start".into(), vm.name.clone()],
             ) {
                 let _ = vm.stop();
-                return lost(format!("unreachable: msb start: {e}"));
+                let why = format!("unreachable: msb start: {e}");
+                write_collect(f, &Collect::lost(&why, &files, prev.as_ref(), have)).map_err(Again::Never)?;
+                return Err(Again::Later(format!(
+                    "the VM could not be started again (its disk is kept): msb start: {e}"
+                )));
             }
         }
     }
     let _ = vm.kill_user(2);
-    let c = vm.collect(f);
-    vm.stop()?;
-    match c {
-        Ok(c) if c.complete() => vm.remove(),
-        Ok(_) => vm.wait_machine(),
-        Err(e) => Err(e),
+    let c = vm.collect(f, prev.as_ref()).map_err(Again::Later)?;
+    vm.stop().map_err(Again::Later)?;
+    if c.complete() {
+        return vm.remove().map_err(Again::Later);
+    }
+    vm.wait_machine().map_err(Again::Later)?;
+    let failed: Vec<String> = c
+        .items
+        .iter()
+        .filter(|(_, v)| !(*v == "ok" || *v == "none" || v.starts_with("over cap")))
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(Again::Later(format!(
+            "the collect is still incomplete (its disk is kept): {}",
+            failed.join("; ")
+        )))
     }
 }
 
@@ -1589,7 +1717,15 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
             f.collect().as_ref(),
         );
         if again {
-            recover(cfg, &f).map_err(refuse)?;
+            match recover(cfg, &f) {
+                Ok(()) => {}
+                // not final: the same exit as busy, its line saying why; pot asks again later
+                Err(Again::Later(m)) => {
+                    eprintln!("{}", visible(&refuse(m).to_string()));
+                    return Ok(AFTER_BUSY);
+                }
+                Err(Again::Never(m)) => return Err(refuse(m)),
+            }
         }
         if f.collect().is_none() {
             write_collect(
@@ -1639,12 +1775,14 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
         let plan = f.plan().unwrap_or_else(|_| empty_plan());
         match cfg.map_err(Clone::clone).and_then(|c| vm_for(c, &f, plan, false)) {
             Ok(vm) => {
-                let mut ok = vm.stop().map_err(|e| kept.push(e)).is_ok();
+                // a VM msb could not stop stays running, in its holder (round 2, finding 3)
+                let ok = vm.stop().map_err(|e| kept.push(e)).is_ok();
                 if lifecycle::may_remove_vm(collected, started) {
-                    ok = ok && vm.remove().map_err(|e| kept.push(e)).is_ok();
-                    home_free = ok;
+                    home_free = ok && vm.remove().map_err(|e| kept.push(e)).is_ok();
                 } else {
-                    let _ = vm.wait_machine().map_err(|e| kept.push(e));
+                    if ok {
+                        let _ = vm.wait_machine().map_err(|e| kept.push(e));
+                    }
                     kept.push(format!(
                         "kept {}: the VM's disk holds commits pot could not collect (pot review {} --discard removes it)",
                         home.display(),
@@ -1693,14 +1831,23 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
             }
         }
     }
-    // no holder outlives cleanup (a vm_for's ended with its Vm; this is one a killed run left with no VM to stop)
-    if let Some(h) = f.holder() {
-        holder::kill(&h);
+    // the holder goes with the VM (a vm_for's ended with its Vm; this is one a killed run left), never while a machine
+    // of the VM still runs in it: it stays then, and its record with it, for `after`
+    let mut placed = vec!["create.argv"];
+    match f.holder() {
+        Some(h) if !holder::machines(&h, &f.name().unwrap_or_default()).is_empty() => kept.push(format!(
+            "kept the run's holder (pid {}): its VM still runs, which msb could not stop",
+            h.pid1
+        )),
+        Some(h) => {
+            holder::kill(&h);
+            placed.push("holder");
+        }
+        None => placed.push("holder"),
     }
     // `started` and the plan go with the VM only: kept beside a kept disk, `started` keeps a second cleanup from
     // removing that disk as a VM whose command never ran, and `after` recovers from the plan (msblook reads its
     // bundleMax)
-    let mut placed = vec!["create.argv", "holder"];
     if home_free {
         placed.extend(["plan.json", "started", "created", "name"]);
     }
@@ -1836,6 +1983,84 @@ mod tests {
             "create -q --pull never --no-net --name pot-7446-00000000 --label pot-run=7446 -c 2 -m 4096M \
              --root-disk 16384M --max-duration 5400s -v /pot-store:/nix/store:ro localhost/pot-msb:1"
         );
+    }
+
+    fn on_path(name: &str) -> Option<String> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+            .map(|p| p.display().to_string())
+    }
+
+    /// The seed's stream carries the clone and its git configs with no URL (round 2, finding 6): a remote's with a
+    /// signed query, a mirror's, a submodule's (which stays active); everything else as it was, the files' modes too.
+    #[test]
+    fn the_seed_carries_no_url() {
+        let (Some(git), Some(tar), Some(bash)) = (on_path("git"), on_path("tar"), on_path("bash")) else {
+            eprintln!("skipped: no git, tar or bash on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-seed-test-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        let clone = d.join("clone");
+        fs::create_dir_all(clone.join(".git/modules/a/b")).unwrap();
+        fs::write(
+            clone.join(".git/config"),
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.invalid/r.git?X-Amz-Signature=sekrit\n\
+             \tfetch = +refs/heads/*:refs/remotes/origin/*\n[submodule \"a/b\"]\n\turl = https://sekrit@example.invalid/s.git\n\
+             [url \"https://sekrit@example.invalid/\"]\n\tinsteadOf = gh:\n[branch \"main\"]\n\tremote = origin\n",
+        )
+        .unwrap();
+        fs::write(
+            clone.join(".git/modules/a/b/config"),
+            "[core]\n\tworktree = ../../../../a/b\n[remote \"origin\"]\n\turl = https://x.invalid/s?sig=sekrit\n\tpushurl = ssh://sekrit@x.invalid/s\n",
+        )
+        .unwrap();
+        fs::write(clone.join("README"), "kept\n").unwrap();
+        let mut p = empty_plan();
+        p.clone = clone.display().to_string();
+        p.scions = vec![plan::Scion {
+            name: "a/b".into(),
+            path: "a/b".into(),
+            commit: "b".repeat(40),
+            key: plan::scion_key("a/b"),
+        }];
+        let configs = d.join("configs");
+        fs::create_dir(&configs).unwrap();
+        let rels = seed_configs(&git, &p, &configs).unwrap();
+        assert_eq!(rels, ["./.git/config", "./.git/modules/a/b/config"]);
+        let argv = seed_tar_argv(&bash, &tar, &p.clone, &configs, &rels);
+        assert!(!argv.join(" ").contains("sekrit"));
+        let out = d.join("out");
+        fs::create_dir(&out).unwrap();
+        let mut host = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = host.stdout.take().unwrap();
+        let x = Command::new(&tar)
+            .arg("-C")
+            .arg(&out)
+            .args(["--ignore-zeros", "-xf", "-"])
+            .stdin(pipe)
+            .status()
+            .unwrap();
+        assert!(host.wait().unwrap().success() && x.success());
+        let top = fs::read_to_string(out.join(".git/config")).unwrap();
+        let sub = fs::read_to_string(out.join(".git/modules/a/b/config")).unwrap();
+        for t in [&top, &sub] {
+            assert!(!t.contains("sekrit") && !t.contains("invalid"), "{t}");
+        }
+        assert!(
+            top.contains("fetch = +refs/heads/*") && top.contains("remote = origin"),
+            "{top}"
+        );
+        assert!(top.contains("[submodule \"a/b\"]\n\tactive = true"), "{top}");
+        assert!(sub.contains("worktree = ../../../../a/b"), "{sub}");
+        assert_eq!(fs::read_to_string(out.join("README")).unwrap(), "kept\n");
+        remove_tree(&d).unwrap();
     }
 
     #[test]
