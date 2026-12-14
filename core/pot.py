@@ -5108,8 +5108,10 @@ def fetch_back(host, rec, ev, rd):
     specs = [f"+refs/pot/head:refs/remotes/{rn}/detached" if b == "detached" else f"+refs/heads/{b}:refs/remotes/{rn}/{b}"
              for b in moved]
     if specs:
+        # F2: never into the submodules: a top commit may record a scion commit only the run has, which the scion's
+        # upstream refuses; the scions' commits come from their own staging below
         r = run_git(host, src, "-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags",
-                    sd, *specs)
+                    "--no-recurse-submodules", sd, *specs)
         if r.returncode != 0:
             raise C.Refusal(f"pot: fetching run {rid} into {C.canon_path(src, host.home)} failed: {r.stderr.strip()}")
     refs = sorted(f"refs/remotes/{rn}/{b}" for b in (R.last(ev, "after") or {}).get("refs", {}))

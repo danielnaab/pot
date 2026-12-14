@@ -123,7 +123,7 @@ pub fn under(path: &str, p: &str) -> bool {
 }
 
 /// The plan, or every gap.
-#[allow(clippy::too_many_lines)] // one gap per policy rule this slice can't carry out, in the design's order
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)] // one gap per policy rule, in the design's order; p, l, i: bwrap's names
 pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     let (p, l) = (i.policy, i.launch);
     let mut gaps: Vec<String> = vec![];
@@ -133,7 +133,7 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     if p.mode == "clone" && !p.proves("same-path-clone") {
         gaps.push("clone mode at the clone's own path (the policy does not prove same-path-clone)".into());
     }
-    if p.access != "write" {
+    if p.mode == "clone" && p.access != "write" {
         gaps.push(format!("a clone with access {} (a clone is written)", p.access));
     }
     for g in p
@@ -166,7 +166,10 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     }
     for kind in ["read", "write", "socket"] {
         for it in p.effective(kind) {
-            gaps.push(format!("{kind} access to {}", it.path.as_deref().unwrap_or(&it.value)));
+            gaps.push(format!(
+                "{kind} access to {}",
+                it.path.as_deref().unwrap_or(&it.value)
+            ));
         }
     }
     if p.effective("view").next().is_some() {
@@ -185,12 +188,21 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
                 target: in_home(&home, &f.value),
                 source,
             });
+        } else if f.value.starts_with("~/") {
+            gaps.push(format!(
+                "the {} file {} (only a fixed file in the home)",
+                f.mode.as_deref().unwrap_or("unfixed"),
+                f.value
+            ));
         } else {
             gaps.push(format!("a file at {} (root-files)", f.value));
         }
     }
     for e in p.effective("env").filter(|e| e.secret == Some(true)) {
-        gaps.push(format!("the secret variable {} (credentials come later)", e.value));
+        gaps.push(format!(
+            "the secret variable {} (credentials come later)",
+            e.value
+        ));
     }
     if l.argv.first().is_some_and(|a| a.contains('=')) {
         gaps.push(format!("a command whose name holds = ({})", l.argv[0]));
@@ -419,7 +431,11 @@ fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<Stri
 impl Plan {
     /// The records' names, in order: [`ENTRY`](crate::guest::ENTRY)'s NAMES.
     pub fn names(&self) -> Vec<String> {
-        self.set.iter().map(|(n, _)| n.clone()).chain(self.pass.iter().cloned()).collect()
+        self.set
+            .iter()
+            .map(|(n, _)| n.clone())
+            .chain(self.pass.iter().cloned())
+            .collect()
     }
 
     /// The records: pot's values, then each passed name's host value (GET), else its default, else unset.
@@ -466,8 +482,12 @@ mod tests {
     use pot_backend::policy;
 
     fn read(rel: &str) -> String {
-        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel))
-            .unwrap_or_else(|e| panic!("{rel}: {e}"))
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(rel),
+        )
+        .unwrap_or_else(|e| panic!("{rel}: {e}"))
     }
 
     fn paths() -> Paths {
@@ -545,13 +565,18 @@ mod tests {
 
     /// Each gap the design lists, said once each, in one list.
     #[test]
+    #[allow(clippy::many_single_char_names)] // v, e, f, h, l: the policy, the gaps, two file items, the launch
     fn each_gap_is_named() {
         let mut v = offline(fixture());
         v["mode"] = "in-place".into();
         v["workspace"][0]["clone"] = serde_json::Value::Null;
         v["workspace"][0]["proposal"] = serde_json::json!([]);
+        v["workspace"][0]["protected"] = serde_json::json!([]);
         let e = try_plan(&v, &launch()).unwrap_err();
-        assert!(e[0].starts_with("in-place runs (it runs dispatch clones only"), "{e:?}");
+        assert!(
+            e[0].starts_with("in-place runs (it runs dispatch clones only"),
+            "{e:?}"
+        );
         let mut v = offline(fixture());
         v["backend"]["proved"] = serde_json::json!(["separate-kernel", "protected-as-mounts"]);
         v["backend"]["requires"] = serde_json::json!([]);
@@ -574,11 +599,26 @@ mod tests {
         };
         let items = v["items"].as_array_mut().unwrap();
         items.push(item("read", "/x", serde_json::json!({ "path": "/x" })));
-        items.push(item("state", "claude", serde_json::json!({ "at": "~/.claude", "shared": false })));
+        items.push(item(
+            "state",
+            "claude",
+            serde_json::json!({ "at": "~/.claude", "shared": false }),
+        ));
         items.push(item("env", "AGTOK2", serde_json::json!({ "secret": true })));
-        let mut f = item("file", "/etc/x", serde_json::json!({ "source": "/nix/store/s-x", "mode": "fixed" }));
+        let mut f = item(
+            "file",
+            "/etc/x",
+            serde_json::json!({ "source": "/nix/store/s-x", "mode": "fixed" }),
+        );
         f["class"] = "see".into();
         items.push(f);
+        let mut h = item(
+            "file",
+            "~/.st/conf.json",
+            serde_json::json!({ "source": "/nix/store/s-c", "mode": "reassert" }),
+        );
+        h["class"] = "see".into();
+        items.push(h);
         let e = try_plan(&v, &launch()).unwrap_err();
         assert_eq!(
             e,
@@ -586,6 +626,7 @@ mod tests {
                 "state mounts (~/.claude)",
                 "read access to /x",
                 "a file at /etc/x (root-files)",
+                "the reassert file ~/.st/conf.json (only a fixed file in the home)",
                 "the secret variable AGTOK2 (credentials come later)"
             ]
         );
@@ -603,7 +644,32 @@ mod tests {
         let mut v = offline(fixture());
         v["workspace"][0]["clone"] = "/other/clone".into();
         let e = try_plan(&v, &launch()).unwrap_err();
-        assert_eq!(e, ["a clone that is not the run folder's (/other/clone, not /r/clone)"]);
+        assert_eq!(
+            e,
+            ["a clone that is not the run folder's (/other/clone, not /r/clone)"]
+        );
+    }
+
+    /// An in-place run that reads is refused as in-place only: it is no clone, so its access is not one.
+    #[test]
+    fn an_in_place_read_run_is_refused_once() {
+        let mut v = offline(fixture());
+        v["mode"] = "in-place".into();
+        v["access"] = "read".into();
+        v["workspace"][0].as_object_mut().unwrap().remove("clone");
+        v["workspace"][0]["proposal"] = serde_json::json!([]);
+        v["workspace"][0]["protected"] = serde_json::json!([]);
+        v["backend"]["requires"] = serde_json::json!([]);
+        let e = try_plan(&v, &launch()).unwrap_err();
+        assert!(!e.iter().any(|g| g.contains("access")), "{e:?}");
+        assert!(e.iter().any(|g| g.starts_with("in-place runs")), "{e:?}");
+        let mut v = offline(fixture());
+        v["access"] = "read".into();
+        v["workspace"][0]["protected"] = serde_json::json!([]);
+        assert_eq!(
+            try_plan(&v, &launch()).unwrap_err(),
+            ["a clone with access read (a clone is written)"]
+        );
     }
 
     /// The environment is the container's for the same inputs, less the bindings and the network: pot's values, then
@@ -618,8 +684,14 @@ mod tests {
         assert_eq!(set["POT_POLICY"], "/run/pot/policy.json");
         assert_eq!(set["TZ"], "America/Chicago");
         assert_eq!(set["SSL_CERT_FILE"], "/etc/ssl/certs/ca-certificates.crt");
-        assert!(set["PATH"].ends_with(":/nix/store/scikhwasnkiqmjsi9iczrrx59bwbn379-pot-kits/bin:/nix/store/p-pot/bin"));
-        assert_eq!(set["POT_TOOLS"], "/nix/store/scikhwasnkiqmjsi9iczrrx59bwbn379-pot-kits/bin");
+        assert!(
+            set["PATH"]
+                .ends_with(":/nix/store/scikhwasnkiqmjsi9iczrrx59bwbn379-pot-kits/bin:/nix/store/p-pot/bin")
+        );
+        assert_eq!(
+            set["POT_TOOLS"],
+            "/nix/store/scikhwasnkiqmjsi9iczrrx59bwbn379-pot-kits/bin"
+        );
         assert!(!set.keys().any(|k| k.contains("PROXY") || k.contains("proxy")));
         assert_eq!(p.pass, ["TERM", "COLORTERM", "AGTOK"]);
         // the host's value of a passed name, else pot's, else unset; never in argv
@@ -655,7 +727,10 @@ mod tests {
         );
         assert_eq!(p.scions[0].key, "scions-nkp");
         assert_eq!(p.workspace, "/tmp/pot-test/nc");
-        assert_eq!(p.in_guest("/r/clone/.git/hooks").unwrap(), "/tmp/pot-test/nc/.git/hooks");
+        assert_eq!(
+            p.in_guest("/r/clone/.git/hooks").unwrap(),
+            "/tmp/pot-test/nc/.git/hooks"
+        );
         assert_eq!(p.in_guest("/r/clone").unwrap(), "/tmp/pot-test/nc");
         assert_eq!(p.in_guest("/r/clone2/x"), None);
         assert!(p.hidden.contains("~/.ssh\n"));

@@ -8,7 +8,16 @@ use serde::{Deserialize, Serialize};
 
 /// The VM's name: `pot-<run>-<8 hex>`, the hex random, so no two runs' VMs share one even across pot states.
 pub fn vm_name(run: &str, random: [u8; 4]) -> String {
-    format!("pot-{run}-{}", random.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    use std::fmt::Write as _;
+    random.iter().fold(format!("pot-{run}-"), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The run a name [`vm_name`] made is of (its `pot-run` label's value).
+pub fn run_of(name: &str) -> Option<&str> {
+    is_vm_name(name).then(|| name.strip_prefix("pot-")?.rsplit_once('-').map(|(r, _)| r))?
 }
 
 /// A name [`vm_name`] made (what `cleanup` reads back from `msb/name` before it hands it to msb).
@@ -19,7 +28,10 @@ pub fn is_vm_name(s: &str) -> bool {
     let Some((run, hex)) = rest.rsplit_once('-') else {
         return false;
     };
-    let hexes = |x: &str| x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let hexes = |x: &str| {
+        x.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
     (run == "explain" || (run.len() == 4 && hexes(run))) && hex.len() == 8 && hexes(hex)
 }
 
@@ -177,13 +189,26 @@ mod tests {
     }
 
     #[test]
+    fn a_names_run() {
+        assert_eq!(run_of("pot-7446-dead001f"), Some("7446"));
+        assert_eq!(run_of("pot-7446"), None);
+        assert_eq!(run_of("other-7446-dead001f"), None);
+    }
+
+    #[test]
     fn machines_by_name() {
         assert!(is_machine(
-            b"/s/bin/msb\0machine\0--name\0pot-7446-dead001f\0--sandbox-id\01\0",
+            b"/s/bin/msb\0machine\0--name\0pot-7446-dead001f\0--sandbox-id\x001\0",
             "pot-7446-dead001f"
         ));
-        assert!(!is_machine(b"/s/bin/msb\0machine\0--name\0pot-7446-dead001e\0", "pot-7446-dead001f"));
-        assert!(!is_machine(b"/s/bin/msb\0exec\0--name\0pot-7446-dead001f\0", "pot-7446-dead001f"));
+        assert!(!is_machine(
+            b"/s/bin/msb\0machine\0--name\0pot-7446-dead001e\0",
+            "pot-7446-dead001f"
+        ));
+        assert!(!is_machine(
+            b"/s/bin/msb\0exec\0--name\0pot-7446-dead001f\0",
+            "pot-7446-dead001f"
+        ));
         assert!(not_found("error: sandbox not found: pot-7446-dead001f\n"));
     }
 }

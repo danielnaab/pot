@@ -62,7 +62,7 @@ pub const PINS: &str = concat!(
 
 /// The user: `PATH`, stdin the run's variables as NUL-separated records, written to the user's tmpfs (never the VM's
 /// disk), for [`ENTRY`].
-pub const ENV: &str = r#"set -eu; PATH=$1; umask 077; cat >/run/pot-env/env"#;
+pub const ENV: &str = r"set -eu; PATH=$1; umask 077; cat >/run/pot-env/env";
 
 /// Where [`ENV`] writes the records.
 pub const ENV_FILE: &str = "/run/pot-env/env";
@@ -84,7 +84,10 @@ pub const ENTRY: &str = concat!(
     r#"case $__pot_r in *=*) __pot_recs+=("$__pot_r") ;; esac; __pot_i=$((__pot_i + 1)); done; "#,
     r#"exec {__pot_fd}<&-; : >"$__pot_f"; "#,
     r#"[ "$__pot_whole" = 1 ] || { echo "pot: the run's variables did not arrive as planned: nothing runs" >&2; exit 125; }; "#,
-    r#"for __pot_v in $(compgen -e); do unset -v "$__pot_v" 2>/dev/null; done; "#,
+    // every exported variable, by each first letter a name may have (no compgen: bash without readline lacks it, and
+    // a missing compgen would drop nothing)
+    r#"for __pot_v in "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}" "${!H@}" "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}" "${!O@}" "${!P@}" "${!Q@}" "${!R@}" "${!S@}" "${!T@}" "${!U@}" "${!V@}" "${!W@}" "${!X@}" "${!Y@}" "${!Z@}" "${!a@}" "${!b@}" "${!c@}" "${!d@}" "${!e@}" "${!f@}" "${!g@}" "${!h@}" "${!i@}" "${!j@}" "${!k@}" "${!l@}" "${!m@}" "${!n@}" "${!o@}" "${!p@}" "${!q@}" "${!r@}" "${!s@}" "${!t@}" "${!u@}" "${!v@}" "${!w@}" "${!x@}" "${!y@}" "${!z@}" "${!_@}"; do "#,
+    r#"[[ ${!__pot_v@a} != *x* ]] || unset -v "$__pot_v" 2>/dev/null; done; "#,
     r#"for __pot_r in "${__pot_recs[@]}"; do unset -v "${__pot_r%%=*}" && declare -x -- "$__pot_r" || exit 125; done; "#,
     r#"unset -v __pot_r __pot_recs __pot_whole __pot_fd __pot_f __pot_n __pot_names __pot_i __pot_v; "#,
     r#"trap : INT TERM HUP QUIT; "$@"; __pot_s=$?; kill -KILL -1 2>/dev/null; exit "$__pot_s""#
@@ -152,10 +155,21 @@ pub const ALL: &[(&str, &str)] = &[
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Pin {
-    Placeholder { path: String, folder: bool, text: String },
-    Dir { path: String },
-    Ro { path: String },
-    File { target: String, source: String },
+    Placeholder {
+        path: String,
+        folder: bool,
+        text: String,
+    },
+    Dir {
+        path: String,
+    },
+    Ro {
+        path: String,
+    },
+    File {
+        target: String,
+        source: String,
+    },
 }
 
 /// [`PINS`]' stdin: each record's fields NUL-terminated.
@@ -215,7 +229,9 @@ mod tests {
     /// NAME on PATH (the dev shell's, the check's), else none.
     fn on_path(name: &str) -> Option<std::path::PathBuf> {
         let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+        std::env::split_paths(&path)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
     }
 
     /// A bash that is PID 1 of its own PID namespace. The scripts are the guest's, and some end with `kill -KILL -1`:
@@ -226,12 +242,24 @@ mod tests {
         let cmd = || {
             let mut c = Command::new(&unshare);
             // only PATH: a failed assertion prints what the script saw, never the caller's secrets
-            c.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default());
-            c.args(["--user", "--map-current-user", "--pid", "--fork", "--kill-child", "--mount-proc", "--"]);
+            c.env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+            c.args([
+                "--user",
+                "--map-current-user",
+                "--pid",
+                "--fork",
+                "--kill-child",
+                "--mount-proc",
+                "--",
+            ]);
             c.arg(&bash).arg("-c");
             c
         };
-        let ok = cmd().arg(r#"[ "$$" = 1 ]"#).output().is_ok_and(|o| o.status.success());
+        let ok = cmd()
+            .arg(r#"[ "$$" = 1 ]"#)
+            .output()
+            .is_ok_and(|o| o.status.success());
         ok.then(cmd)
     }
 
@@ -240,7 +268,9 @@ mod tests {
     fn run(script: &str, args: &[&str], stdin: &[u8]) -> Option<(i32, String, String)> {
         use std::io::Write as _;
         let Some(mut c) = isolated() else {
-            eprintln!("skipped: no PID namespace of its own for the guest's script (bash, unshare, user namespaces)");
+            eprintln!(
+                "skipped: no PID namespace of its own for the guest's script (bash, unshare, user namespaces)"
+            );
             return None;
         };
         let mut c = c
@@ -281,16 +311,20 @@ mod tests {
             ("PATH".into(), Some("/nonexistent".into())),
         ]);
         std::fs::write(&f, recs).unwrap();
-        let env = Command::new("sh").arg("-c").arg("command -v env").output().unwrap();
+        let env = Command::new("sh")
+            .arg("-c")
+            .arg("command -v env")
+            .output()
+            .unwrap();
         let env = String::from_utf8_lossy(&env.stdout).trim().to_string();
         let mut args = vec![f.to_str().unwrap(), "3", "A", "UNSET", "PATH", &env];
         for u in BASH_ADDS {
             args.extend(["-u", u]);
         }
         args.extend(["-C", "/", "--", &env]);
-        // KRUN_BOOT_START_NS stands for msb's variables: gone
+        // KRUN_BOOT_START_NS stands for msb's variables, whatever their first letter: gone
         let Some((code, out, err)) = run(
-            &format!("export KRUN_BOOT_START_NS=1 TERM=linux; {ENTRY}"),
+            &format!("export KRUN_BOOT_START_NS=1 TERM=linux lower=1 _u=1 Z9=1; {ENTRY}"),
             &args,
             b"",
         ) else {
@@ -306,11 +340,18 @@ mod tests {
         let (code, _, err) = run(ENTRY, &[f.to_str().unwrap(), "1", "A", "/bin/true"], b"").unwrap();
         assert_eq!(code, 125);
         assert!(err.contains("did not arrive as planned"), "{err}");
-        // a signal's status is a shell's
+        // a signal's status is a shell's (no record, so no PATH: the program by its path)
         std::fs::write(&f, b".\0").unwrap();
+        let sh = on_path("sh").unwrap();
         let (code, _, _) = run(
             ENTRY,
-            &[f.to_str().unwrap(), "0", "sh", "-c", "kill -TERM $$"],
+            &[
+                f.to_str().unwrap(),
+                "0",
+                sh.to_str().unwrap(),
+                "-c",
+                "kill -TERM $$",
+            ],
             b"",
         )
         .unwrap();
@@ -348,8 +389,14 @@ mod tests {
             }
         }
         for s in [STATUS, BUNDLE, HEAD] {
-            assert!(s.contains("export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null"), "{s}");
-            assert!(s.contains("core.hooksPath=/dev/null") && s.contains("core.fsmonitor=false"), "{s}");
+            assert!(
+                s.contains("export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null"),
+                "{s}"
+            );
+            assert!(
+                s.contains("core.hooksPath=/dev/null") && s.contains("core.fsmonitor=false"),
+                "{s}"
+            );
         }
     }
 

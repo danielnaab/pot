@@ -5,6 +5,29 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **The msb backend (draft): a microVM per run.** A root offers it with mkRoot's `msb = { }` (`programs.pot.msb`; x86_64
+  Linux, with KVM), and a context names it: `contexts.vm = { extends = "dispatch"; backend = "msb"; }`. Each run boots
+  its own kernel under a pinned msb (microsandbox 0.8.5, `nix/msb.nix`; `packages.msb`), every msb process in
+  bubblewrap, and proves `separate-kernel`, which no other backend does. In this first slice it runs dispatch
+  clones only, offline, with no bindings: the clone goes into the VM, and its commits come back as git bundles, which
+  the host validates (branches only, prerequisites present, every object fscked) and stages as it stages a bubblewrap
+  clone's, so `pot review`, `--fetch` and the exit line are unchanged (`core/msblook.py`). What the run left
+  uncommitted is discarded with the VM, and said so: `N uncommitted (discarded with the VM)`. An in-place run under
+  it is refused (exit 2: `pot (work): the msb backend runs dispatch clones only: pot dispatch CMD, or pot --clone
+  CMD`), as is a context under it that is not a clone, when the root builds, and `defaultBackend = "msb"`, when it
+  evaluates. Its probe is never cached; `pot doctor` has its row. [Which backend](docs/reference/pot.md#which-backend),
+  [the msb backend](docs/reference/msb.md). policy.json/1's `backend.name` gains the value `msb`.
+
+### Fixed
+
+- **`pot review --fetch` of a run whose top commit records a scion's new commit.** git's fetch went on into the
+  scion and asked its upstream for a commit only the run had, so the fetch failed (`upload-pack: not our ref`). The
+  top-level fetch no longer recurses into submodules; the scions' commits come from their own staging, as before.
+
 ## v0.11.1 - 2026-12-09
 
 ### Fixed

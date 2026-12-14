@@ -1,0 +1,1 @@
+{ "msb": "./fake-msb", "bwrap": "./fake-bwrap", "msbVersion": "0.8.5", "kvm": "./no-kvm" }

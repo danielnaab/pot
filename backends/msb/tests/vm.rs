@@ -1,0 +1,781 @@
+//! `run`, `after` and `cleanup` on real run folders, in real microVMs (design §7, "A, tests/vm.rs").
+//!
+//! They boot VMs, so they run only when asked: `POT_TEST_MSB` names an msb program (the pinned one, nix/msb.nix) and
+//! `/dev/kvm` opens read-write. Elsewhere (the flake's sandbox) they pass without running, and say so.
+//!
+//! The rest of the backend's config is the nix side's own: mkRoot's msb config (nix/root.nix), built once with
+//! `nix build` from this checkout (the guest image, the store paths and their closures, bubblewrap), with its `msb`
+//! the one `POT_TEST_MSB` names. The clone is pot's own (`clones.make_clone`), as core makes it before `prepare`;
+//! policy.json is policy-1's dispatch-clone fixture made this backend's, offline, with real store paths.
+
+use std::fs;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_pot-msb");
+
+/// mkRoot's msb config for a root offering the msb backend (what `tests/run.sh msb` builds): pot-msb itself is the
+/// cargo build's, so the root's own backend program is never built (`msbFor` names coreutils, unused).
+const CONFIG_NIX: &str = r#"{ pot }:
+let
+  nixpkgs = (builtins.getFlake pot).inputs.nixpkgs;
+  pkgs = nixpkgs.legacyPackages.x86_64-linux;
+  lib = nixpkgs.lib;
+  potSrc = builtins.path { path = pot + "/core"; name = "pot"; filter = p: _: lib.hasSuffix ".py" p; };
+  unused = pkgs: pkgs.coreutils;
+  mkRoot = import (pot + "/nix/root.nix") { inherit potSrc; containerFor = unused; msbFor = unused; };
+  root = mkRoot { inherit pkgs; name = "vmtest"; msb = { cpus = 1; memory = "1G"; disk = "2G"; };
+    contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
+in root.passthru.msbBackend"#;
+
+struct Setup {
+    /// The config, `msb` and `msbClosure` the tested msb's.
+    config: serde_json::Value,
+    msb: String,
+    dir: PathBuf,
+}
+
+static SETUP: OnceLock<Option<Setup>> = OnceLock::new();
+
+fn repo() -> PathBuf {
+    fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
+}
+
+/// The VMs' config, or None (and why, said once per test) when no VM may boot here.
+fn setup() -> Option<&'static Setup> {
+    let s = SETUP.get_or_init(|| {
+        let msb = std::env::var("POT_TEST_MSB").ok()?;
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_err()
+        {
+            return None;
+        }
+        let msb = fs::canonicalize(&msb)
+            .unwrap_or_else(|e| panic!("POT_TEST_MSB={msb}: {e}"))
+            .display()
+            .to_string();
+        let out = Command::new("nix")
+            .args([
+                "build",
+                "--no-link",
+                "--print-out-paths",
+                "--impure",
+                "--expr",
+                CONFIG_NIX,
+                "--argstr",
+                "pot",
+            ])
+            .arg(repo())
+            .stdin(Stdio::null())
+            .output()
+            .expect("nix (the msb config is mkRoot's, built with nix build)");
+        assert!(
+            out.status.success(),
+            "nix build: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let wrapper =
+            PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("bin/pot-backend-msb");
+        let text = fs::read_to_string(&wrapper).unwrap();
+        let path = text
+            .split_whitespace()
+            .skip_while(|w| *w != "--config")
+            .nth(1)
+            .unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vm");
+        fs::create_dir_all(&dir).unwrap();
+        if config["msb"] != msb.as_str() {
+            // the tested msb, with its own closure bound into its bubblewrap
+            let top: PathBuf = Path::new(&msb).components().take(4).collect();
+            let closure = Command::new("nix-store").arg("-qR").arg(&top).output().unwrap();
+            assert!(closure.status.success(), "nix-store -qR {}", top.display());
+            fs::write(dir.join("msb-closure"), closure.stdout).unwrap();
+            config["msb"] = msb.clone().into();
+            config["msbClosure"] = dir.join("msb-closure").display().to_string().into();
+        }
+        Some(Setup { config, msb, dir })
+    });
+    if s.is_none() {
+        eprintln!("skipped: POT_TEST_MSB names no msb, or /dev/kvm can't be opened read-write: no VM booted");
+    }
+    s.as_ref()
+}
+
+fn cfg(s: &Setup, key: &str) -> String {
+    s.config[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("the config has no {key}"))
+        .to_string()
+}
+
+/// The store path a program is in.
+fn top_of(p: &str) -> String {
+    Path::new(p)
+        .components()
+        .take(4)
+        .collect::<PathBuf>()
+        .display()
+        .to_string()
+}
+
+fn git(s: &Setup, dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(cfg(s, "git"))
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .args(args)
+        .env_clear()
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// What a test changes: the config's limits, a scion.
+#[derive(Default)]
+struct Opts {
+    scion: bool,
+    config: Vec<(&'static str, &'static str)>,
+}
+
+/// A run folder whose command is SCRIPT (bash -c, in the workspace), prepared, and the guard that removes its VM.
+struct World {
+    top: PathBuf,
+    src: PathBuf,
+    run: PathBuf,
+    config: PathBuf,
+    name: String,
+    msb: String,
+}
+
+impl World {
+    #[allow(clippy::too_many_lines)] // the run folder as core leaves it for prepare, in order
+    fn new(s: &Setup, test: &str, script: &str, opts: &Opts) -> World {
+        let top = s.dir.join(test);
+        if top.exists() {
+            assert!(top.starts_with(Path::new(env!("CARGO_TARGET_TMPDIR"))));
+            kill_machines(&format!("pot-{}-", run_id(test)));
+            fs::remove_dir_all(&top).unwrap();
+        }
+        let (src, run) = (top.join("src"), top.join("run"));
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(top.join("home")).unwrap();
+        let run = fs::canonicalize(&run).unwrap();
+        let mut config = s.config.clone();
+        for (k, v) in &opts.config {
+            config[*k] = (*v).into();
+        }
+        let config_path = top.join("config.json");
+        fs::write(&config_path, config.to_string()).unwrap();
+        // the source repository: a protected file (flake.nix, a pin), and with a scion, a submodule
+        fs::create_dir_all(&src).unwrap();
+        git(s, &src, &["init", "-q", "-b", "main"]);
+        fs::write(src.join("README.md"), "# vm\n").unwrap();
+        fs::write(src.join("flake.nix"), "{ }\n").unwrap();
+        if opts.scion {
+            let sub = top.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            git(s, &sub, &["init", "-q", "-b", "main"]);
+            git(s, &sub, &["commit", "-q", "--allow-empty", "-m", "sub: init"]);
+            git(
+                s,
+                &src,
+                &["submodule", "--quiet", "add", sub.to_str().unwrap(), "scions/sub"],
+            );
+        }
+        git(s, &src, &["add", "-A"]);
+        git(s, &src, &["commit", "-q", "-m", "init"]);
+        let base = git(s, &src, &["rev-parse", "HEAD"]);
+        // pot's clone, by pot's own code (core's clones.make_clone, as before prepare)
+        let id = run_id(test);
+        let made = Command::new(cfg(s, "python"))
+            .args(["-I", "-S", "-c"])
+            .arg(
+                "import json, sys; sys.path.insert(0, sys.argv[1]); import clones; \
+                 g, top, dest, base, rid = sys.argv[2:]; \
+                 print(json.dumps(clones.make_clone(g, top, top + '/.git', None, dest, base, None, rid, None)))",
+            )
+            .arg(repo().join("core"))
+            .arg(cfg(s, "git"))
+            .arg(&src)
+            .arg(run.join("clone"))
+            .arg(&base)
+            .arg(&id)
+            .env_clear()
+            .env("HOME", &top)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "make_clone: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let clone: serde_json::Value = serde_json::from_slice(&made.stdout).unwrap();
+        assert_eq!(
+            clone["scions"].as_array().unwrap().len(),
+            usize::from(opts.scion),
+            "{clone}"
+        );
+        // policy-1's dispatch clone, this backend's: offline, the packages real store paths, no children or grants
+        let mut p: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(repo().join("contracts/fixtures/policy-1/dispatch-clone.json")).unwrap(),
+        )
+        .unwrap();
+        let w = src.display().to_string();
+        p["run"] = id.clone().into();
+        p["backend"]["name"] = "msb".into();
+        p["backend"]["proved"] = serde_json::json!([
+            "separate-kernel",
+            "own-netns",
+            "own-pidns",
+            "no-tiocsti",
+            "local-listen",
+            "same-path-clone",
+            "closure-store"
+        ]);
+        p["workspace"][0]["path"] = w.clone().into();
+        p["workspace"][0]["common"] = format!("{w}/.git").into();
+        p["workspace"][0]["id"] = format!("repo:{w}").into();
+        p["workspace"][0]["clone"] = run.join("clone").display().to_string().into();
+        let package = |prog: &str| {
+            serde_json::json!({ "kind": "package", "value": top_of(&cfg(s, prog)), "class": "see",
+                "sources": [{ "root": "standard" }], "effective": true })
+        };
+        p["items"] = serde_json::json!([package("shell"), package("env"), package("git")]);
+        p["children"] = serde_json::json!({});
+        p["grants"] = serde_json::json!([]);
+        fs::write(run.join("policy.json"), p.to_string()).unwrap();
+        let (uid, gid) = (id_of("Uid:"), id_of("Gid:"));
+        let l = serde_json::json!({
+            "argv": [cfg(s, "shell"), "-c", script], "cwd": w, "home": top.join("home"),
+            "user": "u", "group": "g", "uid": uid, "gid": gid, "closure": [],
+            "clone": clone
+        });
+        fs::write(run.join("launch.json"), l.to_string()).unwrap();
+        let mut world = World {
+            top,
+            src,
+            run,
+            config: config_path,
+            name: String::new(),
+            msb: s.msb.clone(),
+        };
+        let out = world.pot("prepare").output().unwrap();
+        assert!(
+            out.status.success(),
+            "prepare: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        world.name = fs::read_to_string(world.run.join("msb/name"))
+            .unwrap()
+            .trim()
+            .to_string();
+        world
+    }
+
+    /// `pot-msb VERB RUNDIR`, its environment PATH and HOME only (a run passes nothing of the caller's on).
+    fn pot(&self, verb: &str) -> Command {
+        let mut c = Command::new(BIN);
+        c.arg("--config")
+            .arg(&self.config)
+            .arg(verb)
+            .arg(&self.run)
+            .env_clear()
+            .env("PATH", "/nonexistent")
+            .env("HOME", &self.top)
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn output(&self, verb: &str) -> Output {
+        self.pot(verb).output().unwrap()
+    }
+
+    fn look(&self, name: &str) -> PathBuf {
+        self.run.join("msb/look").join(name)
+    }
+
+    fn collect(&self) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(self.look("collect.json")).unwrap()).unwrap()
+    }
+
+    /// The after event (`pot-msb after`, core's msblook staging the bundles).
+    fn after(&self) -> serde_json::Value {
+        let out = self.output("after");
+        assert!(
+            out.status.success(),
+            "after: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// What msb lists of this run's VM (its own msb home, read directly).
+    fn listed(&self, s: &Setup) -> bool {
+        let home = self.run.join("msb/home");
+        if !home.is_dir() {
+            return false;
+        }
+        let out = Command::new(&s.msb)
+            .args(["ls", "--format", "json"])
+            .env_clear()
+            .env("MSB_HOME", &home)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&self.name)
+    }
+
+    fn gone(&self, s: &Setup) {
+        assert!(
+            machines(&self.name).is_empty(),
+            "an msb machine of {} is left",
+            self.name
+        );
+        assert!(!self.listed(s), "msb still lists {}", self.name);
+    }
+}
+
+impl Drop for World {
+    /// No VM outlives its test: cleanup, then any machine of its name killed.
+    fn drop(&mut self) {
+        if self.name.is_empty() {
+            return;
+        }
+        let _ = self.output("cleanup");
+        kill_machines(&self.name);
+        // a disk cleanup kept (its commits uncollected): removed with the test's own msb, in the run's msb home
+        let home = self.run.join("msb/home");
+        if home.is_dir() {
+            let _ = Command::new(&self.msb)
+                .args(["remove", "-f", &self.name])
+                .env_clear()
+                .env("MSB_HOME", &home)
+                .env("HOME", &home)
+                .output();
+        }
+    }
+}
+
+/// A run id per test: four hex digits of its name, so a test's leftovers are found again by name.
+fn run_id(test: &str) -> String {
+    let h = test
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    format!("{:04x}", h & 0xffff)
+}
+
+fn id_of(field: &str) -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with(field)).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// The host's processes whose command line names NAME (msb's `machine … --name NAME`, a bwrap around an msb of it).
+fn machines(name: &str) -> Vec<i32> {
+    let me = std::process::id().to_string();
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_string_lossy().into_owned();
+            if !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
+                return None;
+            }
+            let cmd = fs::read(e.path().join("cmdline")).ok()?;
+            let cmd = String::from_utf8_lossy(&cmd);
+            (cmd.contains("machine") && cmd.contains(name)).then(|| pid.parse().ok())?
+        })
+        .collect()
+}
+
+fn kill_machines(name: &str) {
+    for pid in machines(name) {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+}
+
+fn lines(o: &Output) -> String {
+    format!(
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// Read CHILD's stdout until a line is LINE (within a minute); what came before it.
+fn wait_line(child: &mut Child, line: &str) -> String {
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let want = line.to_string();
+    std::thread::spawn(move || {
+        let mut seen = String::new();
+        for l in BufReader::new(out).lines() {
+            let Ok(l) = l else { break };
+            let done = l == want;
+            seen.push_str(&l);
+            seen.push('\n');
+            if done {
+                let _ = tx.send(seen.clone());
+                // keep draining, so the run never blocks on a full pipe
+            }
+        }
+        let _ = tx.send(seen);
+    });
+    let seen = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the run's command said nothing in a minute");
+    assert!(seen.ends_with(&format!("{line}\n")), "{seen}");
+    seen
+}
+
+fn signal(child: &Child, sig: &str) {
+    assert!(
+        Command::new("kill")
+            .args([sig, &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn wait(child: &mut Child, within: Duration) -> i32 {
+    let start = Instant::now();
+    loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            return s.code().unwrap_or(-1);
+        }
+        assert!(
+            start.elapsed() < within,
+            "pot-msb run did not end within {within:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const COMMIT: &str = "git -c user.name=t -c user.email=t@e -c commit.gpgsign=false";
+
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The command's status is the run's, the VM its own kernel (another boot id, the pinned kernel), and the VM gone
+/// once the run ends (nothing collected but the facts: no commit).
+#[test]
+fn true_and_exit_3_in_a_vm_of_their_own() {
+    let Some(s) = setup() else { return };
+    let w = World::new(s, "true", "true", &Opts::default());
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert_eq!(fs::read_to_string(w.run.join("status")).unwrap(), "0");
+    w.gone(s);
+
+    let w = World::new(
+        s,
+        "exit3",
+        "cat /proc/sys/kernel/random/boot_id; uname -r; exit 3",
+        &Opts::default(),
+    );
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(3), "{}", lines(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    let host = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let mut it = out.lines();
+    let guest = it.next().unwrap_or_default();
+    assert!(!guest.is_empty() && guest != host.trim(), "{out}");
+    assert_eq!(it.next(), Some(cfg(s, "guestKernel").as_str()), "{out}");
+    let c = w.collect();
+    assert_eq!(c["bootIdDiffers"], true, "{c}");
+    assert_eq!(c["kernel"], cfg(s, "guestKernel").as_str(), "{c}");
+    assert_eq!(c["items"]["top.bundle"], "none", "{c}");
+    assert!(w.look("collected").is_file());
+    w.gone(s);
+}
+
+/// The seed round trip: the clone at the workspace's own path, a commit in it and in its scion, each collected as a
+/// bundle and staged by `after` (core's msblook), the uncommitted file counted; then cleanup, twice.
+#[test]
+fn commits_come_back_as_bundles() {
+    let Some(s) = setup() else { return };
+    let script = format!(
+        "pwd; {COMMIT} -C scions/sub commit -q --allow-empty -m 'vm: scion' && echo new > made.txt && git add made.txt \
+         && {COMMIT} commit -qm 'vm: made' && echo dirty >> README.md && git log -1 --format=%s"
+    );
+    let w = World::new(
+        s,
+        "commits",
+        &script,
+        &Opts {
+            scion: true,
+            ..Opts::default()
+        },
+    );
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.starts_with(&format!("{}\n", w.src.display())), "{out}");
+    assert!(out.contains("vm: made"), "{out}");
+    let c = w.collect();
+    assert_eq!(c["items"]["top.bundle"], "ok", "{c}");
+    assert_eq!(c["items"]["scion-scions-sub.bundle"], "ok", "{c}");
+    assert!(w.look("top.bundle").is_file() && w.look("scion-scions-sub.bundle").is_file());
+    assert!(
+        !w.src.join("made.txt").exists(),
+        "the VM wrote the host's workspace"
+    );
+    w.gone(s);
+    let ev = w.after();
+    assert_eq!(ev["ev"], "after");
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    // README.md, and the scion's new commit (its gitlink moved): the VM's count, as bwrap's status counts it
+    assert_eq!(ev["uncommitted"], 2, "{ev}");
+    assert_eq!(
+        ev["scions"]["scions/sub"]["commits"].as_array().map(Vec::len),
+        Some(1),
+        "{ev}"
+    );
+    assert!(w.look("staged").is_file());
+    let staged = w.run.join("staging/top.git");
+    let log = git(s, &staged, &["log", "-1", "--format=%s", "refs/pot/head"]);
+    assert_eq!(log, "vm: made");
+    // cleanup removes the VM's home and the staged bundles, and again finds nothing to do
+    for _ in 0..2 {
+        let o = w.output("cleanup");
+        assert!(o.status.success(), "{}", lines(&o));
+        assert!(!w.run.join("msb/home").exists() && !w.look("top.bundle").exists());
+        assert!(w.look("collect.json").is_file());
+    }
+}
+
+/// A bundle past bundleMax is refused: not kept, the collect incomplete, so the VM's disk is kept and cleanup says so.
+#[test]
+fn a_bundle_over_the_cap_is_refused() {
+    let Some(s) = setup() else { return };
+    let script = format!("head -c 200000 /dev/urandom > big && git add big && {COMMIT} commit -qm big");
+    let w = World::new(
+        s,
+        "overcap",
+        &script,
+        &Opts {
+            config: vec![("bundleMax", "64K")],
+            ..Opts::default()
+        },
+    );
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let c = w.collect();
+    let said = c["items"]["top.bundle"].as_str().unwrap_or_default();
+    assert!(said.starts_with("over cap"), "{c}");
+    assert!(!w.look("top.bundle").exists() && !w.look("collected").exists());
+    assert!(machines(&w.name).is_empty());
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("the VM's disk holds commits pot could not collect"),
+        "{}",
+        lines(&o)
+    );
+    assert!(w.run.join("msb/home").is_dir());
+    // and again: a second cleanup keeps it too
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    assert!(
+        w.run.join("msb/home").is_dir(),
+        "a second cleanup removed the uncollected disk"
+    );
+}
+
+/// SIGTERM stops the command (every process of the user's), collects its commits and ends the run with 143.
+#[test]
+fn sigterm_ends_the_run_with_143_and_keeps_its_commits() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m term && echo committed && sleep 300");
+    let w = World::new(s, "sigterm", &script, &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    signal(&child, "-TERM");
+    let code = wait(&mut child, Duration::from_secs(90));
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    assert_eq!(code, 143, "{err}");
+    assert!(
+        err.contains("the run was stopped by a signal: its commits were collected"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(w.run.join("status")).unwrap(), "143");
+    assert_eq!(w.collect()["items"]["top.bundle"], "ok");
+    w.gone(s);
+    assert_eq!(w.after()["commits"].as_array().map(Vec::len), Some(1));
+}
+
+/// The run's time limit ends the command as SIGTERM does, its commits collected.
+#[test]
+fn the_time_limit_ends_the_command() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m late && sleep 300");
+    let w = World::new(
+        s,
+        "deadline",
+        &script,
+        &Opts {
+            config: vec![("maxDuration", "5s")],
+            ..Opts::default()
+        },
+    );
+    let start = Instant::now();
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(143), "{}", lines(&o));
+    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("stopped by its time limit"),
+        "{}",
+        lines(&o)
+    );
+    assert_eq!(w.collect()["items"]["top.bundle"], "ok");
+    w.gone(s);
+}
+
+/// pot-msb run killed (SIGKILL, pot killed with it): the VM runs on; `after` finds it, stops what the user left,
+/// collects the commits and removes it; cleanup then removes the rest.
+#[test]
+fn after_recovers_a_killed_run() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m crash && echo committed && sleep 300");
+    let w = World::new(s, "sigkill", &script, &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    signal(&child, "-KILL");
+    let _ = child.wait();
+    assert!(!w.run.join("status").exists());
+    assert!(!machines(&w.name).is_empty(), "the VM went with pot-msb");
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    assert_eq!(w.collect()["vm"], "collected");
+    w.gone(s);
+    let o = w.output("cleanup");
+    assert!(o.status.success(), "{}", lines(&o));
+    assert!(!w.run.join("msb/home").exists());
+}
+
+/// Two runs at once: each its own VM, msb home and result.
+#[test]
+fn two_runs_at_once() {
+    let Some(s) = setup() else { return };
+    let a = World::new(s, "two-a", "echo a; exit 4", &Opts::default());
+    let b = World::new(s, "two-b", "echo b; exit 5", &Opts::default());
+    let (ca, cb) = (
+        a.pot("run").stdout(Stdio::piped()).spawn().unwrap(),
+        b.pot("run").stdout(Stdio::piped()).spawn().unwrap(),
+    );
+    let (oa, ob) = (ca.wait_with_output().unwrap(), cb.wait_with_output().unwrap());
+    assert_eq!((oa.status.code(), ob.status.code()), (Some(4), Some(5)));
+    assert_eq!((&oa.stdout[..], &ob.stdout[..]), (&b"a\n"[..], &b"b\n"[..]));
+    a.gone(s);
+    b.gone(s);
+}
+
+/// The run's user holds no capability and no user namespace: a pin stays (no umount, no write), `unshare -U` fails,
+/// and the guest's user namespaces are off; its store holds the run's closure only (closure-store).
+#[test]
+fn the_user_cannot_undo_a_pin_or_make_a_user_namespace() {
+    let Some(s) = setup() else { return };
+    let ul = Path::new(&cfg(s, "mount"))
+        .parent()
+        .unwrap()
+        .display()
+        .to_string();
+    let script = format!(
+        "{ul}/umount flake.nix 2>/dev/null; echo umount=$?; (echo x >> flake.nix) 2>/dev/null; echo write=$?; \
+         {ul}/unshare -U true 2>/dev/null; echo userns=$?; echo max=$(cat /proc/sys/user/max_user_namespaces); \
+         echo id=$(id -u); test -e {msb} && echo msb-seen; test -e {shell} && echo shell-seen",
+        msb = top_of(&s.msb),
+        shell = top_of(&cfg(s, "shell"))
+    );
+    let w = World::new(s, "pins", &script, &Opts::default());
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    for bad in ["umount=0", "write=0", "userns=0"] {
+        assert!(!out.contains(bad), "{out}");
+    }
+    // closure-store: the guest's store is the run's closure, each path its own share, not the host's store
+    assert!(out.contains("shell-seen\n") && !out.contains("msb-seen"), "{out}");
+    assert!(
+        out.contains("max=0\n") && out.contains(&format!("id={}\n", id_of("Uid:"))),
+        "{out}"
+    );
+    assert_eq!(w.collect()["items"]["status.txt"], "ok");
+    assert_eq!(fs::read_to_string(w.look("status.txt")).unwrap(), "");
+}
+
+/// Piped stdin reaches the command, then its end (EOF): the command ends.
+#[test]
+fn piped_stdin_gets_eof() {
+    let Some(s) = setup() else { return };
+    let w = World::new(s, "stdin", "wc -c; echo end", &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&vec![b'x'; 100_000])
+        .unwrap();
+    let start = Instant::now();
+    let o = child.wait_with_output().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(60));
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "100000\nend\n");
+}
+
+/// A child left holding the command's stdout keeps neither the run nor the collect waiting: the entry ends every
+/// process of the user's when the command ends.
+#[test]
+fn a_child_holding_stdout_does_not_hang_the_run() {
+    let Some(s) = setup() else { return };
+    let w = World::new(s, "held", "sleep 600 & echo started", &Opts::default());
+    let start = Instant::now();
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "started\n");
+    assert!(w.look("collected").is_file());
+    w.gone(s);
+}

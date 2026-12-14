@@ -79,6 +79,8 @@ const KINDS: &[(&str, &str)] = &[
     ("unsandboxed", "reach"),
 ];
 
+/// KIND is a reach kind policy-1 defines.
+#[must_use]
 pub fn known_kind(kind: &str) -> bool {
     KINDS.iter().any(|(k, _)| *k == kind)
 }
@@ -257,12 +259,18 @@ impl Policy {
         self.items.iter().filter(move |i| i.effective && i.kind == kind)
     }
 
+    /// The backend proves GUARANTEE.
+    #[must_use]
     pub fn proves(&self, guarantee: &str) -> bool {
         self.backend.proved.iter().any(|g| g == guarantee)
     }
 }
 
 /// Read policy.json/1 from TEXT: the version, the shape, then the rules a backend relies on.
+///
+/// # Errors
+///
+/// A refusal when TEXT is not JSON, not version 1, not the schema's shape, or breaks a rule.
 pub fn parse(text: &str) -> Result<Policy, Refusal> {
     let raw: Value = serde_json::from_str(text)
         .map_err(|e| Refusal::new("run", format!("policy.json is not JSON: {e}")))?;
@@ -294,6 +302,10 @@ pub fn parse(text: &str) -> Result<Policy, Refusal> {
 
 /// Decode V as T. An error names where it is (a JSON path) and what was expected there, never the value found:
 /// a secret misplaced into a field would otherwise be printed (audit F7).
+///
+/// # Errors
+///
+/// The path and the expectation, when V is not a T.
 pub fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
     serde_path_to_error::deserialize(v).map_err(|e| {
         let path = e.path().to_string();
@@ -320,6 +332,10 @@ pub fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
 
 /// Rule 1 (the backend's name, BACKEND: `container`, `msb`) and rule 2's first half (every proved guarantee is one
 /// this contract knows).
+///
+/// # Errors
+///
+/// A refusal naming the mismatched backend or the unknown guarantee.
 pub fn check_backend(p: &Policy, backend: &str) -> Result<(), Refusal> {
     if p.backend.name != backend {
         return Err(Refusal::new(
@@ -359,6 +375,7 @@ fn env_name(s: &str) -> bool {
 }
 
 /// `host:port`, `*` and `?` in the host: the schema's pattern for a network reach item.
+#[must_use]
 pub fn host_port(s: &str) -> bool {
     let Some((host, port)) = s.rsplit_once(':') else {
         return false;

@@ -27,7 +27,10 @@ impl Outcome {
         match self {
             Outcome::Done { code, stderr, .. } => {
                 let line = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-                pot_backend::visible(&format!("exit {code}{}{line}", if line.is_empty() { "" } else { ": " }))
+                pot_backend::visible(&format!(
+                    "exit {code}{}{line}",
+                    if line.is_empty() { "" } else { ": " }
+                ))
             }
             Outcome::OverCap(n) => format!("over cap ({n} bytes)"),
             Outcome::TimedOut => "timed out".into(),
@@ -53,7 +56,13 @@ pub enum Sink<'a> {
 /// The most of a child's stderr kept (its last line is what a message says).
 const STDERR_MAX: usize = 64 << 10;
 
+/// `O_NOFOLLOW`, as `OpenOptionsExt::custom_flags` takes it.
+pub fn nofollow() -> i32 {
+    i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0)
+}
+
 /// Run CMD with STDIN, its stdout into SINK, at most CAP bytes, within TIMEOUT.
+#[allow(clippy::too_many_lines)] // the sink's file, the child, its stdin, its two outputs and the deadline, in order
 pub fn run(cmd: &mut Command, stdin: Input, sink: Sink, cap: u64, timeout: Duration) -> Outcome {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut file = None;
@@ -66,7 +75,7 @@ pub fn run(cmd: &mut Command, stdin: Input, sink: Sink, cap: u64, timeout: Durat
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+                .custom_flags(nofollow())
                 .open(p)
             {
                 Ok(f) => file = Some(f),
@@ -226,11 +235,33 @@ mod tests {
     fn the_cap_is_exact() {
         let d = dir("cap");
         let f = d.join("out");
-        let o = run(&mut sh("head -c 1000 /dev/zero"), Input::Null, Sink::File(&f), 1000, Duration::from_secs(10));
-        assert!(matches!(o, Outcome::Done { code: 0, bytes: 1000, .. }), "{o:?}");
+        let o = run(
+            &mut sh("head -c 1000 /dev/zero"),
+            Input::Null,
+            Sink::File(&f),
+            1000,
+            Duration::from_secs(10),
+        );
+        assert!(
+            matches!(
+                o,
+                Outcome::Done {
+                    code: 0,
+                    bytes: 1000,
+                    ..
+                }
+            ),
+            "{o:?}"
+        );
         assert_eq!(std::fs::metadata(&f).unwrap().len(), 1000);
         std::fs::remove_file(&f).unwrap();
-        let o = run(&mut sh("head -c 1001 /dev/zero; sleep 30"), Input::Null, Sink::File(&f), 1000, Duration::from_secs(10));
+        let o = run(
+            &mut sh("head -c 1001 /dev/zero; sleep 30"),
+            Input::Null,
+            Sink::File(&f),
+            1000,
+            Duration::from_secs(10),
+        );
         assert_eq!(o, Outcome::OverCap(1001));
         assert_eq!(o.why(), "over cap (1001 bytes)");
         assert!(f.symlink_metadata().is_err());
@@ -243,7 +274,13 @@ mod tests {
         let d = dir("link");
         std::fs::write(d.join("target"), "kept").unwrap();
         std::os::unix::fs::symlink(d.join("target"), d.join("out")).unwrap();
-        let o = run(&mut sh("echo x"), Input::Null, Sink::File(&d.join("out")), 10, Duration::from_secs(10));
+        let o = run(
+            &mut sh("echo x"),
+            Input::Null,
+            Sink::File(&d.join("out")),
+            10,
+            Duration::from_secs(10),
+        );
         assert!(matches!(o, Outcome::Failed(_)), "{o:?}");
         assert_eq!(std::fs::read_to_string(d.join("target")).unwrap(), "kept");
         let _ = pot_backend::files::remove_tree(&d);
@@ -254,7 +291,13 @@ mod tests {
     fn the_deadline_kills() {
         let mut v = Vec::new();
         let start = std::time::Instant::now();
-        let o = run(&mut sh("echo a; exec sleep 30"), Input::Null, Sink::Memory(&mut v), 100, Duration::from_millis(300));
+        let o = run(
+            &mut sh("echo a; exec sleep 30"),
+            Input::Null,
+            Sink::Memory(&mut v),
+            100,
+            Duration::from_millis(300),
+        );
         assert_eq!(o, Outcome::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(10));
     }
@@ -271,7 +314,13 @@ mod tests {
         );
         assert_eq!(v, b"in");
         assert_eq!(o.why(), "exit 3: oops");
-        let o = run(&mut sh("kill -TERM $$"), Input::Null, Sink::Memory(&mut v), 100, Duration::from_secs(10));
+        let o = run(
+            &mut sh("kill -TERM $$"),
+            Input::Null,
+            Sink::Memory(&mut v),
+            100,
+            Duration::from_secs(10),
+        );
         assert!(matches!(o, Outcome::Done { code: 143, .. }), "{o:?}");
     }
 }

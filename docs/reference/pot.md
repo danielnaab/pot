@@ -149,7 +149,8 @@ and no default root baked into a wrapper.
 | `limits.memoryMax`, `limits.tasksMax` | The [resource scope](#resource-limits)'s limits, in systemd's units (`"8G"`, `"50%"`, `"infinity"`). Default `"50%"` and `2048`. Another key: `pot.lib.mkRoot: limits is { memoryMax; tasksMax; } and clones { keepDays; maxSize; } (not X)`. |
 | `clones.keepDays`, `clones.maxSize` | How long a [dispatch](#dispatch) clone that needs no review is kept, and the clones' total size. Default `14` and `"20G"`. Neither removes unfetched commits. |
 | `container` | Linux (unreleased): the root offers the [container backend](container.md) too, beside bubblewrap: `{ engine = "podman"; }` or `"docker"`, with `program` (an absolute path, or a package with `bin/ENGINE`; podman's default is the root's `pkgs.podman`, docker's must be given, such as `pkgs.docker-client`: pot never runs an engine it finds on `PATH`, where a repository's `bin` or a run could put one) and `image` (docker's empty image, default `localhost/pot-empty:1`). The root builds the backend's config itself: bubblewrap's programs and closures, `pins`, the shims' closure and socat's real file. Checked when the root evaluates: `pot.lib.mkRoot: container.engine is "podman" or "docker" (not "lxc")`, `pot.lib.mkRoot: container is { engine; program; image; } (not X)`, `pot.lib.mkRoot: container.program: give docker's program (pkgs.docker-client, or an absolute path such as "/run/current-system/sw/bin/docker"): pot never runs an engine it finds on PATH`, `pot.lib.mkRoot: container.program = "podman": give an absolute path or a package (pot never runs an engine it finds on PATH)`, and on Darwin `pot.lib.mkRoot: container: the container backend binds the host's /nix/store, so it is Linux's (this root is aarch64-darwin's)`. |
-| `defaultBackend` | The backend of a context whose `backend` is `auto` (unreleased): `bubblewrap` (on Darwin `seatbelt`) unless `"container"`, with `container`. A backend the root does not offer, here or as a context's `backend`, is an evaluation error: `pot.lib.mkRoot: defaultBackend = "container": the root offers bubblewrap (container = { engine = "podman"; } offers the container backend)`, `pot.lib.mkRoot: contexts.ci: backend = "container": the root offers bubblewrap`. See [Which backend](#which-backend). |
+| `msb` | x86_64 Linux (unreleased): the root offers the [msb backend](msb.md) too, a microVM per run under a pinned msb (microsandbox 0.8.5) and KVM: `{ }`, or with any of `cpus` (default `2`), `memory` (`"4G"`), `disk` (`"16G"`: the VM's disk, which holds the clone), `maxDuration` (`"12h"`) and `bundleMax` (`"2G"`: what the run's commits may weigh on their way back). A context names it (`contexts.vm = { extends = "dispatch"; backend = "msb"; };`): it runs dispatch clones only, offline. The root builds its config: the pinned msb, its guest image, bubblewrap, git, tar and mount for the guest, `pins` and `msblook`. Checked when the root evaluates: `pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; } (not X)`, `pot.lib.mkRoot: msb.memory, msb.disk and msb.bundleMax are sizes such as "4G" (a number, then K, M, G or T)`, `pot.lib.mkRoot: msb.maxDuration is a duration such as "12h" (a number, then s, m or h)`, `pot.lib.mkRoot: msb.cpus is a whole number of vCPUs, 1 or more (not 0)`, on Darwin `pot.lib.mkRoot: msb: the msb backend is Linux's in this release (this root is aarch64-darwin's)`, and on another Linux `pot.lib.mkRoot: msb: the msb backend's msb is pinned for x86_64-linux only in this release (this root is aarch64-linux's)`; when it builds, a context under it that is not a clone: `the root's contexts: vm: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")`. |
+| `defaultBackend` | The backend of a context whose `backend` is `auto` (unreleased): `bubblewrap` (on Darwin `seatbelt`) unless `"container"`, with `container`. Never `"msb"`, which runs dispatch clones only: `pot.lib.mkRoot: defaultBackend = "msb": the msb backend runs dispatch clones only, and the default backend runs every context: name it in a context (contexts.vm = { extends = "dispatch"; backend = "msb"; })`. A backend the root does not offer, here or as a context's `backend`, is an evaluation error: `pot.lib.mkRoot: defaultBackend = "container": the root offers bubblewrap (container = { engine = "podman"; } offers the container backend)`, `pot.lib.mkRoot: contexts.ci: backend = "container": the root offers bubblewrap`. See [Which backend](#which-backend). |
 
 The other options are mkRoot's arguments. While `programs.pot.enable` is on, the module asserts that workmux's
 Docker sandbox is off, because `pot` replaces it for agent panes and never stacks with it:
@@ -1169,10 +1170,11 @@ A run has one backend (unreleased: pot phase 2). pot takes the first of:
 1. `--backend NAME` (`auto` is the next step's choice). A [sibling](#siblings-and-the-children-table) runs under its
    caller's backend.
 2. The context's `backend`, unless `auto`.
-3. The root's `defaultBackend`: bubblewrap on Linux, Seatbelt on macOS, unless the root makes it `container`.
+3. The root's `defaultBackend`: bubblewrap on Linux, Seatbelt on macOS, unless the root makes it `container`
+   (never `msb`).
 
 A name pot has no backend for, or a backend the root does not offer, is usage (exit 2):
-`pot (work): --backend lxc: pot has no backend lxc (its backends: bubblewrap, container, seatbelt)`, and
+`pot (work): --backend lxc: pot has no backend lxc (its backends: bubblewrap, container, msb, seatbelt)`, and
 `pot (work): --backend container: this root does not offer the container backend (it offers bubblewrap); a root
 offers it with pot.lib.mkRoot's container = { engine = "podman"; } (programs.pot.container)`. A context's or the
 root's backend that the root does not offer fails the root's evaluation (mkRoot's `defaultBackend`). A container
@@ -1184,6 +1186,19 @@ pot (work): the container backend (podman, the root's default) proves nothing he
 not found. No run starts under it, and pot never runs one unsandboxed: --backend bubblewrap chooses another of this
 root's backends, pot host CMD runs unsandboxed; pot doctor shows each backend.
 ```
+
+The [msb backend](msb.md) (unreleased; x86_64 Linux) runs each run in a microVM of its own, offered by mkRoot's
+`msb = { }` (`programs.pot.msb`) and named by a context's `backend = "msb"`; not offered: `…; a root offers it with
+pot.lib.mkRoot's msb = { } (programs.pot.msb)`. It runs dispatch clones only. An in-place run under it is usage,
+refused before any clone or run folder exists: `pot (work): the msb backend runs dispatch clones only: pot dispatch
+CMD, or pot --clone CMD` (exit 2). Its probe runs for every run, never from a cache, as KVM's and msb's state can
+change under one build; when it proves nothing (KVM can't be opened, the pinned msb is not there), the run stops
+as the container's does: `pot (vm): the msb backend (context vm (backend = "msb")) proves nothing here: /dev/kvm:
+…. No run starts under it, …`. In this release it is offline and carries out no binding: a context with network
+reach, a credential, MCP, state mounts or `read`/`write` items is refused by the backend's prepare
+([msb.md](msb.md)). The run's commits come back as git bundles, which the host validates and stages as it stages a
+bubblewrap clone's (`core/msblook.py`); what the run left uncommitted stays on the VM's disk and is discarded with
+it: the exit line and `pot runs ID` say `N uncommitted (discarded with the VM)`, not `they stay in the clone`.
 
 `pot explain` says why under its `backend` row (`chosen by the root's default · engine podman`, `chosen by
 --backend bubblewrap`, `chosen by context ci (backend = "container")`, `chosen by its caller's backend (a sibling
@@ -1215,6 +1230,13 @@ bubblewrap proves `closure-store`, `own-netns`, `own-pidns`, `no-tiocsti`, `prot
 `in-place`, `same-path-clone`, `private-proxy` and `root-files`, `resource-limits` for a run in the resource
 scope. It lacks `separate-kernel` and `nest`. Every run gets `--disable-userns`. An `inspect` run lacks
 `closure-store`.
+
+The msb backend proves `separate-kernel` (KVM and the pinned guest kernel; each run checks that the guest's boot and
+kernel are not the host's before the command starts), `own-netns`, `own-pidns`, `no-tiocsti`, `local-listen` and
+`same-path-clone`, and `closure-store` where its probe lists it ([msb.md](msb.md)). It lacks `in-place` (clones
+only), `protected-as-mounts` (protected paths are still read-only bind mounts in the guest, made by the guest's root,
+which the run's user can't undo), `private-proxy` (it has no proxy: offline), `root-files`, `resource-limits` (the
+VM has its own `cpus`, `memory`, `disk` and `maxDuration` instead) and `nest`.
 
 Seatbelt (macOS) proves `closure-store`, `no-tiocsti`, `in-place` and `private-proxy`. It lacks `own-netns`,
 `own-pidns`, `protected-as-mounts`, `local-listen`, `same-path-clone`, `nest`, `resource-limits`, `root-files` and
@@ -1792,7 +1814,8 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
   with `next       start it again`; a stopped dispatch's next adds its clone: `next       pot grant flexion-assistant ·
   its clone is kept until 2026-12-02: pot review ID --discard`), `ended      DATE · exit S · DURATION`, or
   `ended      unknown: pot ended without an exit (killed or crashed)`; `clone` (the base, commits, unsigned, size,
-  `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files), for a `pot host` run `commits    N on HEAD
+  `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files: `N uncommitted (they stay in the clone)`, or
+for an msb run `(discarded with the VM)`), for a `pot host` run `commits    N on HEAD
   · M fetched · pot runs ID --json` (and `note       fetched commits not told apart (no reflog for REF)`), a `note`
   row for each submodule whose own submodules were not cloned, `attention`, and `next` (for review,
   `pot review ID · pot review ID --fetch`, or after a failed staging with nothing staged `pot review ID · pot review ID --discard (the staging fetch failed: nothing to fetch)`; for stopped, the fix):
@@ -1859,7 +1882,8 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   `container (podman): the engine works; proves …; lacks …`, or, marked, `! backend  container (podman): podman:
   can't run …: not found; no run starts under it`. Only a backend the root selects (its `defaultBackend`, or a
   context's `backend`) is marked, so makes doctor exit 1; another is a note, `… no run starts under it (only
-  --backend container selects it)`.
+  --backend container selects it)`. The msb backend's row is `msb: KVM and msb work; proves …; lacks …`, or its probe's
+  error, `msb: /dev/kvm: …; no run starts under it`, marked the same way.
   bubblewrap's row is the probe (`… cannot create a user namespace here, so no run starts (pot host CMD runs unsandboxed)`
   when it fails; when `PATH` has no `true` for it to run, `! backend  bubblewrap: its probe runs true, and PATH has
   none (PATH=…); user namespaces were not tested`). A run that meets the same probe failure stops (exit 1):

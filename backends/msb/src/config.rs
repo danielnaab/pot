@@ -57,6 +57,9 @@ pub struct Config {
 /// one there.
 pub const NOT_FROM_PATH: &str = "(pot-msb never runs an msb it finds on PATH)";
 
+/// The same for bubblewrap, which confines every msb process.
+pub const BWRAP_NOT_FROM_PATH: &str = "(pot-msb never runs a bubblewrap it finds on PATH)";
+
 /// The limits, parsed, with the defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -165,13 +168,23 @@ fn what(key: &str) -> &'static str {
     }
 }
 
+fn not_from_path(name: &str) -> &'static str {
+    if name == "bwrap" {
+        BWRAP_NOT_FROM_PATH
+    } else {
+        NOT_FROM_PATH
+    }
+}
+
 fn program<'a>(p: Option<&'a str>, name: &str) -> Result<&'a str, String> {
     match p {
         None => Err(format!(
-            "the backend's --config names no {name} program: give its absolute path {NOT_FROM_PATH}"
+            "the backend's --config names no {name} program: give its absolute path {}",
+            not_from_path(name)
         )),
         Some(p) if !p.starts_with('/') => Err(format!(
-            "the backend's --config names {name} {p:?}: give its absolute path {NOT_FROM_PATH}"
+            "the backend's --config names {name} {p:?}: give its absolute path {}",
+            not_from_path(name)
         )),
         Some(p) if !Path::new(p).is_file() => Err(format!("{name}: can't run {p}: not found")),
         Some(p) => Ok(p),
@@ -310,6 +323,19 @@ mod tests {
             c.msb().unwrap_err(),
             "the backend's --config names msb \"msb\": give its absolute path (pot-msb never runs an msb it finds on PATH)"
         );
-        assert!(Config::default().msb().unwrap_err().contains("names no msb program"));
+        assert!(
+            Config::default()
+                .msb()
+                .unwrap_err()
+                .contains("names no msb program")
+        );
+        let b = Config {
+            bwrap: Some("bwrap".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            b.bwrap().unwrap_err(),
+            "the backend's --config names bwrap \"bwrap\": give its absolute path (pot-msb never runs a bubblewrap it finds on PATH)"
+        );
     }
 }

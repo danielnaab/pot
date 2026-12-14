@@ -92,7 +92,17 @@ impl Confine {
         s(&mut v, &["--ro-bind", &self.cacert, &self.cacert]);
         s(
             &mut v,
-            &["--dev", "/dev", "--dev-bind", &self.kvm, "/dev/kvm", "--proc", "/proc", "--tmpfs", "/tmp"],
+            &[
+                "--dev",
+                "/dev",
+                "--dev-bind",
+                &self.kvm,
+                "/dev/kvm",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+            ],
         );
         if let Some(h) = home {
             s(&mut v, &["--bind", &h.to_string_lossy(), HOME]);
@@ -128,7 +138,10 @@ impl Confine {
 /// A store path's top (`/nix/store/NAME`), the only thing the guest's store shares.
 pub fn store_top(p: &str) -> Option<&str> {
     let rest = p.strip_prefix("/nix/store/")?;
-    let name = rest.split('/').next().filter(|n| !n.is_empty() && *n != "." && *n != "..")?;
+    let name = rest
+        .split('/')
+        .next()
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")?;
     Some(&p[.."/nix/store/".len() + name.len()])
 }
 
@@ -150,9 +163,16 @@ mod tests {
     /// `create`'s and `start`'s bubblewrap.
     #[test]
     fn every_msb_runs_confined() {
-        let a = c().argv(Some(Path::new("/r/msb/home")), &Shape::Exec { tty: false }, &["ls".into()]);
+        let a = c().argv(
+            Some(Path::new("/r/msb/home")),
+            &Shape::Exec { tty: false },
+            &["ls".into()],
+        );
         let j = a.join(" ");
-        assert!(j.starts_with("/b/bwrap --unshare-user --unshare-ipc --unshare-uts --unshare-net"), "{j}");
+        assert!(
+            j.starts_with("/b/bwrap --unshare-user --unshare-ipc --unshare-uts --unshare-net"),
+            "{j}"
+        );
         for want in [
             "--disable-userns",
             "--clearenv",
@@ -166,7 +186,10 @@ mod tests {
         }
         assert!(!j.contains("/etc"), "{j}");
         let t = c().argv(None, &Shape::Exec { tty: true }, &[]).join(" ");
-        assert!(!t.contains("--new-session") && t.contains("--die-with-parent"), "{t}");
+        assert!(
+            !t.contains("--new-session") && t.contains("--die-with-parent"),
+            "{t}"
+        );
         let b = c()
             .argv(
                 None,
@@ -174,7 +197,10 @@ mod tests {
                 &["create".into()],
             )
             .join(" ");
-        assert!(b.contains("--perms 0755 --dir /pot-store --ro-bind /nix/store/x-bash /pot-store/x-bash"), "{b}");
+        assert!(
+            b.contains("--perms 0755 --dir /pot-store --ro-bind /nix/store/x-bash /pot-store/x-bash"),
+            "{b}"
+        );
         assert!(!b.contains("--die-with-parent"), "{b}");
     }
 

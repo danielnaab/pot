@@ -72,6 +72,7 @@ enum Verb {
 }
 
 /// The command's status as a shell, bwrap's `run` and pot record it: its exit code, or 128 + the signal.
+#[must_use]
 pub fn exit_code(s: std::process::ExitStatus) -> u8 {
     use std::os::unix::process::ExitStatusExt as _;
     match (s.code(), s.signal()) {
@@ -82,6 +83,10 @@ pub fn exit_code(s: std::process::ExitStatus) -> u8 {
 }
 
 /// A new private folder (0700) in the temporary directory, which did not exist: never one another user placed.
+///
+/// # Errors
+///
+/// The folder's path and the error, when it can't be made.
 pub fn private_dir(what: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt as _;
     let nanos = std::time::SystemTime::now()
@@ -169,7 +174,7 @@ impl Lock {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .custom_flags(capped::nofollow())
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let start = Instant::now();
@@ -250,7 +255,8 @@ fn make_plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refu
     };
     let base = lines(&cfg.base_closure, "base").map_err(refuse)?;
     let guest = lines(&cfg.guest_closure, "guest").map_err(refuse)?;
-    let abs = fs::canonicalize(rundir).map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
+    let abs = fs::canonicalize(rundir)
+        .map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
     let limits = cfg.limits().map_err(refuse)?;
     let plan = plan::plan(&plan::Inputs {
         policy: &p,
@@ -261,7 +267,12 @@ fn make_plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refu
         rundir: &abs.to_string_lossy(),
         limits,
     })
-    .map_err(|gaps| refuse(format!("the msb backend does not carry out yet: {}", gaps.join("; "))))?;
+    .map_err(|gaps| {
+        refuse(format!(
+            "the msb backend does not carry out yet: {}",
+            gaps.join("; ")
+        ))
+    })?;
     Ok((p, l, plan))
 }
 
@@ -412,7 +423,10 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
         print!("{}", print_plan(&plan, &c, cfg, &image_ref));
         return Ok(());
     }
-    let image = cfg.image.clone().ok_or_else(|| refuse("the backend's --config names no image".into()))?;
+    let image = cfg
+        .image
+        .clone()
+        .ok_or_else(|| refuse("the backend's --config names no image".into()))?;
     if !Path::new(&image).is_file() {
         return Err(refuse(format!("the guest's image {image} is not a file")));
     }
@@ -423,11 +437,17 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
         )));
     }
     if rustix::process::geteuid().as_raw() != l.uid {
-        return Err(refuse(format!("launch.json's uid {} is not this process's", l.uid)));
+        return Err(refuse(format!(
+            "launch.json's uid {} is not this process's",
+            l.uid
+        )));
     }
     let f = Files::new(rundir);
     if !is_real_dir(Path::new(&plan.clone)) {
-        return Err(refuse(format!("the clone {} is not a folder (a link, or missing)", plan.clone)));
+        return Err(refuse(format!(
+            "the clone {} is not a folder (a link, or missing)",
+            plan.clone
+        )));
     }
     if f.has("created") || is_real_dir(&f.at("home")) {
         return Err(refuse(
@@ -477,7 +497,9 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
         .filter_map(|n| n.as_str().map(String::from))
         .collect();
     if p.children.values().any(|c| c.how.as_deref() == Some("sibling")) {
-        notes.push("the msb backend starts no siblings yet: a sibling's command fails in this run (exit 126)".into());
+        notes.push(
+            "the msb backend starts no siblings yet: a sibling's command fails in this run (exit 126)".into(),
+        );
     }
     if !notes.is_empty() {
         // a backend built apart adds only notes to launch.json (launch.json/1)
@@ -497,6 +519,7 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
 
 /// `prepare --print`: the msb commands, each confined, and the guest's scripts. Nothing is read of the host but the
 /// config's closure files; the clone's pins are pins.py's, at prepare.
+#[allow(clippy::too_many_lines)] // every step of the run, in its order, as the run takes it
 fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String {
     let mut out = String::from(
         "# the msb backend's commands for this run (pot explain --backend-command); NAME is pot-RUN and 8 random hex digits\n",
@@ -523,7 +546,13 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         plan.store.len()
     );
     let image = cfg.image.clone().unwrap_or_default();
-    let _ = writeln!(out, "msb load -i {} -t {}   # {}", confine::IMAGE, quote(image_ref), quote(&image));
+    let _ = writeln!(
+        out,
+        "msb load -i {} -t {}   # {}",
+        confine::IMAGE,
+        quote(image_ref),
+        quote(&image)
+    );
     let _ = writeln!(out, "msb {}", words(&create_args(plan, "NAME", image_ref)));
     let shell = &plan.shell;
     let p = &plan.tools_path;
@@ -541,7 +570,7 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     let ug = format!("{}:{}", plan.uid, plan.gid);
     let exec = |user: &str, script: &str, args: &[String]| {
         format!(
-            "msb exec --no-tty -u {user} NAME -- {} -c \"${script}\" pot-msb {}",
+            "msb exec --stream -u {user} NAME -- {} -c \"${script}\" pot-msb {}",
             quote(shell),
             words(args)
         )
@@ -559,7 +588,11 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         paths.env.clone(),
     ];
     setup.push(plan.workspace.clone());
-    let _ = writeln!(out, "{}   # the host checks its kernel and boot id", exec("0:0", "SETUP", &setup));
+    let _ = writeln!(
+        out,
+        "{}   # the host checks its kernel and boot id",
+        exec("0:0", "SETUP", &setup)
+    );
     let _ = writeln!(
         out,
         "{} < policy.json",
@@ -578,7 +611,7 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     );
     let _ = writeln!(
         out,
-        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system -cf - . | msb exec --no-tty -u {ug} NAME -- {} -C {} -xf -",
+        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system -cf - . | msb exec --stream -u {ug} NAME -- {} -C {} -xf -",
         quote(&paths.tar),
         quote(&plan.clone),
         quote(&paths.tar),
@@ -593,7 +626,16 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     let _ = writeln!(
         out,
         "{} < (the clone's pins: pins.py clone, at prepare; then {} fixed files in the home)",
-        exec("0:0", "PINS", &[p.clone(), plan.uid.to_string(), plan.gid.to_string(), plan.home.clone()]),
+        exec(
+            "0:0",
+            "PINS",
+            &[
+                p.clone(),
+                plan.uid.to_string(),
+                plan.gid.to_string(),
+                plan.home.clone()
+            ]
+        ),
         plan.pins.len()
     );
     let _ = writeln!(
@@ -607,7 +649,7 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     entry.extend(plan.last_hop(&paths.env));
     let _ = writeln!(
         out,
-        "msb exec [-t, when stdin is a terminal, else --no-tty] -u {ug} NAME -- {} -c \"$ENTRY\" pot-msb {}",
+        "msb exec [-t, when stdin is a terminal, else --stream] -u {ug} NAME -- {} -c \"$ENTRY\" pot-msb {}",
         quote(shell),
         words(&entry)
     );
@@ -616,12 +658,24 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         "{}   # 10 with SIGTERM, SIGHUP or past maxDuration",
         exec(&ug, "KILL", &[p.clone(), "2".into()])
     );
-    let _ = writeln!(out, "{} > msb/look/status.txt", exec(&ug, "STATUS", &[p.clone(), plan.workspace.clone()]));
-    let _ = writeln!(out, "{} > msb/look/gits.z", exec(&ug, "GITS", &[p.clone(), plan.workspace.clone()]));
+    let _ = writeln!(
+        out,
+        "{} > msb/look/status.txt",
+        exec(&ug, "STATUS", &[p.clone(), plan.workspace.clone()])
+    );
+    let _ = writeln!(
+        out,
+        "{} > msb/look/gits.z",
+        exec(&ug, "GITS", &[p.clone(), plan.workspace.clone()])
+    );
     let _ = writeln!(
         out,
         "{} > msb/look/top.bundle",
-        exec(&ug, "BUNDLE", &[p.clone(), format!("{}/.git", plan.workspace), plan.base.clone()])
+        exec(
+            &ug,
+            "BUNDLE",
+            &[p.clone(), format!("{}/.git", plan.workspace), plan.base.clone()]
+        )
     );
     for s in &plan.scions {
         let _ = writeln!(
@@ -630,12 +684,20 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
             exec(
                 &ug,
                 "BUNDLE",
-                &[p.clone(), format!("{}/.git/modules/{}", plan.workspace, s.name), s.commit.clone()]
+                &[
+                    p.clone(),
+                    format!("{}/.git/modules/{}", plan.workspace, s.name),
+                    s.commit.clone()
+                ]
             ),
             s.key
         );
     }
-    let _ = writeln!(out, "msb stop NAME; msb rm -f NAME   # rm once every item is collected");
+    let _ = writeln!(
+        out,
+        "msb stop NAME; msb rm -f NAME; msb rm -f --label pot-run={}   # rm once every item is collected",
+        plan.run
+    );
     out.push_str("# the guest's scripts\n");
     for (name, s) in guest::ALL {
         let var = name.split(' ').next().unwrap_or_default().to_uppercase();
@@ -656,6 +718,10 @@ struct Vm {
     shell: String,
 }
 
+/// `msb exec` without a terminal: pipes, streamed both ways (msb 0.8.5's `--no-tty` holds the output back until the
+/// command ends, so a run's output, a bundle's cap and a SIGTERM's collect would all wait for it).
+const PIPES: &str = "--stream";
+
 /// How long the steps around the command may take: msb's own commands, the scripts, and each collected item (stage's
 /// timeout, bwrap.py's).
 const MSB_WAIT: Duration = Duration::from_secs(120);
@@ -665,22 +731,29 @@ const SMALL: u64 = 1 << 20;
 
 impl Vm {
     fn command(&self, shape: &Shape, args: &[String]) -> Command {
-        let argv = self.confine.argv(Some(&self.home), shape, args);
-        let mut c = Command::new(&argv[0]);
-        c.args(&argv[1..]).env_clear();
+        let full = self.confine.argv(Some(&self.home), shape, args);
+        let mut c = Command::new(&full[0]);
+        c.args(&full[1..]).env_clear();
         c
     }
 
     /// `msb ARGS` (shape SHAPE), its output in memory; `Err` with msb's word when it fails.
     fn msb(&self, shape: &Shape, args: &[String]) -> Result<String, String> {
         let mut out = Vec::new();
-        match capped::run(&mut self.command(shape, args), Input::Null, Sink::Memory(&mut out), SMALL, MSB_WAIT) {
+        match capped::run(
+            &mut self.command(shape, args),
+            Input::Null,
+            Sink::Memory(&mut out),
+            SMALL,
+            MSB_WAIT,
+        ) {
             Outcome::Done { code: 0, .. } => Ok(String::from_utf8_lossy(&out).into_owned()),
             o => Err(o.why()),
         }
     }
 
     /// One of the guest's scripts as USER (`UID:GID`), through `msb exec`: stdout into SINK.
+    #[allow(clippy::too_many_arguments)] // capped::run's five, plus who runs which script
     fn script(
         &self,
         user: &str,
@@ -691,11 +764,28 @@ impl Vm {
         cap: u64,
         wait: Duration,
     ) -> Outcome {
-        let mut a: Vec<String> = ["exec", "--no-tty", "-u", user, &self.name, "--", &self.shell, "-c", script, "pot-msb"]
-            .map(String::from)
-            .to_vec();
+        let mut a: Vec<String> = [
+            "exec",
+            PIPES,
+            "-u",
+            user,
+            &self.name,
+            "--",
+            &self.shell,
+            "-c",
+            script,
+            "pot-msb",
+        ]
+        .map(String::from)
+        .to_vec();
         a.extend(args.iter().cloned());
-        capped::run(&mut self.command(&Shape::Exec { tty: false }, &a), stdin, sink, cap, wait)
+        capped::run(
+            &mut self.command(&Shape::Exec { tty: false }, &a),
+            stdin,
+            sink,
+            cap,
+            wait,
+        )
     }
 
     fn user(&self) -> String {
@@ -703,10 +793,25 @@ impl Vm {
     }
 
     /// A script that must succeed; its stdout.
-    fn must(&self, root: bool, what: &str, script: &str, args: &[String], stdin: Input) -> Result<String, String> {
+    fn must(
+        &self,
+        root: bool,
+        what: &str,
+        script: &str,
+        args: &[String],
+        stdin: Input,
+    ) -> Result<String, String> {
         let user = if root { "0:0".to_string() } else { self.user() };
         let mut out = Vec::new();
-        match self.script(&user, script, args, stdin, Sink::Memory(&mut out), SMALL, MSB_WAIT) {
+        match self.script(
+            &user,
+            script,
+            args,
+            stdin,
+            Sink::Memory(&mut out),
+            SMALL,
+            MSB_WAIT,
+        ) {
             Outcome::Done { code: 0, .. } => Ok(String::from_utf8_lossy(&out).into_owned()),
             o => Err(format!("{what} in the VM failed: {}", o.why())),
         }
@@ -720,11 +825,24 @@ impl Vm {
         }
     }
 
-    /// Remove it (and anything else of this run's label), then wait for its machine.
+    /// Remove it, then anything else of this run's label in its msb home (lead decision 2: a VM of the run's whose
+    /// name was lost), then wait for its machine. A name msb does not have, or a label nothing carries, is done.
     fn remove(&self) -> Result<(), String> {
         match self.msb(&Shape::Plain, &["rm".into(), "-f".into(), self.name.clone()]) {
             Err(e) if !lifecycle::not_found(&e) => return Err(format!("msb rm: {e}")),
             _ => {}
+        }
+        if let Some(run) = lifecycle::run_of(&self.name) {
+            self.msb(
+                &Shape::Plain,
+                &[
+                    "rm".into(),
+                    "-f".into(),
+                    "--label".into(),
+                    format!("pot-run={run}"),
+                ],
+            )
+            .map_err(|e| format!("msb rm --label: {e}"))?;
         }
         self.wait_machine()
     }
@@ -771,12 +889,16 @@ impl Vm {
             wait,
         ) {
             Outcome::Done { code: 0, .. } => Ok(()),
-            o => Err(format!("stopping the run's processes in the VM failed: {}", o.why())),
+            o => Err(format!(
+                "stopping the run's processes in the VM failed: {}",
+                o.why()
+            )),
         }
     }
 
     /// The collect (design §3): the guest's facts, the clone's status, its git folders and a bundle per git directory,
     /// each its own exec, capped; `msb/look/collect.json`, and `collected` when every item came back.
+    #[allow(clippy::many_single_char_names)] // c, p, t, o, f: the collect, plan, tools' PATH, outcome, files
     fn collect(&self, f: &Files) -> Result<Collect, String> {
         let look = f.dir.join("look");
         remove_tree(&look).map_err(|e| format!("{}: {e}", look.display()))?;
@@ -787,7 +909,13 @@ impl Vm {
         };
         let p = &self.plan;
         let t = p.tools_path.clone();
-        if let Ok(out) = self.must(false, "reading the guest's facts", guest::FACTS, std::slice::from_ref(&t), Input::Null) {
+        if let Ok(out) = self.must(
+            false,
+            "reading the guest's facts",
+            guest::FACTS,
+            std::slice::from_ref(&t),
+            Input::Null,
+        ) {
             let mut it = out.lines();
             c.kernel = it.next().map(String::from);
             let host = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
@@ -795,7 +923,15 @@ impl Vm {
         }
         let user = self.user();
         let mut item = |name: &str, script: &str, args: Vec<String>, cap: u64| -> u64 {
-            let o = self.script(&user, script, &args, Input::Null, Sink::File(&f.look(name)), cap, ITEM_WAIT);
+            let o = self.script(
+                &user,
+                script,
+                &args,
+                Input::Null,
+                Sink::File(&f.look(name)),
+                cap,
+                ITEM_WAIT,
+            );
             let (said, bytes) = match &o {
                 Outcome::Done { code: 0, bytes, .. } => ("ok".to_string(), *bytes),
                 Outcome::Done { code: 3, .. } if name.ends_with(".bundle") => {
@@ -811,8 +947,18 @@ impl Vm {
             c.items.insert(name.to_string(), said);
             bytes
         };
-        item("status.txt", guest::STATUS, vec![t.clone(), p.workspace.clone()], 4 << 20);
-        item("gits.z", guest::GITS, vec![t.clone(), p.workspace.clone()], 1 << 20);
+        item(
+            "status.txt",
+            guest::STATUS,
+            vec![t.clone(), p.workspace.clone()],
+            4 << 20,
+        );
+        item(
+            "gits.z",
+            guest::GITS,
+            vec![t.clone(), p.workspace.clone()],
+            1 << 20,
+        );
         let mut left = p.limits.bundle_max;
         left -= item(
             "top.bundle",
@@ -823,8 +969,13 @@ impl Vm {
         .min(left);
         for s in &p.scions {
             let gd = format!("{}/.git/modules/{}", p.workspace, s.name);
-            left -= item(&format!("scion-{}.bundle", s.key), guest::BUNDLE, vec![t.clone(), gd, s.commit.clone()], left)
-                .min(left);
+            left -= item(
+                &format!("scion-{}.bundle", s.key),
+                guest::BUNDLE,
+                vec![t.clone(), gd, s.commit.clone()],
+                left,
+            )
+            .min(left);
         }
         write_collect(f, &c)?;
         Ok(c)
@@ -867,7 +1018,9 @@ fn machines(msb: &str, name: &str) -> Vec<i32> {
 }
 
 fn vm_for(cfg: &Config, f: &Files, plan: Plan) -> Result<Vm, String> {
-    let name = f.name().ok_or("msb/name is missing or not a name pot-msb made (run prepare first)")?;
+    let name = f
+        .name()
+        .ok_or("msb/name is missing or not a name pot-msb made (run prepare first)")?;
     Ok(Vm {
         confine: Confine::new(cfg)?,
         home: fs::canonicalize(&f.dir)
@@ -894,10 +1047,14 @@ struct Reached {
 /// removes the VM (the command never started).
 #[allow(clippy::too_many_lines)] // the run's steps before the command, in order
 fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
     let p = &vm.plan;
     let paths = paths(cfg)?;
     let image = cfg.image.clone().ok_or("the backend's --config names no image")?;
-    let image_ref = cfg.image_ref.clone().ok_or("the backend's --config names no imageRef")?;
+    let image_ref = cfg
+        .image_ref
+        .clone()
+        .ok_or("the backend's --config names no imageRef")?;
     let argv: Vec<String> = read_own(&f.at("create.argv"))
         .map_err(|e| format!("{e} (run prepare first)"))?
         .strip_suffix(&[0])
@@ -911,7 +1068,6 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     {
         return Err("msb/create.argv was not prepared for this VM and image: run prepare again".into());
     }
-    use std::os::unix::fs::DirBuilderExt as _;
     let stopped = || stop.load(Ordering::Relaxed);
     fs::DirBuilder::new()
         .mode(0o700)
@@ -919,7 +1075,13 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         .map_err(|e| format!("{}: {e}", vm.home.display()))?;
     vm.msb(
         &Shape::Load(image),
-        &["load".into(), "-i".into(), confine::IMAGE.into(), "-t".into(), image_ref],
+        &[
+            "load".into(),
+            "-i".into(),
+            confine::IMAGE.into(),
+            "-t".into(),
+            image_ref,
+        ],
     )
     .map_err(|e| format!("msb load: {e}"))?;
     if stopped() {
@@ -927,7 +1089,8 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     }
     f.mark("created")?;
     reached.created = true;
-    vm.msb(&Shape::Boot(p.store.clone()), &argv).map_err(|e| format!("msb create: {e}"))?;
+    vm.msb(&Shape::Boot(p.store.clone()), &argv)
+        .map_err(|e| format!("msb create: {e}"))?;
     // the guest's own kernel, before anything of the run's enters it
     let mut setup = vec![
         p.tools_path.clone(),
@@ -977,7 +1140,17 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     // the seed: pot's clone, as tar, into the guest at the workspace's path, the user's
     let tar = paths.tar.clone();
     let mut host_tar = Command::new(&tar)
-        .args(["-C", &p.clone, "--numeric-owner", "--no-xattrs", "--no-acls", "--one-file-system", "-cf", "-", "."])
+        .args([
+            "-C",
+            &p.clone,
+            "--numeric-owner",
+            "--no-xattrs",
+            "--no-acls",
+            "--one-file-system",
+            "-cf",
+            "-",
+            ".",
+        ])
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -989,8 +1162,20 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     let into = capped::run(
         &mut vm.command(
             &Shape::Exec { tty: false },
-            &["exec", "--no-tty", "-u", &vm.user(), &vm.name, "--", &tar, "-C", &p.workspace, "-xf", "-"]
-                .map(String::from),
+            &[
+                "exec",
+                PIPES,
+                "-u",
+                &vm.user(),
+                &vm.name,
+                "--",
+                &tar,
+                "-C",
+                &p.workspace,
+                "-xf",
+                "-",
+            ]
+            .map(String::from),
         ),
         Input::Pipe(pipe.into()),
         Sink::Memory(&mut out),
@@ -1009,7 +1194,13 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     if !matches!(into, Outcome::Done { code: 0, .. }) {
         return Err(format!("the seed into the VM failed: {}", into.why()));
     }
-    let head = vm.must(false, "reading the clone's HEAD", guest::HEAD, &[p.tools_path.clone(), p.workspace.clone()], Input::Null)?;
+    let head = vm.must(
+        false,
+        "reading the clone's HEAD",
+        guest::HEAD,
+        &[p.tools_path.clone(), p.workspace.clone()],
+        Input::Null,
+    )?;
     if head.trim() != p.base {
         return Err(format!(
             "the clone in the VM is at {}, not the clone's base {}: nothing runs",
@@ -1024,11 +1215,22 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         true,
         "making the clone's pins",
         guest::PINS,
-        &[p.tools_path.clone(), p.uid.to_string(), p.gid.to_string(), p.home.clone()],
+        &[
+            p.tools_path.clone(),
+            p.uid.to_string(),
+            p.gid.to_string(),
+            p.home.clone(),
+        ],
         Input::Bytes(guest::pin_records(&p.pins)),
     )?;
     let recs = guest::env_records(&p.records(|n| std::env::var_os(n)));
-    vm.must(false, "placing the run's variables", guest::ENV, std::slice::from_ref(&p.tools_path), Input::Bytes(recs))?;
+    vm.must(
+        false,
+        "placing the run's variables",
+        guest::ENV,
+        std::slice::from_ref(&p.tools_path),
+        Input::Bytes(recs),
+    )?;
     Ok(())
 }
 
@@ -1039,8 +1241,15 @@ fn command(cfg: &Config, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> R
     let p = &vm.plan;
     let env = cfg.env.clone().ok_or("the backend's --config has no env")?;
     let tty = std::io::stdin().is_terminal();
-    let mut a: Vec<String> = vec!["exec".into(), if tty { "-t".into() } else { "--no-tty".into() }];
-    a.extend(["-u".into(), vm.user(), vm.name.clone(), "--".into(), p.shell.clone(), "-c".into()]);
+    let mut a: Vec<String> = vec!["exec".into(), if tty { "-t".into() } else { PIPES.into() }];
+    a.extend([
+        "-u".into(),
+        vm.user(),
+        vm.name.clone(),
+        "--".into(),
+        p.shell.clone(),
+        "-c".into(),
+    ]);
     a.extend([guest::ENTRY.to_string(), "pot-msb".into(), guest::ENV_FILE.into()]);
     let names = p.names();
     a.push(names.len().to_string());
@@ -1094,7 +1303,8 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         signal_hook::flag::register(sig, Arc::clone(flag))
             .map_err(|err| refuse(format!("can't handle signal {sig}: {err}")))?;
     }
-    let abs = fs::canonicalize(rundir).map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
+    let abs = fs::canonicalize(rundir)
+        .map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
     let f = Files::new(&abs);
     if !is_real_dir(&f.dir) {
         return Err(refuse(format!("{}: no msb/ (run prepare first)", abs.display())));
@@ -1156,7 +1366,12 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
     if let Some(why) = reached.stopped {
         eprintln!(
             "{}",
-            visible(&refuse(format!("the run was stopped by {why}: its commits were collected")).to_string())
+            visible(
+                &refuse(format!(
+                    "the run was stopped by {why}: its commits were collected"
+                ))
+                .to_string()
+            )
         );
     }
     let code = match (booted, code) {
@@ -1205,7 +1420,10 @@ fn recover(cfg: &Config, f: &Files) -> Result<(), String> {
         Some("running") => {}
         Some(_) => {
             // stopped or crashed: started again with its disk, under the same confinement as its create
-            if let Err(e) = vm.msb(&Shape::Boot(vm.plan.store.clone()), &["start".into(), vm.name.clone()]) {
+            if let Err(e) = vm.msb(
+                &Shape::Boot(vm.plan.store.clone()),
+                &["start".into(), vm.name.clone()],
+            ) {
                 return gone(e);
             }
         }
@@ -1260,7 +1478,8 @@ fn after(cfg: &Config, rundir: &Path) -> Result<(), Refusal> {
 fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> {
     let ctx = context_of(rundir);
     let refuse = |m: String| Refusal::new(&ctx, m);
-    let abs = fs::canonicalize(rundir).map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
+    let abs = fs::canonicalize(rundir)
+        .map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
     let f = Files::new(&abs);
     if f.dir.symlink_metadata().is_err() {
         return Ok(());
@@ -1273,7 +1492,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
     let collected = is_own_file(&f.look("collected"));
     let started = f.has("started");
     let home = f.at("home");
-    let mut home_free = !home.symlink_metadata().is_ok();
+    let mut home_free = home.symlink_metadata().is_err();
     if is_real_dir(&home) {
         let plan = f.plan().unwrap_or_else(|_| empty_plan());
         match cfg.map_err(Clone::clone).and_then(|c| vm_for(c, &f, plan)) {
@@ -1323,16 +1542,20 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
                     kept.push(format!("{}: {e}", b.display()));
                 }
             } else {
+                // msblook stages at `after` only; pot review --fetch reads the staging, never a bundle
                 kept.push(format!(
-                    "kept {}: the run's commits, not yet staged (pot review --fetch stages them)",
-                    b.display()
+                    "kept {}: the run's commits, which after could not stage (pot review {} --discard removes them)",
+                    b.display(),
+                    lifecycle::run_of(&f.name().unwrap_or_default()).unwrap_or("RUN")
                 ));
             }
         }
     }
-    let mut placed = vec!["create.argv", "plan.json", "started"];
+    // `started` goes with the VM only: kept beside a kept disk, it keeps a second cleanup from removing that disk as
+    // a VM whose command never ran
+    let mut placed = vec!["create.argv", "plan.json"];
     if home_free {
-        placed.extend(["created", "name"]);
+        placed.extend(["started", "created", "name"]);
     }
     for n in placed {
         if let Err(e) = remove_tree(&f.at(n)) {

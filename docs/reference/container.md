@@ -801,7 +801,8 @@ write runs only.
 
 ## Sources
 
-- [backends/container/src/](../../backends/container/src/): `policy.rs` (reading policy.json/1), `probe.rs`,
+- [backends/common/src/policy.rs](../../backends/common/src/policy.rs) (reading policy.json/1, shared with the
+  [msb backend](msb.md)); [backends/container/src/](../../backends/container/src/): `policy.rs` (this backend's name), `probe.rs`,
   `render.rs` (the flags, the relays' binds, shims and commands), `bindings.rs` (the credential and mcp bindings),
   `lifecycle.rs` (run's and cleanup's commands, the helpers cleanup knows, the after event), `main.rs` (the verbs,
   the helpers `run` starts)

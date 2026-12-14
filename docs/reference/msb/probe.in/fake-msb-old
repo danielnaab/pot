@@ -1,0 +1,6 @@
+#!/bin/sh
+# A stand-in for an msb that is not the pinned one: `msb --version` says 0.8.4.
+case "$*" in
+  --version) echo "msb 0.8.4" ;;
+  *) echo "fake-msb-old: $*" >&2; exit 1 ;;
+esac

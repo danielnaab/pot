@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 
 /// Run-chosen text, safe for a terminal: controls as \xNN, the bidi and zero-width format characters as \uNNNN
 /// (pot.py's and bwrap.py's `visible`, for the characters a message can hold).
+#[must_use]
 pub fn visible(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {

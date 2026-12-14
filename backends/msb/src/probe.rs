@@ -49,7 +49,10 @@ pub fn kvm_gap(path: &str) -> Option<String> {
     }
     match std::fs::OpenOptions::new().read(true).write(true).open(path) {
         Ok(_) => None,
-        Err(e) => Some(format!("{path}: can't open it read-write ({}): {need}", plain(&e))),
+        Err(e) => Some(format!(
+            "{path}: can't open it read-write ({}): {need}",
+            plain(&e)
+        )),
     }
 }
 
@@ -93,7 +96,11 @@ fn quiet(argv: &[String]) -> Result<String, String> {
     let out = out.map_err(|e| format!("can't run {}: {e}", argv[0]))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
-        return Err(why.lines().find(|l| !l.trim().is_empty()).unwrap_or("no message").to_string());
+        return Err(why
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("no message")
+            .to_string());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -105,6 +112,8 @@ pub fn probe(cfg: &Config) -> Result<Vec<&'static str>, String> {
     }
     let msb = cfg.msb()?;
     let bwrap = cfg.bwrap()?;
+    // the VM's limits, as prepare reads them: a bad one is this host's gap now, not every run's
+    cfg.limits()?;
     let want = cfg
         .msb_version
         .as_deref()
@@ -140,6 +149,27 @@ pub fn probe(cfg: &Config) -> Result<Vec<&'static str>, String> {
 mod tests {
     use super::*;
 
+    /// A limit the config gets wrong is said by probe, before anything runs.
+    #[test]
+    fn probe_reads_the_limits() {
+        let me = std::env::current_exe().unwrap().display().to_string();
+        let c = Config {
+            msb: Some(me.clone()),
+            bwrap: Some(me),
+            memory: Some("4Q".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            probe(&c).unwrap_err(),
+            Config {
+                memory: Some("4Q".into()),
+                ..Config::default()
+            }
+            .limits()
+            .unwrap_err()
+        );
+    }
+
     #[test]
     fn the_version_must_be_the_pinned_one() {
         assert_eq!(version_gap("0.8.5", "msb 0.8.5\n"), None);
@@ -168,7 +198,11 @@ mod tests {
             format!("{p}: No such file or directory: the msb backend needs KVM (the kvm group)")
         );
         // /dev/null: a character device, but not KVM's
-        assert!(kvm_gap("/dev/null").unwrap().starts_with("/dev/null is not KVM's device"));
+        assert!(
+            kvm_gap("/dev/null")
+                .unwrap()
+                .starts_with("/dev/null is not KVM's device")
+        );
     }
 
     #[test]

@@ -11,6 +11,10 @@ pub fn at(path: &Path) -> impl Fn(std::io::Error) -> std::io::Error + '_ {
 
 /// Write PATH afresh: whatever is there is removed first (a file pot left read-only, or a link someone planted),
 /// then a new file is created exclusively, which never follows a link (audit F9).
+///
+/// # Errors
+///
+/// The I/O error, naming PATH.
 pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
@@ -36,6 +40,10 @@ pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
 }
 
 /// A folder of the run's: created, or kept when it is a real folder; a link there is refused.
+///
+/// # Errors
+///
+/// The I/O error, naming PATH.
 pub fn dir_new(path: &Path) -> std::io::Result<()> {
     match path.symlink_metadata() {
         Ok(m) if m.is_dir() => Ok(()),
@@ -49,6 +57,10 @@ pub fn dir_new(path: &Path) -> std::io::Result<()> {
 }
 
 /// A file of the run's, read only when it is a regular file: never through a link planted in the run folder.
+///
+/// # Errors
+///
+/// The I/O error, naming PATH.
 pub fn read_own(path: &Path) -> std::io::Result<Vec<u8>> {
     let m = path.symlink_metadata().map_err(at(path))?;
     if !m.file_type().is_file() {
@@ -62,6 +74,10 @@ pub fn read_own(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// Remove PATH: a folder with what is in it, or a file or link (never followed). Missing is done.
+///
+/// # Errors
+///
+/// The I/O error of the removal.
 pub fn remove_tree(path: &Path) -> std::io::Result<()> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -72,11 +88,13 @@ pub fn remove_tree(path: &Path) -> std::io::Result<()> {
 }
 
 /// PATH is a real folder (not a link to one).
+#[must_use]
 pub fn is_real_dir(p: &Path) -> bool {
     p.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
 /// PATH is a regular file (not a link to one).
+#[must_use]
 pub fn is_own_file(p: &Path) -> bool {
     p.symlink_metadata().is_ok_and(|m| m.file_type().is_file())
 }
@@ -108,7 +126,7 @@ mod tests {
         remove_tree(&d).unwrap();
     }
 
-    /// read_own refuses a link; remove_tree removes a link, never what it names; dir_new refuses a link.
+    /// `read_own` refuses a link; `remove_tree` removes a link, never what it names; `dir_new` refuses a link.
     #[test]
     fn links_are_never_followed() {
         let d = dir("links");

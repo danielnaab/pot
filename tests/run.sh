@@ -2344,6 +2344,14 @@ EOF
   local r7 && r7=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
   ran "dispatch: --fetch of a run with two branches" dl review "$r7" --fetch
   expect "its next steps name the run's base branch" holds "  take it: git merge pot-$r7/main"
+  # a top commit that records the scion's new commit: the top fetch does not ask the scion's upstream for it
+  # shellcheck disable=SC2016
+  ran "dispatch: a top commit recording a scion commit" dl dispatch bash -c 'git -C scions/sbd commit -q --allow-empty -m s8
+    git add scions/sbd && git commit -qm t8'
+  local r8 && r8=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
+  ran "dispatch: and its --fetch" dl review "$r8" --fetch
+  expect "the scion's commit, into the scion's repository" test "$(git_ -C scions/sbd log -1 --format=%s "refs/remotes/pot-$r8/detached")" = s8
+  expect "and the top's, recording it" test "$(git_ log -1 --format=%s "refs/remotes/pot-$r8/main")" = t8
   # the repo kit label: a commit to a file the repo kit protects (AGENTS.md) is host-run, not a repo-kit change
   # shellcheck disable=SC2016
   ran "dispatch: a commit changing AGENTS.md" d_ dispatch bash -c 'b=$(echo changed | git hash-object -w --stdin)
@@ -3553,8 +3561,12 @@ EOF
   m_() { POT_QUIET=1 ml "$@"; }
   local st=$work/mstate/runs
 
-  ran "msb: pot doctor" m_ doctor
+  # exit 1 is allowed: the caller's own ~/.config/pot/launcher names another pot (its row is marked, not msb's)
+  # shellcheck disable=SC2317
+  doctor_() { m_ doctor; [ $? -le 1 ]; }
+  ran "msb: pot doctor" doctor_
   expect "lists the msb backend, working" holds "msb: KVM and msb work; proves"
+  refuse "its msb row is not marked" holds "! msb:"
   refused "msb: pot work under it" m_ --backend msb true
   expect "is refused: clones only" holds "pot (work): the msb backend runs dispatch clones only: pot dispatch CMD, or pot --clone CMD"
   expect "with exit 2" test "$(exit_of m_ --backend msb true)" = 2
