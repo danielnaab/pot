@@ -143,6 +143,10 @@ impl Files {
     fn at(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+    /// The host helpers' folder, `RUNDIR/msb/vsock`.
+    fn vsock(&self) -> PathBuf {
+        self.rundir.join(vsock::FOLDER)
+    }
     fn look(&self, name: &str) -> PathBuf {
         self.dir.join("look").join(name)
     }
@@ -180,6 +184,16 @@ impl Files {
             Err(e) => Err(e.to_string()),
         }
     }
+}
+
+/// The host helpers' folder (`RUNDIR/msb/vsock`) made, 0700: it must not be there (a link included).
+fn vsock_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(pot_backend::files::at(path))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(pot_backend::files::at(path))
 }
 
 /// The run's lock (`msb/run.lock`, flock): `run` holds it for its whole life, `after` and `cleanup` wait for it.
@@ -523,6 +537,12 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
             let _ = fs::remove_file(f.at(stale));
         }
         remove_tree(&f.dir.join("look"))?;
+        // the host helpers' folder, which the VM's routes name: made afresh and empty (whatever was there removed,
+        // a link never followed), 0700; none without a route
+        remove_tree(&f.vsock())?;
+        if !plan.routes.is_empty() {
+            vsock_dir(&f.vsock())?;
+        }
         let name = lifecycle::vm_name(&plan.run, random4().map_err(std::io::Error::other)?);
         write_new(&f.at("name"), format!("{name}\n").as_bytes(), 0o600)?;
         let mut argv = Vec::new();
@@ -1272,6 +1292,12 @@ struct Reached {
     stopped: Option<&'static str>,
 }
 
+/// The host helpers' folder as `create` and `start` bind it ([`Shape::Boot`]'s vsock): `RUNDIR/msb/vsock`, with any
+/// route.
+fn vsock_of(f: &Files, p: &Plan) -> Option<String> {
+    (!p.routes.is_empty()).then(|| f.vsock().to_string_lossy().into_owned())
+}
+
 /// Boot the VM and make it the run's: steps 1-7 of design §2. Every early return is a refusal; the teardown stops and
 /// removes the VM (the command never started).
 #[allow(clippy::too_many_lines)] // the run's steps before the command, in order
@@ -1318,11 +1344,10 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     }
     f.mark("created")?;
     reached.created = true;
-    // WP3: vsock Some(RUNDIR/msb/vsock) once run makes the folder and starts the helpers
     vm.msb(
         &Shape::Boot {
             store: p.store_shape(),
-            vsock: None,
+            vsock: vsock_of(f, p),
         },
         &argv,
     )
@@ -1376,7 +1401,8 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         Input::Bytes(guest::policy_records(&policy, explain.as_deref(), why.as_deref())),
     )?;
     // the seed: pot's clone, as tar, into the guest at the workspace's path, the user's; its git configs with no URL
-    // (round 2, finding 6: a remote's URL can carry a credential, and the guest is offline)
+    // (round 2, finding 6: a remote's URL can carry a credential), but with git.fetch the clone's remote and submodule
+    // URLs, which pot's clone holds credential-free (lead decision 1)
     let tar = paths.tar.clone();
     let configs = private_dir("seed")?;
     let made = seed_configs(&paths.git, p, &configs);
@@ -1465,6 +1491,28 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         ],
         Input::Bytes(guest::pin_records(&p.pins)),
     )?;
+    // the guest's relays, as root, before anything of the user's runs: each route's guest end listening
+    if !p.relay_args.is_empty() {
+        let mut out = Vec::new();
+        match vm.script(
+            "0:0",
+            guest::RELAYS,
+            &p.relay_args,
+            Input::Null,
+            Sink::Memory(&mut out),
+            SMALL,
+            MSB_WAIT,
+        ) {
+            Outcome::Done { code: 0, .. } => {}
+            Outcome::Done { code: 2, .. } => return Err("the guest's relays did not start".into()),
+            o => {
+                return Err(format!(
+                    "starting the guest's relays in the VM failed: {}",
+                    o.why()
+                ));
+            }
+        }
+    }
     let recs = guest::env_records(&p.records(|n| std::env::var_os(n)));
     vm.must(
         false,
@@ -1639,6 +1687,124 @@ fn command(cfg: &Config, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> R
     Ok(exit_code(status))
 }
 
+/// The host helpers `run` starts before the VM boots (design §5), each in `RUNDIR/msb/vsock`: pot's proxy, its broker,
+/// the nix relay. Dropped after the command and its user's processes ended (and on every early return), it clears
+/// the caller's pane first (status.relay, once the command started), then stops each (SIGTERM, SIGKILL after 2 s),
+/// then any helper of the run's left in the folder (a relay daemon still serving a connection), then removes their
+/// sockets and the nix relay's script, never through a link. A `run` killed with SIGKILL leaves the proxy and the
+/// broker to stop themselves (orphaned), the nix relay to its `--pdeathsig`, and the rest to `after` and `cleanup`.
+struct HostHelpers {
+    procs: Vec<std::process::Child>,
+    files: Vec<PathBuf>,
+    /// workmux's `set-window-status clear` and the pane, set once the command started.
+    clear: Option<Vec<String>>,
+    /// `RUNDIR/msb/vsock` and the run folder, with any route; None: nothing was started.
+    dirs: Option<(PathBuf, PathBuf)>,
+    exes: pot_backend::helpers::HelperExes,
+}
+
+impl Drop for HostHelpers {
+    fn drop(&mut self) {
+        if let Some(c) = self.clear.as_ref().filter(|c| c.len() == 4) {
+            let mut cmd = Command::new(&c[0]);
+            cmd.args(&c[1..3]).env_clear();
+            for k in pot_backend::helpers::PROXY_KEEP {
+                if let Some(v) = std::env::var_os(k) {
+                    cmd.env(k, v);
+                }
+            }
+            let _ = cmd
+                .env("TMUX_PANE", &c[3])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        for c in &self.procs {
+            if let Some(pid) = i32::try_from(c.id())
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+        }
+        for c in &mut self.procs {
+            pot_backend::helpers::stop_process(c);
+        }
+        if let Some((cwd, rundir)) = &self.dirs {
+            for m in pot_backend::helpers::stop_helpers(cwd, rundir, &self.exes) {
+                eprintln!("{}", visible(&format!("pot: {m}")));
+            }
+        }
+        for f in &self.files {
+            if f.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                let _ = fs::remove_file(f);
+            }
+        }
+    }
+}
+
+/// Start the host helpers PLAN names in F's `msb/vsock` (which prepare made: a real folder), as the container does:
+/// the proxy (its log `RUNDIR/proxy.log`), then the broker and the nix relay (their log `RUNDIR/bindings.log`, the
+/// script `nix-relay` written 0500, the broker's key files' `~` the caller's HOME), each socket waited for up to 5 s.
+/// With no route, nothing. An error is a refusal before any VM exists; what did start is stopped (the guard's drop).
+fn start_host_helpers(cfg: &Config, f: &Files, plan: &Plan) -> Result<HostHelpers, String> {
+    use pot_backend::helpers as h;
+    let mut g = HostHelpers {
+        procs: vec![],
+        files: vec![],
+        clear: None,
+        dirs: None,
+        exes: h::HelperExes::default(),
+    };
+    if plan.routes.is_empty() {
+        return Ok(g);
+    }
+    let cwd = f.vsock();
+    if !is_real_dir(&cwd) {
+        return Err(format!(
+            "{} is not a folder (a link, or missing): run prepare again",
+            cwd.display()
+        ));
+    }
+    g.exes = h::HelperExes::new(cfg.python.as_deref(), cfg.socat.as_deref(), &f.rundir);
+    g.dirs = Some((cwd.clone(), f.rundir.clone()));
+    let hp = &plan.helpers;
+    if let Some(proxy) = &hp.proxy {
+        g.files.push(cwd.join("proxy.sock"));
+        g.procs
+            .push(h::start_proxy(&cwd, &f.rundir.join("proxy.log"), proxy)?);
+    }
+    let nix = match (&hp.nix_relay, &hp.nix_script) {
+        (Some(r), Some(s)) => Some((r.as_slice(), s.as_str())),
+        (None, _) => None,
+        (Some(_), None) => return Err("the plan's nix relay has no script: run prepare again".into()),
+    };
+    h::start_bindings(
+        &cwd,
+        &f.rundir.join("bindings.log"),
+        hp.broker.as_deref(),
+        nix,
+        &mut g.procs,
+        &mut g.files,
+    )?;
+    Ok(g)
+}
+
+/// The processes whose working folder is DIR: what `cleanup` names when a helper outlived
+/// `stop_helpers` (one whose program it could not tell, say). /proc entries it can't read are not counted.
+fn live_in(dir: &Path) -> Vec<String> {
+    let me = std::process::id().to_string();
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()) && *pid != me)
+        .filter(|pid| fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == dir))
+        .collect()
+}
+
 /// Run the command `prepare` planned in a VM of its own; return its status once its commits are collected and the VM
 /// stopped (and removed, when the collect took everything).
 fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
@@ -1669,6 +1835,8 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         ));
     }
     let vm = vm_for(cfg, &f, plan, true).map_err(refuse)?;
+    // the host helpers, before the VM boots: a helper that does not start is a refusal, and no VM is made
+    let mut helpers = start_host_helpers(cfg, &f, &vm.plan).map_err(refuse)?;
     let mut reached = Reached::default();
     let booted = boot(cfg, &f, &vm, &stop, &mut reached);
     let mut code = None;
@@ -1678,18 +1846,23 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
             problems.push(e);
         } else {
             reached.started = true;
+            helpers.clear.clone_from(&vm.plan.helpers.clear);
             match command(cfg, &vm, &stop, &mut reached) {
                 Ok(c) => code = Some(c),
                 Err(e) => problems.push(e),
             }
         }
     }
-    // the teardown, on every path: nothing of the user's runs on, the commits come out, the VM stops
+    // the teardown, on every path: nothing of the user's runs on, the host helpers stop (the collect needs no
+    // route), the commits come out, the VM stops
     let mut collected = false;
     if reached.started {
         if let Err(e) = vm.kill_user(2) {
             problems.push(e);
         }
+    }
+    drop(helpers);
+    if reached.started {
         match vm.collect(&f, None) {
             Ok(c) => collected = c.complete(),
             Err(e) => problems.push(format!("the collect: {e}")),
@@ -1784,14 +1957,26 @@ fn recover(cfg: &Config, f: &Files) -> Result<(), Again> {
         }
         Some("running") => {}
         Some(_) => {
-            // stopped or crashed: started again with its disk, in the run's namespace, as its create was
-            if let Err(e) = vm.msb(
-                &Shape::Boot {
-                    store: vm.plan.store_shape(),
-                    vsock: None,
-                },
-                &["start".into(), vm.name.clone()],
-            ) {
+            // stopped or crashed: started again with its disk, in the run's namespace, as its create was: its routes
+            // name the helpers' folder, made again (empty) when it went; no helper listens, so each connection is
+            // reset
+            let started = if vm.plan.routes.is_empty() || is_real_dir(&f.vsock()) {
+                Ok(())
+            } else {
+                remove_tree(&f.vsock())
+                    .and_then(|()| vsock_dir(&f.vsock()))
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(e) = started.and_then(|()| {
+                vm.msb(
+                    &Shape::Boot {
+                        store: vm.plan.store_shape(),
+                        vsock: vsock_of(f, &vm.plan),
+                    },
+                    &["start".into(), vm.name.clone()],
+                )
+                .map(drop)
+            }) {
                 let _ = vm.stop();
                 let why = format!("unreachable: msb start: {e}");
                 write_collect(f, &Collect::lost(&why, &files, prev.as_ref(), have)).map_err(Again::Never)?;
@@ -1839,6 +2024,14 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
             }
             Err(e) => return Err(Refusal::new(&p.context, e.text())),
         };
+        // a killed run's host helpers, first: no helper serves a recovery (its VM's connections are reset)
+        if is_real_dir(&f.vsock()) {
+            let exes =
+                pot_backend::helpers::HelperExes::new(cfg.python.as_deref(), cfg.socat.as_deref(), &abs);
+            for m in pot_backend::helpers::stop_helpers(&f.vsock(), &abs, &exes) {
+                eprintln!("{}", visible(&refuse(m).to_string()));
+            }
+        }
         let again = lifecycle::needs_recovery(
             f.has("created") && f.has("started"),
             is_real_dir(&f.at("home")),
@@ -1872,7 +2065,14 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         .clone()
         .ok_or_else(|| refuse(format!("the backend's --config names no {}", probe::CLONE_TOOLS)))?;
     let looked = look(cfg, &msblook, None, &abs).map_err(refuse)?;
-    let ev = lifecycle::after_event(&l, looked).map_err(refuse)?;
+    // what pot's proxy refused, from its log: a regular file only, never through a link; none, nothing refused
+    let log = abs.join("proxy.log");
+    let log = match read_own(&log) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(_) if log.symlink_metadata().is_err() => String::new(),
+        Err(e) => return Err(refuse(e.to_string())),
+    };
+    let ev = lifecycle::after_event(&l, looked, &log).map_err(refuse)?;
     let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{ev}\n").as_bytes());
     Ok(0)
 }
@@ -1880,10 +2080,11 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
 // ---------------------------------------------------------------------------------------------------------------
 // cleanup
 
-/// Idempotent, never through a link: the VM stopped, removed once its commits are out (or nothing ever ran, or
-/// DISCARD), its disk with it; the bundles once staged (or DISCARD); prepare's files. Each removal it can't or may not
-/// make is named. Exit 0 only when no machine of the VM runs and none of its state is left (stopped and removed, or
-/// never there): pot may then delete `msb/` (review round 3, finding 1). 75 when `run` still holds the run; 1 with a
+/// Idempotent, never through a link: the run's host helpers stopped and their sockets removed first; the VM stopped,
+/// removed once its commits are out (or nothing ever ran, or DISCARD), its disk with it, and the helpers' folder; the
+/// bundles once staged (or DISCARD); prepare's files. `proxy.log`, `bindings.log` and `denials` stay. Each removal it
+/// can't or may not make is named. Exit 0 only when no helper of the run's and no machine of the VM runs and none of
+/// its state is left (stopped and removed, or never there): pot may then delete `msb/` (review round 3, finding 1). 75 when `run` still holds the run; 1 with a
 /// line for everything else, the VM, its holder and record, the disk and the plan left as they are.
 #[allow(clippy::too_many_lines)] // what cleanup removes, in order, each kept one named
 fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Result<u8, Refusal> {
@@ -1908,6 +2109,37 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
         Err(e) => return Err(refuse(e.text())),
     };
     let mut kept: Vec<String> = vec![];
+    // the host helpers first (a killed run's): each that won't stop named; then their sockets and the nix relay's
+    // script, never through a link
+    let vs = f.vsock();
+    let mut helpers_gone = true;
+    if is_real_dir(&vs) {
+        let exes = pot_backend::helpers::HelperExes::new(
+            cfg.ok().and_then(|c| c.python.as_deref()),
+            cfg.ok().and_then(|c| c.socat.as_deref()),
+            &abs,
+        );
+        let failed = pot_backend::helpers::stop_helpers(&vs, &abs, &exes);
+        helpers_gone = failed.is_empty();
+        kept.extend(failed);
+        let left = live_in(&vs);
+        if !left.is_empty() {
+            helpers_gone = false;
+            kept.push(format!(
+                "kept {}: a process still runs there (pid {})",
+                vs.display(),
+                left.join(" ")
+            ));
+        }
+        for n in lifecycle::HELPER_FILES {
+            let file = vs.join(n);
+            if file.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                if let Err(e) = fs::remove_file(&file) {
+                    kept.push(format!("{}: {e}", file.display()));
+                }
+            }
+        }
+    }
     let collected = is_own_file(&f.look("collected"));
     let started = f.has("started");
     let home = f.at("home");
@@ -1949,7 +2181,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     // the holder goes with the VM (a vm_for's ended with its Vm; this is one a killed run left, or one whose VM could
     // not be named) only once its namespace provably holds nothing but the holder: whatever else runs there, named or
     // not, or a namespace that can't be read, keeps it and its record, for `after` (round 4, finding 1)
-    let mut placed = vec!["create.argv"];
+    let mut holder_ended = false;
     let holder_free = match f.holder_record() {
         Ok(None) => true,
         Err(e) => {
@@ -1960,7 +2192,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
             // its record goes only once it has exited (round 5, finding 2)
             Ok(o) if o.is_empty() => match holder::kill(&h) {
                 Ok(()) => {
-                    placed.push("holder");
+                    holder_ended = true;
                     true
                 }
                 Err(e) => {
@@ -2015,11 +2247,8 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     }
     // `started` and the plan go with the VM only: kept beside a kept disk, `started` keeps a second cleanup from
     // removing that disk as a VM whose command never ran, and `after` recovers from the plan (msblook reads its
-    // bundleMax)
-    if vm_gone {
-        placed.extend(["plan.json", "started", "created", "name"]);
-    }
-    for n in placed {
+    // bundleMax); the helpers' folder with them, once no helper is left in it
+    for n in lifecycle::cleanup_removals(holder_ended, vm_gone, helpers_gone) {
         if let Err(e) = remove_tree(&f.at(n)) {
             kept.push(format!("{}: {e}", f.at(n).display()));
         }
@@ -2233,6 +2462,40 @@ mod tests {
         assert!(top.contains("[submodule \"a/b\"]\n\tactive = true"), "{top}");
         assert!(sub.contains("worktree = ../../../../a/b"), "{sub}");
         assert_eq!(fs::read_to_string(out.join("README")).unwrap(), "kept\n");
+        remove_tree(&d).unwrap();
+    }
+
+    /// Lead decision 1: with git.fetch the seed keeps the clone's `remote.*.url` and `submodule.*.url` (pot's clone
+    /// holds them credential-free) and still drops `pushurl` and `url.*.insteadOf`.
+    #[test]
+    fn the_seed_keeps_the_fetch_urls_with_git_fetch() {
+        let Some(git) = on_path("git") else {
+            eprintln!("skipped: no git on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-seed-urls-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        let clone = d.join("clone");
+        fs::create_dir_all(clone.join(".git")).unwrap();
+        fs::write(
+            clone.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/r.git\n\tpushurl = ssh://git@push.invalid/r\n\
+             [submodule \"a\"]\n\turl = https://example.invalid/a.git\n[url \"https://mirror.invalid/\"]\n\tinsteadOf = gh:\n",
+        )
+        .unwrap();
+        let mut p = empty_plan();
+        p.clone = clone.display().to_string();
+        p.keep_urls = true;
+        let configs = d.join("configs");
+        fs::create_dir(&configs).unwrap();
+        assert_eq!(seed_configs(&git, &p, &configs).unwrap(), ["./.git/config"]);
+        let top = fs::read_to_string(configs.join(".git/config")).unwrap();
+        assert!(top.contains("url = https://example.invalid/r.git"), "{top}");
+        assert!(top.contains("url = https://example.invalid/a.git"), "{top}");
+        assert!(
+            !top.contains("push.invalid") && !top.contains("mirror.invalid"),
+            "{top}"
+        );
         remove_tree(&d).unwrap();
     }
 

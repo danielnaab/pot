@@ -116,12 +116,18 @@ pub fn may_remove_bundles(staged: bool) -> bool {
     staged
 }
 
-/// The `after` event for a clone: bwrap's, with the host's look (core's msblook.py) giving the clone's fields. No
-/// network, so no denials; nothing sealed in a clone.
-pub fn after_event(l: &Launch, looked: serde_json::Value) -> Result<serde_json::Value, String> {
+/// The `after` event for a clone: bwrap's, with the host's look (core's msblook.py) giving the clone's fields, and
+/// what pot's proxy refused (`denials`, `loopback`) from its log, `proxy_log` (`RUNDIR/proxy.log`; empty when the run
+/// had no network or no log); nothing sealed in a clone.
+pub fn after_event(
+    l: &Launch,
+    looked: serde_json::Value,
+    proxy_log: &str,
+) -> Result<serde_json::Value, String> {
+    let (denials, loopback) = pot_backend::helpers::proxy_refusals(proxy_log);
     let mut ev = serde_json::json!({ "ev": "after", "by": "host", "commits": [], "unsigned": 0, "touches_host_run": [],
-        "repo_kit_change": [], "root_repo_change": false, "new_git_metadata": [], "denials": [],
-        "loopback": [], "agent_config": [], "signs": l.host_signs, "sealed_left": [] });
+        "repo_kit_change": [], "root_repo_change": false, "new_git_metadata": [], "denials": denials,
+        "loopback": loopback, "agent_config": [], "signs": l.host_signs, "sealed_left": [] });
     let serde_json::Value::Object(m) = looked else {
         return Err("the host's look printed no event".into());
     };
@@ -161,6 +167,34 @@ pub fn submodule_of_url(key: &str) -> Option<&str> {
     key.strip_prefix("submodule.")?
         .strip_suffix(".url")
         .filter(|n| !n.is_empty())
+}
+
+/// What the host helpers leave in `RUNDIR/msb/vsock` ([`crate::vsock::FOLDER`]): their sockets and the nix relay's
+/// script. `cleanup` removes each (never through a link), whatever the VM's state.
+pub const HELPER_FILES: &[&str] = &[
+    "proxy.sock",
+    "relay.sock",
+    "git.sock",
+    "nix.sock",
+    pot_backend::helpers::NIX_SCRIPT,
+];
+
+/// What `cleanup` removes of `msb/` beside the VM's disk and the bundles, in order: `create.argv` always; the holder's
+/// record once the holder ended (`holder_ended`); the plan, the marks, the name and the sockets' folder only once the VM
+/// is gone for certain (`vm_gone`) and no helper of the run's is left (`helpers_gone`): `after` recovers from the plan, and
+/// a recovered VM's routes still name the folder. `proxy.log`, `bindings.log` and `denials` (in the run folder) stay.
+pub fn cleanup_removals(holder_ended: bool, vm_gone: bool, helpers_gone: bool) -> Vec<&'static str> {
+    let mut v = vec!["create.argv"];
+    if holder_ended {
+        v.push("holder");
+    }
+    if vm_gone {
+        v.extend(["plan.json", "started", "created", "name"]);
+        if helpers_gone {
+            v.push("vsock");
+        }
+    }
+    v
 }
 
 /// `msb` says this, exit 1, of a name it does not have: a stop or a removal of it is done.
@@ -331,23 +365,68 @@ mod tests {
         assert!(!l.complete());
     }
 
-    /// Only the clone fields of the look reach the event, over bwrap's defaults.
+    /// Only the clone fields of the look reach the event, over bwrap's defaults; the denials and loopback are the
+    /// proxy log's (a forged `denials` in the look never reaches it).
     #[test]
     fn the_after_event_takes_only_the_clones_fields() {
         let l: Launch = serde_json::from_value(serde_json::json!({ "argv": ["x"], "cwd": "/", "home": "/h",
             "user": "u", "group": "g", "uid": 1, "gid": 1, "hostSigns": true }))
         .unwrap();
-        let ev = after_event(
-            &l,
-            serde_json::json!({ "commits": ["abc"], "uncommitted": 2, "ev": "forged", "denials": ["x"] }),
-        )
-        .unwrap();
+        let looked =
+            serde_json::json!({ "commits": ["abc"], "uncommitted": 2, "ev": "forged", "denials": ["x"] });
+        let ev = after_event(&l, looked.clone(), "").unwrap();
         assert_eq!(ev["ev"], "after");
         assert_eq!(ev["commits"], serde_json::json!(["abc"]));
         assert_eq!(ev["uncommitted"], 2);
         assert_eq!(ev["denials"], serde_json::json!([]));
+        assert_eq!(ev["loopback"], serde_json::json!([]));
         assert_eq!(ev["signs"], true);
-        assert!(after_event(&l, serde_json::json!([])).is_err());
+        assert!(after_event(&l, serde_json::json!([]), "").is_err());
+        let log = "ALLOW example.com:443\nDENY evil.example:443\nDENY evil.example:443\nDENY (malformed)\n\
+                   LOOPBACK localhost:8080 127.0.0.1\nLOOPBACK odd\n";
+        let ev = after_event(&l, looked, log).unwrap();
+        assert_eq!(
+            ev["denials"],
+            serde_json::json!([{ "host": "(malformed)", "count": 1 }, { "host": "evil.example:443", "count": 2 }])
+        );
+        assert_eq!(
+            ev["loopback"],
+            serde_json::json!([{ "host": "localhost:8080", "address": "127.0.0.1", "count": 1 }])
+        );
+    }
+
+    /// What cleanup removes of msb/: the plan and the sockets' folder only with the VM gone, the folder only with no
+    /// helper left; the helpers' logs and denials are never in it.
+    #[test]
+    fn cleanups_removals() {
+        assert_eq!(cleanup_removals(false, false, true), ["create.argv"]);
+        assert_eq!(cleanup_removals(true, false, true), ["create.argv", "holder"]);
+        assert_eq!(
+            cleanup_removals(true, true, true),
+            [
+                "create.argv",
+                "holder",
+                "plan.json",
+                "started",
+                "created",
+                "name",
+                "vsock"
+            ]
+        );
+        assert_eq!(
+            cleanup_removals(false, true, false),
+            ["create.argv", "plan.json", "started", "created", "name"]
+        );
+        for v in [cleanup_removals(true, true, true), HELPER_FILES.to_vec()] {
+            for kept in ["proxy.log", "bindings.log", "denials", "home", "look"] {
+                assert!(!v.contains(&kept), "{kept}");
+            }
+        }
+        // every socket the routes name, and the nix relay's script
+        for p in crate::vsock::PORTS {
+            assert!(HELPER_FILES.contains(&p.sock), "{}", p.sock);
+        }
+        assert!(HELPER_FILES.contains(&"nix-relay"));
     }
 
     #[test]

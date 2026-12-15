@@ -495,118 +495,62 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     })
 }
 
-/// The host helpers' argv (design §5). WP1 STUB: these mirror the container's builders (`render.rs`'s `proxy_argv`,
-/// `broker_argv`, the nix relay's) until `pot_backend::helpers` holds them; replace each with the shared one then.
-/// The broker gets the opt-in limits (lead decision 2: `--max-status 4`, `--max-fetches 8`); the nix relay runs under
-/// setpriv's `--pdeathsig` with at most 8 connections at once.
-#[allow(clippy::too_many_lines, clippy::many_single_char_names)] // the container's three builders; p, l, t, v, w: its names
+/// The host helpers' argv (design §5), by the shared builders (`pot_backend::helpers`, the container's): the broker
+/// with the opt-in limits (lead decision 2: `--max-status 4`, `--max-fetches 8`); the nix relay under setpriv's
+/// `--pdeathsig` with at most 8 connections at once.
+#[allow(clippy::many_single_char_names)] // p, l, t, w: the container's names
 fn helpers(i: &Inputs, net: bool, allow: &[&str]) -> Helpers {
+    use pot_backend::helpers as h;
     let (p, l, t) = (i.policy, i.launch, i.net);
     let has = |c: &str| p.bindings.iter().any(|b| b.capability == c);
     let denials = format!("{}/denials", i.rundir.trim_end_matches('/'));
     let python = t.python.clone().unwrap_or_default();
+    let allow: Vec<String> = allow.iter().map(|a| (*a).to_string()).collect();
     let proxy = net.then(|| {
-        let mut v: Vec<String> = [
-            python.as_str(),
-            "-I",
-            "-S",
+        h::proxy_argv(
+            &python,
             t.proxy.as_deref().unwrap_or_default(),
-            "proxy.sock",
-            "--denials",
-            &denials,
-            "--context",
             &p.context,
-        ]
-        .map(String::from)
-        .to_vec();
-        if let (Some(tmux), Some(pane)) = (&l.host_tools.tmux, &l.pane) {
-            v.extend(["--tmux".to_string(), tmux.clone(), "--pane".into(), pane.clone()]);
-        }
-        v.extend([
-            "--fix".to_string(),
-            l.net_fix
-                .clone()
-                .unwrap_or_else(|| "the repo kit's requests.network".into()),
-        ]);
-        if l.sibling_of.as_ref().is_some_and(|s| !s.is_null()) {
-            v.extend(["--sibling".to_string(), "1".into()]);
-        }
-        v.extend(allow.iter().map(|a| (*a).to_string()));
-        v
+            l,
+            &denials,
+            &allow,
+        )
     });
     let broker = (has("status.relay") || has("git.fetch")).then(|| {
-        let mut v: Vec<String> = [
-            python.as_str(),
-            "-I",
-            "-S",
+        h::broker_argv(
+            &python,
             t.broker.as_deref().unwrap_or_default(),
-            "--context",
-            &p.context,
-            "--denials",
+            p,
+            l,
             &denials,
-        ]
-        .map(String::from)
-        .to_vec();
-        if has("status.relay") {
-            v.extend(["--status".to_string(), "relay.sock".into(), "--workmux".into()]);
-            match &l.host_tools.workmux {
-                Some(w) => {
-                    v.push(w.clone());
-                    if let Some(pane) = &l.pane {
-                        v.extend(["--pane".to_string(), pane.clone()]);
-                    }
-                }
-                None => v.push("/bin/false".into()),
-            }
-            v.extend(["--max-status".to_string(), "4".into()]);
-        }
-        if has("git.fetch") {
-            v.extend(["--git".to_string(), "git.sock".into(), "--ssh".into()]);
-            v.push(l.host_tools.ssh.clone().unwrap_or_default());
-            for b in p.bindings.iter().filter(|b| b.capability == "git.fetch") {
-                for r in b.remotes.iter().flatten() {
-                    v.extend(["--remote".to_string(), r.clone()]);
-                }
-                if let Some(f) = b
-                    .key
-                    .as_ref()
-                    .and_then(|k| k.get("file"))
-                    .and_then(|f| f.as_str())
-                    .filter(|f| !f.is_empty())
-                {
-                    // as written: run expands `~` with the caller's HOME (bwrap's expanduser)
-                    v.extend(["--key-file".to_string(), f.to_string()]);
-                }
-            }
-            v.extend(["--max-fetches".to_string(), "8".into()]);
-        }
-        v
+            h::BrokerLimits {
+                max_fetches: Some(8),
+                max_status: Some(4),
+            },
+        )
     });
     let nix = has("nix");
     Helpers {
         proxy,
         broker,
         nix_relay: nix.then(|| {
-            [
+            let mut v: Vec<String> = [
                 t.setpriv.as_deref().unwrap_or_default(),
                 "--pdeathsig",
                 "TERM",
                 "--",
-                t.socat.as_deref().unwrap_or_default(),
-                "-lf",
-                "/dev/null",
-                "UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600,max-children=8",
-                "EXEC:./nix-relay",
             ]
             .map(String::from)
-            .to_vec()
+            .to_vec();
+            v.extend(h::nix_relay_argv(t.socat.as_deref().unwrap_or_default(), Some(8)));
+            v
         }),
-        nix_script: l.host_tools.nix.as_ref().filter(|_| nix).map(|n| {
-            // the container's (verified on Nix 2.34.6, bwrap's): both features, every time
-            format!(
-                "#!/bin/sh\nexec {n} daemon --stdio --force-untrusted --process-ops --extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n"
-            )
-        }),
+        nix_script: l
+            .host_tools
+            .nix
+            .as_ref()
+            .filter(|_| nix)
+            .map(|n| h::nix_script(n)),
         clear: match (&l.host_tools.workmux, &l.pane) {
             (Some(w), Some(pane)) if has("status.relay") => Some(
                 [w.as_str(), "set-window-status", "clear", pane.as_str()]

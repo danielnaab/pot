@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 pub const INNER: &str = "/pot-msb/vsock";
 
 /// The host folder of the run's sockets, relative to the run folder.
-#[allow(dead_code)] // the run side's (WP3)
 pub const FOLDER: &str = "msb/vsock";
 
 /// One port of the table: what the policy must carry for it, its host socket, its guest end.
