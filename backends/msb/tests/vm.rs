@@ -1760,9 +1760,10 @@ echo "proxy=$HTTPS_PROXY"
 }
 
 /// A VM can't reach another run's proxy (design §9 (2)): two runs at once, A with the network, B offline with socat
-/// in its store. In A, a raw vsock connection to CID 2 port 3128 reaches A's proxy (its CONNECT is refused, 403, and
-/// logged); in B the same connection, and one to each of ports 3129-3131, is reset, B's CONNECT never reaches A's
-/// proxy.log, and nothing listens at B's 127.0.0.1:3128. Only A's create names a vsock route.
+/// in its store. In A, the run's user connects to CID 2 port 3128 over `AF_VSOCK` itself and reaches A's proxy (its
+/// CONNECT is refused, 403, and logged), while port 3129, no route of A's, is reset; in B, which has no vsock
+/// device, each of ports 3128-3131 fails (`No such device`), B's CONNECT never reaches A's proxy.log, and nothing
+/// listens at B's 127.0.0.1:3128. Only A's create names a vsock route.
 #[test]
 fn a_vm_cannot_reach_another_runs_proxy() {
     let Some(s) = setup() else { return };
@@ -1774,12 +1775,15 @@ fn a_vm_cannot_reach_another_runs_proxy() {
     };
     let a_script = format!(
         "{curl}/bin/curl -sS -o /dev/null --max-time 20 -w 'allowed=%{{http_code}}\\n' https://example.com/\n\
-         echo \"a=$({} 2>&1 | head -1)\"\necho ready\nsleep 300\n",
+         echo \"a=$({} 2>/dev/null | head -1)\"\n\
+         e=$({socat} -u /dev/null VSOCK-CONNECT:2:3129 2>&1); case $e in *' E connect('*) echo \"why3129=${{e##*): }}\" ;; esac\n\
+         {socat} -u /dev/null VSOCK-CONNECT:2:3128 2>/dev/null; echo \"vsock=$?\"\necho ready\nsleep 300\n",
         connect("a-marker"),
         curl = s.curl
     );
     let b_script = format!(
-        "for p in 3128 3129 3130 3131; do {socat} -u /dev/null VSOCK-CONNECT:2:$p 2>/dev/null; echo \"vsock$p=$?\"; done\n\
+        "for p in 3128 3129 3130 3131; do e=$({socat} -u /dev/null VSOCK-CONNECT:2:$p 2>&1); echo \"vsock$p=$?\"; \
+         case $e in *' E connect('*) echo \"why$p=${{e##*): }}\" ;; esac; done\n\
          {} >/dev/null 2>&1; echo \"marker=$?\"\n\
          (exec 3<>/dev/tcp/127.0.0.1/3128) 2>/dev/null; echo \"lo=$?\"\n",
         connect("b-marker")
@@ -1811,6 +1815,13 @@ fn a_vm_cannot_reach_another_runs_proxy() {
     let rx = stdout_lines(&mut ca);
     let seen = until_line(&rx, "ready");
     assert!(seen.iter().any(|l| l == "allowed=200"), "{seen:?}");
+    // the run's user opens AF_VSOCK (socat's /dev/vsock open, for its local CID, is refused and only warned of):
+    // a route connects, a port that is no route is reset
+    assert!(seen.iter().any(|l| l == "vsock=0"), "{seen:?}");
+    assert!(
+        seen.iter().any(|l| l == "why3129=Connection reset by peer"),
+        "{seen:?}"
+    );
     assert!(
         seen.iter().any(|l| l.starts_with("a=HTTP/1.1 403")),
         "a raw vsock connection did not reach A's proxy: {seen:?}"
@@ -1829,6 +1840,10 @@ fn a_vm_cannot_reach_another_runs_proxy() {
     ] {
         let v = values(&got, k);
         assert!(v.len() == 1 && v[0] != "0", "B reached {k}: {said}");
+    }
+    // an offline VM has no vsock device at all
+    for p in 3128..=3131 {
+        assert!(got.contains(&format!("why{p}=No such device").as_str()), "{said}");
     }
     let log = fs::read_to_string(a.run.join("proxy.log")).unwrap();
     assert!(log.contains("DENY a-marker.example:443"), "{log}");

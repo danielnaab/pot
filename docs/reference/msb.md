@@ -307,8 +307,10 @@ to stop themselves (orphaned) and the nix relay to its `--pdeathsig`; `after` an
 each to `VSOCK-CONNECT:2:PORT`), with stdio on `/dev/null`, so it outlives its `msb exec`. The command's
 `kill -TERM -1` and the entry's `kill -KILL -1` run as the user and can't end them; they last until the VM stops.
 With `status.relay` or `git.fetch`, `/run/pot/bin` holds the shims, `workmux` and `pot-ssh` (`exec PYTHON -I -S SHIM
-workmux|ssh "$@"`), 0555, root's, bound read-only onto itself. Any guest process can open AF_VSOCK to CID 2 itself:
-the sockets' modes are a convenience, and every route is the run's own.
+workmux|ssh "$@"`), 0555, root's, bound read-only onto itself. Any guest process, the run's user included, can open an AF_VSOCK socket to CID 2
+itself and connect to any of the run's routes (only opening `/dev/vsock`, which socat tries for its own CID, is
+refused to the user): the sockets' modes are a convenience, and every route is the run's own. A port that is no
+route is reset; an offline run's VM has no vsock device at all (`No such device`).
 
 **Limits.** The VMM takes at most 256 connections per route at once. Each connection can start host work outside
 the VM's memory limit, so the helpers are capped: the nix relay starts at most 8 daemons at once (socat's
@@ -487,8 +489,9 @@ are part of this backend's attack surface, as the VMM and virtiofs are. So are, 
 VMM's vsock and the host helpers behind it: pot's proxy and broker (python), socat and `nix daemon`, on the host
 outside the VM's limits, reachable by any guest process, guest root included, up to 256 connections per route
 (their caps: [Limits](#the-network-and-the-relays)). They run as the caller, outside msb's bubblewrap, as the
-container backend's do. `private-proxy` holds: a run's routes are its VMM's alone, and another VM's connection to
-CID 2 at the same ports is reset (`tests/vm.rs`, `a_vm_cannot_reach_another_runs_proxy`).
+container backend's do. `private-proxy` holds: a run's routes are its VMM's alone. Another VM reaches none of them: an
+offline VM has no vsock device, and a networked one's connections go to its own run's helpers
+(`tests/vm.rs`, `a_vm_cannot_reach_another_runs_proxy`).
 
 Two sandboxes at once can't reach each other (each VM has a private network of its own). msb follows the caller's
 umask for its files (GHSA-p3pm), so pot-msb runs with umask 077.
