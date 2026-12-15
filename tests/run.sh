@@ -3556,7 +3556,8 @@ EOF
 # msb: the msb backend (a microVM per run, backends/msb), end to end, only with POT_TEST_MSB=1 on x86_64 Linux whose
 # /dev/kvm the caller can open read-write: a root offering it with a clone context (vm), a run that commits in the VM
 # (top and scion) and leaves a file uncommitted, the exit line, the fetch, the files pot wrote validating, a dispatch
-# whose pot is killed recovered by pot runs, pot work under it refused, pot doctor's row, and no VM left.
+# whose pot is killed recovered by pot runs, pot work under it refused, pot doctor's row, and no VM left; with the
+# network (vmnet) and a repo kit asking for example.com and nix, a run through pot's proxy and the nix relay.
 msb_reap() {
   local f n
   for f in "$work"/mstate/runs/*/msb/name; do
@@ -3598,7 +3599,9 @@ sec_msb() {
     common = { inherit pkgs; name = "msb"; grantsFile = "$work/mgrants/grants.json"; stateDir = "$work/mstate";
       msb = { cpus = 1; memory = "1G"; disk = "2G"; }; }; in {
     packages.$sys = {
-      pot = pot.lib.mkRoot (common // { contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; });
+      # vm offline; vmnet with the kits' network and the root's nix binding (a grove-like repo's)
+      pot = pot.lib.mkRoot (common // { contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; };
+        contexts.vmnet = { extends = "dispatch"; backend = "msb"; }; bindings.nix."*" = { via = "daemon-untrusted"; }; });
       # a context under msb that is not a clone: refused when the root builds
       inplace = pot.lib.mkRoot (common // { contexts.vmw = { extends = "work"; backend = "msb"; }; });
     };
@@ -3704,12 +3707,53 @@ EOF
   expect "recovered once its backend's run ended: review, its commit staged" test "$(jq -r '"\(.state) \(.clone.commits)"' <<<"$out")" = "review 1"
   ran "msb: its discard" m_ review "$aid" --discard
 
+  # the network and the nix relay: a grove-like repo whose kit asks for example.com and nix (granted at a terminal),
+  # run under vmnet: the allowed host reached through pot's proxy, nix evaluating through the host's daemon, a host not
+  # asked for refused, named on the exit line and in the run's record; its discard removes msb/
+  local n=$work/mn && mkdir -p "$n" && git_ -C "$n" init -q && cd "$n"
+  cat > flake.nix <<EOF
+{
+  inputs.pot.url = "path:$pot";
+  outputs = { pot, ... }: {
+    packages.$sys.pot-kits = let pkgs = pot.inputs.nixpkgs.legacyPackages.$sys; in pot.lib.pot.kitsFor {
+      inherit pkgs;
+      self = { kit = { requests.network = [ "example.com" ]; requests.capabilities = [ { name = "nix"; } ];
+        packages = [ pkgs.curl ]; }; file = "flake.nix (fixture)"; };
+    };
+  };
+}
+EOF
+  echo "# vmnet" > README.md
+  commit init && quiet nix flake lock && commit lock
+  git_ remote add origin ssh://git@fake.example/mn.git
+  # shellcheck disable=SC2317 # run through ran
+  mtty_() { local a=$1; shift; (sleep 2; printf '%s' "$a") | script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE $*" /dev/null; }
+  ran "msb: grant the repo kit's network and nix" mtty_ $'y\ny\n' "$work/mr/bin/pot" grant mn
+  # shellcheck disable=SC2016 # the run's shell expands them
+  ran "msb: a run with the network and nix (vmnet)" ml vmnet sh -c 'curl -sS -o /dev/null --max-time 20 -w "allowed=%{http_code}\n" https://example.com/
+    echo "eval=$(nix eval --expr 1+1)"
+    curl -sS -o /dev/null --max-time 20 -w "denied=%{http_connect}\n" https://example.org/ 2>/dev/null
+    git -c user.name=t -c user.email=t@e -c commit.gpgsign=false commit -q --allow-empty -m vm-net; echo "proxy=$HTTPS_PROXY"'
+  expect "reaches the allowed host through pot's proxy" has "allowed=200"
+  expect "its proxy is the guest's relay" has "proxy=http://127.0.0.1:3128"
+  expect "nix evaluates through the host's daemon" has "eval=2"
+  expect "a host not asked for is refused" has "denied=403"
+  expect "the exit line names the denial" holds "pot (vmnet): the run tried example.org:443 (not in this run)."
+  local nid && nid=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
+  expect "its proxy logged it" grep -qx "DENY example.org:443" "$st/$nid/proxy.log"
+  ran "msb: pot runs ID --json (vmnet)" m_ runs "$nid" --json
+  expect "its record names the denial" jq -e '.attention | index("1 denied: example.org:443")' <<<"$out"
+  expect "and its commit came back" test "$(jq -r .clone.commits <<<"$out")" = 1
+  ran "msb: its discard (vmnet)" m_ review "$nid" --discard
+  expect "removes its msb folder, the helpers' sockets with it" test ! -e "$st/$nid/msb"
+  cd "$c"
+
   expect "msb: every policy.json validates" policies_valid "$work/mstate"
   expect "msb: every launch.json validates" launches_valid "$work/mstate"
   expect "msb: runs/2, every log line and record validates" runs_valid "$work/mstate" m_
   # no VM of these runs is left: no process names either run's sandbox (pot-RID-…)
   local n left=""
-  for n in "$rid" "$kid" "$sid" "$aid"; do
+  for n in "$rid" "$kid" "$sid" "$aid" "$nid"; do
     left+=$(pgrep -af -- "pot-$n-" || true)
   done
   expect "msb: no VM of these runs is left" test -z "$left"

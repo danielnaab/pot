@@ -6,7 +6,9 @@
 //! The rest of the backend's config is the nix side's own: mkRoot's msb config (nix/root.nix), built once with
 //! `nix build` from this checkout (the guest image, the store paths and their closures, bubblewrap), with its `msb`
 //! the one `POT_TEST_MSB` names. The clone is pot's own (`clones.make_clone`), as core makes it before `prepare`;
-//! policy.json is policy-1's dispatch-clone fixture made this backend's, offline, with real store paths.
+//! policy.json is policy-1's dispatch-clone fixture made this backend's, offline, with real store paths; a network
+//! case adds network items and curl's closure, a relays case bindings with fake host programs (ssh, workmux) and the
+//! host's nix.
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -19,7 +21,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_pot-msb");
 
 /// mkRoot's msb config for a root offering the msb backend (what `tests/run.sh msb` builds): pot-msb itself is the
 /// cargo build's, so the root's own backend program is never built (`msbFor` names coreutils, unused). Beside it the
-/// root's own `pot` (its launcher in the guest) and a kit bundle with one command, `nk` (a wrapper's manifest).
+/// root's own `pot` (its launcher in the guest), a kit bundle with one command, `nk` (a wrapper's manifest), and curl
+/// (the network cases' client in the guest).
 const CONFIG_NIX: &str = r#"{ pot }:
 let
   nixpkgs = (builtins.getFlake pot).inputs.nixpkgs;
@@ -36,7 +39,7 @@ let
     echo '{"self":{"commands":{"nk":{}}}}' > $out/kit.json
   '';
 in pkgs.linkFarm "pot-msb-vmtest" [ { name = "backend"; path = root.passthru.msbBackend; }
-  { name = "pot"; path = root; } { name = "kit"; path = kit; } ]"#;
+  { name = "pot"; path = root; } { name = "kit"; path = kit; } { name = "curl"; path = lib.getBin pkgs.curl; } ]"#;
 
 struct Setup {
     /// The config, `msb` and `msbClosure` the tested msb's.
@@ -46,6 +49,8 @@ struct Setup {
     /// The root's pot (its folder of bin/pot) and the test kit's bundle.
     pot: String,
     kit: String,
+    /// curl's store path (its bin output).
+    curl: String,
 }
 
 static SETUP: OnceLock<Option<Setup>> = OnceLock::new();
@@ -94,6 +99,7 @@ fn setup() -> Option<&'static Setup> {
         let wrapper = farm.join("backend/bin/pot-backend-msb");
         let pot = fs::canonicalize(farm.join("pot")).unwrap().display().to_string();
         let kit = fs::canonicalize(farm.join("kit")).unwrap().display().to_string();
+        let curl = fs::canonicalize(farm.join("curl")).unwrap().display().to_string();
         let text = fs::read_to_string(&wrapper).unwrap();
         let path = text
             .split_whitespace()
@@ -118,6 +124,7 @@ fn setup() -> Option<&'static Setup> {
             dir,
             pot,
             kit,
+            curl,
         })
     });
     if s.is_none() {
@@ -182,6 +189,15 @@ struct Opts {
     pot: bool,
     /// The source's origin URL, which pot's clone records.
     origin: Option<&'static str>,
+    /// Network items in effect (`host:port`), `private-proxy` proved: the run goes through pot's proxy, with curl's
+    /// closure in its store.
+    net: Vec<String>,
+    /// Bindings, of `status.relay`, `git.fetch` and `nix`, as the container's relay tests give them: launch.json's
+    /// hostTools a fake ssh and workmux ([`host_tools`]) and the host's nix, its pane `%7`; with nix, closure-store
+    /// not proved (core drops it).
+    caps: Vec<&'static str>,
+    /// socat's closure in the run's store (an offline run that tries vsock itself).
+    socat: bool,
 }
 
 /// A run folder whose command is SCRIPT (bash -c, in the workspace), prepared, and the guard that removes its VM.
@@ -297,12 +313,60 @@ impl World {
         p["items"] = serde_json::json!([package("shell"), package("env"), package("git")]);
         p["children"] = serde_json::json!({});
         p["grants"] = serde_json::json!([]);
+        for a in &opts.net {
+            p["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({ "kind": "network", "value": a,
+                "class": "reach", "sources": [ { "flag": "--net" } ], "effective": true,
+                "request": format!("network {a}"), "requestClass": "ordinary" }));
+        }
+        if !opts.net.is_empty() {
+            p["backend"]["proved"]
+                .as_array_mut()
+                .unwrap()
+                .push("private-proxy".into());
+        }
+        p["bindings"] = bindings(&top, &opts.caps).into();
+        if opts.caps.contains(&"nix") {
+            p["backend"]["proved"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|g| g != "closure-store");
+        }
         let (uid, gid) = (id_of("Uid:"), id_of("Gid:"));
         let mut l = serde_json::json!({
             "argv": [cfg(s, "shell"), "-c", script], "cwd": w, "home": top.join("home"),
             "user": "u", "group": "g", "uid": uid, "gid": gid, "closure": [],
             "clone": clone
         });
+        if !opts.caps.is_empty() {
+            l["hostTools"] = host_tools(s, &top, &opts.caps);
+            l["pane"] = "%7".into();
+        }
+        let mut roots: Vec<String> = vec![];
+        if opts.pot {
+            roots.extend([s.pot.clone(), s.kit.clone()]);
+        }
+        if !opts.net.is_empty() {
+            roots.push(s.curl.clone());
+        }
+        if opts.socat {
+            roots.push(top_of(&cfg(s, "socat")));
+        }
+        if !roots.is_empty() {
+            let closure = Command::new("nix-store")
+                .arg("-qR")
+                .args(&roots)
+                .output()
+                .unwrap();
+            assert!(closure.status.success(), "nix-store -qR {roots:?}");
+            l["closure"] = String::from_utf8(closure.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>()
+                .into();
+        }
         if opts.pot {
             // the fixture's sibling row, for the test kit's command
             let fixture: serde_json::Value = serde_json::from_str(
@@ -320,17 +384,7 @@ impl World {
             row["command"] = "nk".into();
             p["children"] = serde_json::json!({ "self:nk": row });
             fs::write(run.join("explain.txt"), "explain: the run's own text\n").unwrap();
-            let closure = Command::new("nix-store")
-                .args(["-qR", &s.pot, &s.kit])
-                .output()
-                .unwrap();
-            assert!(closure.status.success());
             l["potBin"] = format!("{}/bin", s.pot).into();
-            l["closure"] = String::from_utf8(closure.stdout)
-                .unwrap()
-                .lines()
-                .collect::<Vec<_>>()
-                .into();
         }
         fs::write(run.join("policy.json"), p.to_string()).unwrap();
         fs::write(run.join("launch.json"), l.to_string()).unwrap();
@@ -1442,4 +1496,729 @@ fn a_holder_that_cant_be_joined_is_kept() {
     let ev = w.after();
     assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
     w.gone(s);
+}
+
+// --- the network and the relays (the network slice) ------------------------------------------------------------
+
+/// The policy's bindings for CAPS (`status.relay`, `git.fetch`, `nix`), the container's relay tests' own: git.fetch's
+/// remotes `ssh://git@fake.example/*`, its key file `TOP/id_test` (a fake: the fake ssh never reads it).
+fn bindings(top: &Path, caps: &[&str]) -> Vec<serde_json::Value> {
+    let key = top.join("id_test");
+    caps.iter()
+        .map(|c| match *c {
+            "status.relay" => serde_json::json!({ "capability": "status.relay", "selector": "*", "kit": "root:test",
+                "request": "capability status.relay", "socket": "/run/pot/relay.sock", "see": ["workmux shim"],
+                "allow": ["set-window-status", "register-agent"] }),
+            "git.fetch" => serde_json::json!({ "capability": "git.fetch", "selector": "ssh://git@fake.example/*",
+                "kit": "root:test", "request": "capability git.fetch ssh://git@fake.example/*",
+                "socket": "/run/pot/git.sock", "see": ["ssh shim (GIT_SSH_COMMAND)"],
+                "remotes": ["ssh://git@fake.example/*"], "key": { "file": key } }),
+            "nix" => serde_json::json!({ "capability": "nix", "selector": "*", "kit": "root:test",
+                "request": "capability nix", "socket": "/run/pot/nix.sock", "see": ["nix", "NIX_REMOTE"],
+                "via": "daemon-untrusted", "notes": ["the whole store is visible (closure-store dropped)"] }),
+            other => panic!("no binding for {other}"),
+        })
+        .collect()
+}
+
+/// The host's nix, from the test's PATH (as pot finds it for hostTools), by its real path.
+fn host_nix() -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|d| d.join("nix"))
+        .find(|p| p.is_file())
+        .and_then(|p| fs::canonicalize(p).ok())
+        .expect("nix on the test's PATH (the relays' cases relay to the host's nix daemon)")
+        .display()
+        .to_string()
+}
+
+/// launch.json's hostTools for CAPS, written into TOP: a fake ssh (it logs its arguments to TOP/ssh.log and runs
+/// git-upload-pack on this host for the path asked), a fake workmux (it logs its arguments and `TMUX_PANE` to
+/// TOP/workmux.log), the host's nix; with git.fetch, TOP/remote.git, one commit (`relay-commit`) on main. Both fakes
+/// are bash scripts with absolute paths: the broker runs them with the run's PATH (`/nonexistent` here).
+fn host_tools(s: &Setup, top: &Path, caps: &[&str]) -> serde_json::Value {
+    let shell = cfg(s, "shell");
+    let gitbin = Path::new(&cfg(s, "git")).parent().unwrap().display().to_string();
+    let (ssh, workmux) = (top.join("fake-ssh"), top.join("fake-workmux"));
+    fs::write(top.join("id_test"), "not a key\n").unwrap();
+    fs::write(
+        &ssh,
+        format!(
+            "#!{shell}\nprintf '%s\\n' \"$*\" >> {}\nfor a; do last=$a; done\nPATH={gitbin}\neval \"exec $last\"\n",
+            top.join("ssh.log").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &workmux,
+        format!(
+            "#!{shell}\nprintf '%s pane=%s\\n' \"$*\" \"$TMUX_PANE\" >> {}\n",
+            top.join("workmux.log").display()
+        ),
+    )
+    .unwrap();
+    for f in [&ssh, &workmux] {
+        fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    if caps.contains(&"git.fetch") {
+        let work = top.join("remote-work");
+        fs::create_dir_all(&work).unwrap();
+        git(s, top, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(s, &work, &["init", "-q", "-b", "main"]);
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        git(s, &work, &["add", "a.txt"]);
+        git(s, &work, &["commit", "-q", "-m", "relay-commit"]);
+        git(
+            s,
+            &work,
+            &["push", "-q", top.join("remote.git").to_str().unwrap(), "main"],
+        );
+    }
+    serde_json::json!({ "ssh": ssh, "workmux": workmux, "nix": host_nix() })
+}
+
+/// The host's processes whose working directory is RUN's socket folder (`msb/vsock`): pot's helpers (the proxy, the
+/// broker, the nix relay) and what they started (the nix relay's daemons), each `PID CMDLINE`.
+fn in_vsock(run: &Path) -> Vec<String> {
+    let want = run.join("msb/vsock").display().to_string();
+    let gone = format!("{want} (deleted)");
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let cwd = fs::read_link(e.path().join("cwd")).ok()?;
+            let cwd = cwd.to_string_lossy();
+            (cwd == want || cwd == gone).then(|| {
+                let c = fs::read(e.path().join("cmdline")).unwrap_or_default();
+                format!("{pid} {}", String::from_utf8_lossy(&c).replace('\0', " "))
+            })
+        })
+        .collect()
+}
+
+/// The host nix daemons RUN's nix relay started (`nix daemon --stdio`, in its socket folder).
+fn daemons(run: &Path) -> usize {
+    in_vsock(run)
+        .iter()
+        .filter(|l| l.contains(" daemon --stdio"))
+        .count()
+}
+
+/// What is left in RUN's socket folder (its sockets, the nix relay's script), if the folder is there.
+fn left_in_vsock(run: &Path) -> Vec<String> {
+    fs::read_dir(run.join("msb/vsock")).map_or_else(
+        |_| vec![],
+        |d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        },
+    )
+}
+
+/// Wait up to WITHIN for F.
+fn wait_until(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < within, "{what} within {within:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// CHILD's stdout, a line at a time, read on a thread of its own (the run never blocks on a full pipe).
+fn stdout_lines(child: &mut Child) -> std::sync::mpsc::Receiver<String> {
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(out).lines() {
+            let Ok(l) = l else { break };
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Lines from RX until one is LINE (within two minutes), that one included.
+fn until_line(rx: &std::sync::mpsc::Receiver<String>, line: &str) -> Vec<String> {
+    let mut seen = vec![];
+    let start = Instant::now();
+    loop {
+        let left = Duration::from_secs(120).saturating_sub(start.elapsed());
+        let l = rx
+            .recv_timeout(left)
+            .unwrap_or_else(|e| panic!("no line {line:?} from the run's command ({e}): {seen:?}"));
+        let done = l == line;
+        seen.push(l);
+        if done {
+            return seen;
+        }
+    }
+}
+
+/// The run's lines that start with PREFIX, the prefix cut.
+fn values<'a>(lines: &'a [&str], prefix: &str) -> Vec<&'a str> {
+    lines.iter().filter_map(|l| l.strip_prefix(prefix)).collect()
+}
+
+/// The network through pot's proxy (design §9 (1), the container's network case): an allowed host is reached over
+/// HTTPS through the guest's relay at 127.0.0.1:3128 and the host's proxy; a host not allowed is refused (403),
+/// logged `DENY` in RUNDIR/proxy.log and recorded in RUNDIR/denials; nothing leaves the VM but through the proxy (no
+/// DNS: curl can't resolve, exit 6; no TCP to a public address, by curl or bash's /dev/tcp); a granted name that is
+/// the host's loopback is refused by the proxy (403, `LOOPBACK`), and a host listener there never sees a connection;
+/// the command's `HTTPS_PROXY` is the relay's. The after event counts the denial and the loopback from proxy.log; when
+/// `run` returns no helper is left and the socket folder is empty; cleanup then exits 0.
+#[test]
+fn the_network_goes_through_pots_proxy_only() {
+    let Some(s) = setup() else { return };
+    let host_lo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    host_lo.set_nonblocking(true).unwrap();
+    let port = host_lo.local_addr().unwrap().port();
+    let script = format!(
+        r#"c={curl}/bin/curl
+$c -sS -o /dev/null --max-time 20 -w 'allowed=%{{http_code}}\n' https://example.com/
+$c -sS -o /dev/null --max-time 20 -w 'denied=%{{http_connect}}\n' https://example.org/ 2>/dev/null
+$c --noproxy '*' -sS -o /dev/null --max-time 5 https://example.com/ 2>/dev/null; echo "dns=$?"
+$c --noproxy '*' -sS -o /dev/null --max-time 5 https://1.1.1.1/ 2>/dev/null; echo "directip=$?"
+timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; echo "devtcp=$?"
+$c --noproxy '' -sS -o /dev/null --max-time 5 -w 'loopback=%{{http_code}}\n' http://localhost:{port}/
+echo "proxy=$HTTPS_PROXY"
+"#,
+        curl = s.curl
+    );
+    let w = World::new(
+        s,
+        "net",
+        &script,
+        &Opts {
+            net: vec!["example.com:443".into(), format!("localhost:{port}")],
+            ..Opts::default()
+        },
+    );
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    let got: Vec<&str> = said.lines().collect();
+    assert!(got.contains(&"allowed=200"), "{}", lines(&o));
+    assert!(got.contains(&"denied=403"), "{said}");
+    assert_eq!(values(&got, "dns="), ["6"], "the guest resolved a name: {said}");
+    for k in ["directip=", "devtcp="] {
+        let v = values(&got, k);
+        assert!(v.len() == 1 && v[0] != "0", "{k}: {said}");
+    }
+    assert!(got.contains(&"loopback=403"), "{said}");
+    assert!(got.contains(&"proxy=http://127.0.0.1:3128"), "{said}");
+    assert!(
+        host_lo
+            .accept()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "the host's loopback listener was reached"
+    );
+    let log = fs::read_to_string(w.run.join("proxy.log")).unwrap();
+    for want in [
+        "ALLOW example.com:443".to_string(),
+        "DENY example.org:443".to_string(),
+        format!("LOOPBACK localhost:{port} "),
+    ] {
+        assert!(log.contains(&want), "no {want:?} in proxy.log: {log}");
+    }
+    let denials = fs::read_to_string(w.run.join("denials")).unwrap();
+    assert!(
+        denials.contains("the run tried example.org:443 (not in this run)"),
+        "{denials}"
+    );
+    assert!(
+        denials.contains(&format!("localhost:{port}, the host's loopback")),
+        "{denials}"
+    );
+    assert_eq!(
+        in_vsock(&w.run),
+        Vec::<String>::new(),
+        "a helper outlived the run"
+    );
+    assert_eq!(left_in_vsock(&w.run), Vec::<String>::new());
+    w.gone(s);
+    let ev = w.after();
+    assert_eq!(
+        ev["denials"],
+        serde_json::json!([{ "host": "example.org:443", "count": 1 }]),
+        "{ev}"
+    );
+    let lo = ev["loopback"].as_array().unwrap();
+    assert_eq!(lo.len(), 1, "{ev}");
+    assert_eq!(lo[0]["host"], format!("localhost:{port}"));
+    assert!(
+        ["127.0.0.1", "::1"].contains(&lo[0]["address"].as_str().unwrap_or_default()),
+        "{ev}"
+    );
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert!(w.run.join("proxy.log").is_file() && w.run.join("denials").is_file());
+}
+
+/// A VM can't reach another run's proxy (design §9 (2)): two runs at once, A with the network, B offline with socat
+/// in its store. In A, a raw vsock connection to CID 2 port 3128 reaches A's proxy (its CONNECT is refused, 403, and
+/// logged); in B the same connection, and one to each of ports 3129-3131, is reset, B's CONNECT never reaches A's
+/// proxy.log, and nothing listens at B's 127.0.0.1:3128. Only A's create names a vsock route.
+#[test]
+fn a_vm_cannot_reach_another_runs_proxy() {
+    let Some(s) = setup() else { return };
+    let socat = cfg(s, "socat");
+    let connect = |m: &str| {
+        format!(
+            "printf 'CONNECT {m}.example:443 HTTP/1.1\\r\\nHost: {m}.example:443\\r\\n\\r\\n' | {socat} -t 2 - VSOCK-CONNECT:2:3128"
+        )
+    };
+    let a_script = format!(
+        "{curl}/bin/curl -sS -o /dev/null --max-time 20 -w 'allowed=%{{http_code}}\\n' https://example.com/\n\
+         echo \"a=$({} 2>&1 | head -1)\"\necho ready\nsleep 300\n",
+        connect("a-marker"),
+        curl = s.curl
+    );
+    let b_script = format!(
+        "for p in 3128 3129 3130 3131; do {socat} -u /dev/null VSOCK-CONNECT:2:$p 2>/dev/null; echo \"vsock$p=$?\"; done\n\
+         {} >/dev/null 2>&1; echo \"marker=$?\"\n\
+         (exec 3<>/dev/tcp/127.0.0.1/3128) 2>/dev/null; echo \"lo=$?\"\n",
+        connect("b-marker")
+    );
+    let a = World::new(
+        s,
+        "two-net-a",
+        &a_script,
+        &Opts {
+            net: vec!["example.com:443".into()],
+            ..Opts::default()
+        },
+    );
+    let b = World::new(
+        s,
+        "two-net-b",
+        &b_script,
+        &Opts {
+            socat: true,
+            ..Opts::default()
+        },
+    );
+    let mut ca = a
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let rx = stdout_lines(&mut ca);
+    let seen = until_line(&rx, "ready");
+    assert!(seen.iter().any(|l| l == "allowed=200"), "{seen:?}");
+    assert!(
+        seen.iter().any(|l| l.starts_with("a=HTTP/1.1 403")),
+        "a raw vsock connection did not reach A's proxy: {seen:?}"
+    );
+    let ob = b.output("run");
+    assert_eq!(ob.status.code(), Some(0), "{}", lines(&ob));
+    let said = String::from_utf8_lossy(&ob.stdout).into_owned();
+    let got: Vec<&str> = said.lines().collect();
+    for k in [
+        "vsock3128=",
+        "vsock3129=",
+        "vsock3130=",
+        "vsock3131=",
+        "marker=",
+        "lo=",
+    ] {
+        let v = values(&got, k);
+        assert!(v.len() == 1 && v[0] != "0", "B reached {k}: {said}");
+    }
+    let log = fs::read_to_string(a.run.join("proxy.log")).unwrap();
+    assert!(log.contains("DENY a-marker.example:443"), "{log}");
+    assert!(!log.contains("b-marker"), "B's request reached A's proxy: {log}");
+    let argv =
+        |w: &World| String::from_utf8_lossy(&fs::read(w.run.join("msb/create.argv")).unwrap()).into_owned();
+    assert!(argv(&a).contains("--vsock"));
+    assert!(!argv(&b).contains("--vsock"), "{}", argv(&b));
+    signal(&ca, "-TERM");
+    assert_eq!(wait(&mut ca, Duration::from_secs(90)), 143);
+    a.gone(s);
+    b.gone(s);
+}
+
+/// The relays (design §9 (3), the container's relays case): the guest's `workmux` shim reaches the broker over vsock,
+/// which runs host workmux (a fake) for the allowed verb on the caller's pane and refuses another, and clears the
+/// pane when the command ends; git clones over ssh through the broker (`GIT_SSH_COMMAND`, the `pot-ssh` shim, a fake
+/// host ssh) with the binding's key file and `BatchMode`, and a remote not bound is refused and recorded in denials;
+/// nix reaches the host's daemon through the nix relay as an untrusted client, evaluates, adds to the store and builds,
+/// and the guest reads the new paths at once (the whole store is shared). When `run` returns (design §9 (4)) no
+/// process of the helpers' is left and the socket folder is empty; cleanup exits 0.
+#[test]
+fn the_relays_reach_the_hosts_helpers() {
+    let Some(s) = setup() else { return };
+    let remote = s.dir.join("relays/remote.git");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let script = format!(
+        r#"workmux set-window-status working
+workmux kill-server
+git clone -q "ssh://git@fake.example{remote}" "$HOME/c" && git -C "$HOME/c" log --format=fetched=%s
+git ls-remote ssh://git@other.example/x >/dev/null 2>&1; echo "other=$?"
+nix store info 2>&1
+echo "eval=$(nix eval --expr 1+1)"
+p=$(nix eval --raw --expr 'builtins.toFile "pot-msb-relay-{nanos}" "MARK-{nanos}"') && echo "added=$(cat "$p")"
+o=$(nix build --no-link --print-out-paths --impure --expr 'derivation {{ name = "pot-msb-relay-{nanos}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo BUILT-{nanos} > $out" ]; }}') && echo "built=$(cat "$o")"
+"#,
+        remote = remote.display()
+    );
+    let w = World::new(
+        s,
+        "relays",
+        &script,
+        &Opts {
+            caps: vec!["status.relay", "git.fetch", "nix"],
+            ..Opts::default()
+        },
+    );
+    assert_eq!(w.top.join("remote.git"), remote);
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    let got: Vec<&str> = said.lines().collect();
+    assert!(got.contains(&"fetched=relay-commit"), "{}", lines(&o));
+    let other = values(&got, "other=");
+    assert!(other.len() == 1 && other[0] != "0", "{said}");
+    assert!(got.contains(&"Trusted: 0"), "an untrusted client: {}", lines(&o));
+    assert!(got.contains(&"eval=2"), "{}", lines(&o));
+    assert!(
+        got.contains(&format!("added=MARK-{nanos}").as_str()),
+        "{}",
+        lines(&o)
+    );
+    assert!(
+        got.contains(&format!("built=BUILT-{nanos}").as_str()),
+        "{}",
+        lines(&o)
+    );
+    let relayed = fs::read_to_string(w.top.join("workmux.log")).unwrap_or_default();
+    assert_eq!(
+        relayed.lines().collect::<Vec<_>>(),
+        [
+            "set-window-status working pane=%7",
+            "set-window-status clear pane=%7"
+        ],
+        "only the allowed verb, on the caller's pane, then the clear"
+    );
+    let ssh = fs::read_to_string(w.top.join("ssh.log")).unwrap();
+    let first = ssh.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("-o BatchMode=yes -o SendEnv=GIT_PROTOCOL"),
+        "{ssh}"
+    );
+    assert!(
+        first.contains(&format!(
+            "-i {} -o IdentitiesOnly=yes git@fake.example",
+            w.top.join("id_test").display()
+        )),
+        "{ssh}"
+    );
+    assert!(!ssh.contains("other.example"), "{ssh}");
+    let denials = fs::read_to_string(w.run.join("denials")).unwrap();
+    assert!(
+        denials.contains("ssh://git@other.example/x (not a bound git.fetch remote)"),
+        "{denials}"
+    );
+    assert_eq!(
+        in_vsock(&w.run),
+        Vec::<String>::new(),
+        "a helper outlived the run"
+    );
+    assert_eq!(left_in_vsock(&w.run), Vec::<String>::new());
+    w.gone(s);
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert!(!w.run.join("msb/vsock").exists());
+}
+
+/// `after` recovers a killed networked run (design §9 (5)): `run` killed with SIGKILL while the command sleeps, its
+/// helpers end by themselves (the proxy orphaned, the nix relay by setpriv's --pdeathsig). A nix relay left over all
+/// the same (one this test starts again from the plan's argv, so its parent lives on), with a daemon for a held
+/// connection, is found and stopped by `after` first, daemon and all; `after` starts no helper, collects the commit,
+/// and cleanup exits 0 with the socket folder gone.
+#[test]
+fn after_recovers_a_killed_networked_run() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m netkill && echo committed && sleep 300");
+    let w = World::new(
+        s,
+        "netkill",
+        &script,
+        &Opts {
+            net: vec!["example.com:443".into()],
+            caps: vec!["nix"],
+            ..Opts::default()
+        },
+    );
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    let helpers = in_vsock(&w.run);
+    assert!(
+        helpers.iter().any(|l| l.contains("proxy")) && helpers.iter().any(|l| l.contains("nix-relay")),
+        "the proxy and the nix relay run: {helpers:?}"
+    );
+    signal(&child, "-KILL");
+    let _ = child.wait();
+    wait_until("the helpers stop by themselves", Duration::from_secs(10), || {
+        in_vsock(&w.run).is_empty()
+    });
+    assert!(!machines(&w.name).is_empty(), "the VM went with pot-msb");
+    // a leftover nix relay: the plan's own argv, in the socket folder, its script where run wrote it
+    let plan: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(w.run.join("msb/plan.json")).unwrap()).unwrap();
+    let argv: Vec<String> = serde_json::from_value(plan["helpers"]["nix_relay"].clone()).unwrap();
+    let vs = w.run.join("msb/vsock");
+    if !vs.join("nix-relay").exists() {
+        fs::write(
+            vs.join("nix-relay"),
+            plan["helpers"]["nix_script"].as_str().unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(
+            vs.join("nix-relay"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o500),
+        )
+        .unwrap();
+    }
+    let mut relay = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(&vs)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the planted relay's socket", Duration::from_secs(5), || {
+        std::os::unix::net::UnixStream::connect(vs.join("nix.sock")).is_ok()
+    });
+    let held = std::os::unix::net::UnixStream::connect(vs.join("nix.sock")).unwrap();
+    wait_until(
+        "a daemon for the held connection",
+        Duration::from_secs(10),
+        || daemons(&w.run) > 0,
+    );
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    assert_eq!(w.collect()["vm"], "collected");
+    let start = Instant::now();
+    while relay.try_wait().unwrap().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "after left the nix relay running"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(held);
+    assert_eq!(daemons(&w.run), 0, "after left a nix daemon");
+    assert_eq!(
+        in_vsock(&w.run),
+        Vec::<String>::new(),
+        "after started a helper, or left one"
+    );
+    w.gone(s);
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert!(!w.run.join("msb/home").exists() && !w.run.join("msb/vsock").exists());
+}
+
+/// A flood of the nix relay (design §9 (6)): 60 connections at once from the guest to /run/pot/nix.sock, each held
+/// open, start at most 8 host `nix daemon` processes (socat's max-children; the rest wait or are refused), at least
+/// one; once they end, nix still answers and the proxy still works.
+#[test]
+fn a_flood_of_the_nix_relay_starts_at_most_8_daemons() {
+    let Some(s) = setup() else { return };
+    let script = format!(
+        r#"s={socat}
+for i in $(seq 60); do sleep 15 | "$s" - UNIX-CONNECT:/run/pot/nix.sock >/dev/null 2>&1 & done
+sleep 3; echo flooded
+wait; echo drained
+echo "eval=$(nix eval --expr 1+1 2>&1)"
+{curl}/bin/curl -sS -o /dev/null --max-time 20 -w 'allowed=%{{http_code}}\n' https://example.com/
+"#,
+        socat = cfg(s, "socat"),
+        curl = s.curl
+    );
+    let w = World::new(
+        s,
+        "flood",
+        &script,
+        &Opts {
+            net: vec!["example.com:443".into()],
+            caps: vec!["nix"],
+            ..Opts::default()
+        },
+    );
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let rx = stdout_lines(&mut child);
+    let mut seen = until_line(&rx, "flooded");
+    let (start, mut most) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(8) {
+        most = most.max(daemons(&w.run));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!((1..=8).contains(&most), "{most} host nix daemons at once");
+    let code = wait(&mut child, Duration::from_secs(180));
+    seen.extend(rx.try_iter());
+    assert_eq!(code, 0, "{seen:?}");
+    assert!(seen.iter().any(|l| l == "drained"), "{seen:?}");
+    assert!(seen.iter().any(|l| l == "eval=2"), "{seen:?}");
+    assert!(seen.iter().any(|l| l == "allowed=200"), "{seen:?}");
+    assert_eq!(in_vsock(&w.run), Vec::<String>::new());
+    w.gone(s);
+}
+
+/// The guest's relays are root's (design §9 (7)): before and after the command's own `kill -TERM -1`, every guest
+/// process relaying to vsock (socat's `VSOCK-CONNECT:2:…`) is uid 0, and one is there; the proxy works after it.
+#[test]
+fn the_guests_relays_are_roots_and_outlive_kill_minus_1() {
+    let Some(s) = setup() else { return };
+    // the pattern is built in the guest, so the command's own command line (this script) never matches it
+    let script = format!(
+        r#"v=VSOCK; pat="$v-CONNECT:2:"
+relays() {{ local d c k u; for d in /proc/[0-9]*; do c=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue; case $c in *"$pat"*) while read -r k u _; do [ "$k" = Uid: ] && echo "$1=$u"; done <"$d/status" ;; esac; done; }}
+relays before
+kill -TERM -1 2>/dev/null; sleep 1
+relays after
+{curl}/bin/curl -sS -o /dev/null --max-time 20 -w 'allowed=%{{http_code}}\n' https://example.com/
+"#,
+        curl = s.curl
+    );
+    let w = World::new(
+        s,
+        "rootrelay",
+        &script,
+        &Opts {
+            net: vec!["example.com:443".into()],
+            ..Opts::default()
+        },
+    );
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    let got: Vec<&str> = said.lines().collect();
+    for k in ["before=", "after="] {
+        let uids = values(&got, k);
+        assert!(!uids.is_empty(), "no relay {k}: {said}");
+        assert!(uids.iter().all(|u| *u == "0"), "a relay not root's: {said}");
+    }
+    assert!(got.contains(&"allowed=200"), "{said}");
+}
+
+/// A helper that can't start (a folder where the proxy's socket goes) is a refusal before the command: `run` exits 1
+/// naming it, no command ran, no helper is left and no VM (no machine, no holder, nothing msb lists).
+#[test]
+fn a_helper_that_does_not_start_leaves_no_vm() {
+    let Some(s) = setup() else { return };
+    let w = World::new(
+        s,
+        "nohelper",
+        "echo ran",
+        &Opts {
+            net: vec!["example.com:443".into()],
+            ..Opts::default()
+        },
+    );
+    fs::create_dir(w.run.join("msb/vsock/proxy.sock")).unwrap();
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    assert!(o.stdout.is_empty(), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("proxy.sock: a folder is in the way"),
+        "{}",
+        lines(&o)
+    );
+    assert_eq!(in_vsock(&w.run), Vec::<String>::new());
+    w.gone(s);
+}
+
+/// cleanup and a live helper: the run's proxy (started here from the plan's argv, so not orphaned) is stopped; a
+/// process cleanup can't tell for a helper, with its working folder the socket folder, keeps the folder: exit 1,
+/// naming it. Once that process is gone, cleanup exits 0 and the folder goes; proxy.log and denials stay.
+#[test]
+fn cleanup_stops_the_helpers_and_keeps_their_folder_while_one_runs() {
+    let Some(s) = setup() else { return };
+    let w = World::new(
+        s,
+        "livehelper",
+        "true",
+        &Opts {
+            net: vec!["example.com:443".into()],
+            ..Opts::default()
+        },
+    );
+    let vs = w.run.join("msb/vsock");
+    let plan: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(w.run.join("msb/plan.json")).unwrap()).unwrap();
+    let argv: Vec<String> = serde_json::from_value(plan["helpers"]["proxy"].clone()).unwrap();
+    let mut proxy = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(&vs)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the proxy's socket", Duration::from_secs(5), || {
+        vs.join("proxy.sock").exists()
+    });
+    fs::write(w.run.join("proxy.log"), "").unwrap();
+    fs::write(w.run.join("denials"), "").unwrap();
+    let sleep = Path::new(&cfg(s, "env")).with_file_name("sleep");
+    let mut other = Command::new(&sleep)
+        .arg("120")
+        .current_dir(&vs)
+        .env_clear()
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains(&format!(
+            "kept {}: a process still runs there (pid {})",
+            vs.display(),
+            other.id()
+        )),
+        "{}",
+        lines(&o)
+    );
+    let start = Instant::now();
+    while proxy.try_wait().unwrap().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "cleanup left the proxy running"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        vs.is_dir() && !vs.join("proxy.sock").exists(),
+        "{:?}",
+        left_in_vsock(&w.run)
+    );
+    other.kill().unwrap();
+    other.wait().unwrap();
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert!(!vs.exists());
+    assert!(w.run.join("proxy.log").is_file() && w.run.join("denials").is_file());
 }

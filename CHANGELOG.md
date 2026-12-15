@@ -9,6 +9,19 @@ v2.14.0's `sandbox` on).
 
 ### Added
 
+- **The msb backend's network and relays.** A run under the msb backend now reaches the network through pot's proxy
+  on the host, as a bubblewrap run does: only the hosts it was granted, its denials on the exit line, in `pot runs`
+  and in the after event (from `RUNDIR/proxy.log`), the host's loopback refused, and `private-proxy` proved where the
+  root's network programs are there. The `status.relay`, `git.fetch` and `nix` bindings are carried out too. Each is
+  a vsock route (ports 3128-3131) from the VM to a host helper that `run` starts before the VM boots and stops before
+  the collect, in `RUNDIR/msb/vsock`: the proxy, the broker (`--max-fetches 8 --max-status 4`) and a nix relay that
+  starts at most 8 daemons at once. In the guest, root's socat relays listen at `127.0.0.1:3128` and
+  `/run/pot/*.sock`, and the run's command can't end them. A nix run's VM shares the host's whole store read-only.
+  With `git.fetch`, the seed keeps the clone's `remote.*.url` and `submodule.*.url` (without one, it holds no URL, as
+  before). mkRoot's msb config gains `proxy`, `broker`, `shim`, `socat`, `setpriv`, `netClosure` and `shimClosure`.
+  `after` and `cleanup` stop the helpers a killed run left; cleanup's exit 0 also means no helper runs. Credentials,
+  MCP, secret variables and siblings are still refused, and the guest has no `/run/pot/denials` yet.
+  [The network and the relays](docs/reference/msb.md#the-network-and-the-relays).
 - **The broker's opt-in limits:** `broker.py --max-fetches N` and `--max-status N` answer a request read and allowed
   while N of its kind run `ERR busy: N fetches at once` (`… status updates at once`) and close it, before ssh or
   workmux starts. pot-msb will pass them; bubblewrap and the container don't, and are unchanged.
