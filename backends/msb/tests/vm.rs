@@ -1389,3 +1389,57 @@ fn cleanup_without_a_name_keeps_a_running_vm() {
     assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
     w.gone(s);
 }
+
+/// A recorded holder that still runs but can't be joined (review round 5, finding 1): not one that is gone. `after`
+/// starts no other holder over it and keeps its record (not final: 75); cleanup keeps it, the VM and the run's state
+/// (1). With the record whole again, `after` collects and the VM goes.
+#[test]
+fn a_holder_that_cant_be_joined_is_kept() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m held && sync && echo committed && sleep 300");
+    let w = World::new(s, "unjoined", &script, &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    signal(&child, "-KILL");
+    let _ = child.wait();
+    let record = w.run.join("msb/holder");
+    let whole = fs::read_to_string(&record).unwrap();
+    // the inner user namespace's inode off by one: PID 1 and its namespace are there, joining fails
+    let mut f: Vec<String> = whole.trim_end().split(' ').map(String::from).collect();
+    f[3] = (f[3].parse::<u64>().unwrap() + 1).to_string();
+    let bad = format!("{}\n", f.join(" "));
+    fs::write(&record, &bad).unwrap();
+    let o = w.output("after");
+    assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("could not be joined"),
+        "{}",
+        lines(&o)
+    );
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        bad,
+        "after replaced the record"
+    );
+    assert_eq!(
+        holders(&w.name).len(),
+        3,
+        "after started a second holder, or ended the first"
+    );
+    assert!(!vmm(&w.name).is_empty());
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    assert_eq!(fs::read_to_string(&record).unwrap(), bad);
+    assert!(
+        !vmm(&w.name).is_empty() && w.run.join("msb/home").is_dir() && w.run.join("msb/plan.json").is_file()
+    );
+    fs::write(&record, &whole).unwrap();
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    w.gone(s);
+}

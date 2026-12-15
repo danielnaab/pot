@@ -90,6 +90,30 @@ fn open_ns(pid: i32, what: &str, inode: u64) -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
+/// The recorded holder: joined (`Some`), or confirmed gone (`None`: PID 1 has exited, or its pid now runs in another
+/// PID namespace, so the holder's ended with it). `Err` when neither can be established (review round 5, finding
+/// 1): it may be running still, so nothing replaces it or its record.
+pub fn attach(h: &Holder) -> Result<Option<Joined>, String> {
+    let Some(pid) = rustix::process::Pid::from_raw(h.pid1) else {
+        return Ok(None);
+    };
+    let fd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::SRCH) => return Ok(None),
+        Err(e) => return Err(format!("pid {}: {e}", h.pid1)),
+    };
+    // with the pidfd held, the pid is PID 1's or no one's
+    match probe(&format!("/proc/{}/ns/pid", h.pid1)) {
+        Probe::Gone => return Ok(None),
+        Probe::Is(n) if n != h.pidns => return Ok(None),
+        Probe::Is(_) => {}
+        Probe::Unknown(e) => return Err(e),
+    }
+    let joined = join(h)?;
+    drop(fd);
+    Ok(Some(joined))
+}
+
 /// Join a running holder: its three namespaces, each checked against the record.
 pub fn join(h: &Holder) -> Result<Joined, String> {
     Ok(Joined {
@@ -149,7 +173,7 @@ pub fn start(argv: &[String]) -> Result<(Holder, Child), String> {
         if start.elapsed() > Duration::from_secs(10) {
             let _ = child.kill();
             if let Some(pid1) = children(child.id()).first() {
-                kill_pid1(i32::try_from(*pid1).unwrap_or(0), None);
+                let _ = kill_pid1(i32::try_from(*pid1).unwrap_or(0), None);
             }
             let _ = child.wait();
             return Err("the run's PID namespace did not start within 10 s".into());
@@ -193,68 +217,169 @@ pub fn machines(h: &Holder, name: &str) -> Vec<i32> {
         .collect()
 }
 
+/// What a look at a /proc file found: there (the inode, or the text), confirmed absent (`ENOENT`, `ESRCH`: the
+/// process exited), or not told (any other error: an inspection failure, never taken as absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    Is(u64),
+    Gone,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Read {
+    Text(String),
+    Gone,
+    Unknown(String),
+}
+
+/// The process the error is about has exited (it was listed, then gone before it was read).
+pub fn exited(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+        || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+}
+
+fn probe(path: &str) -> Probe {
+    match fs::metadata(path) {
+        Ok(m) => Probe::Is(m.ino()),
+        Err(e) if exited(&e) => Probe::Gone,
+        Err(e) => Probe::Unknown(format!("{path}: {e}")),
+    }
+}
+
+fn read(path: &str) -> Read {
+    match fs::read_to_string(path) {
+        Ok(t) => Read::Text(t),
+        Err(e) if exited(&e) => Read::Gone,
+        Err(e) => Read::Unknown(format!("{path}: {e}")),
+    }
+}
+
 /// The processes in the holder's PID namespace that are not the holder's own (PID 1, the inner bubblewrap, the
-/// sleep): a machine of the VM, whatever its name, or an msb client. Empty when the holder is gone (the kernel ended
-/// everything in its namespace with it). `Err` when it can't be told: the holder may be ended only on `Ok` of none
-/// (review round 4, finding 1).
+/// sleep): a machine of the VM, whatever its name, or an msb client. Empty when the holder is confirmed gone (the
+/// kernel ended everything in its namespace with it). `Err` on any inspection failure (review round 5, finding 1):
+/// the holder may be ended only on `Ok` of none.
 pub fn occupants(h: &Holder) -> Result<Vec<i32>, String> {
-    if ino(&format!("/proc/{}/ns/pid", h.pid1)) != Some(h.pidns) {
-        return Ok(vec![]);
+    match probe(&format!("/proc/{}/ns/pid", h.pid1)) {
+        Probe::Gone => return Ok(vec![]),
+        Probe::Is(n) if n != h.pidns => return Ok(vec![]),
+        Probe::Is(_) => {}
+        Probe::Unknown(e) => return Err(e),
     }
-    let inner = fs::read_to_string(format!("/proc/{}/status", h.sleep))
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix("PPid:"))
-                .and_then(|v| v.trim().parse::<i32>().ok())
-        });
-    let procs: Vec<(i32, Option<u64>)> = fs::read_dir("/proc")
-        .map_err(|e| format!("/proc: {e}"))?
-        .flatten()
-        .filter_map(|e| {
-            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
-            Some((pid, ino(&format!("/proc/{pid}/ns/pid"))))
-        })
-        .collect();
-    Ok(others(h, inner, &procs))
+    let inner = match read(&format!("/proc/{}/status", h.sleep)) {
+        Read::Text(t) => field(&t, "PPid:").and_then(|v| v.parse::<i32>().ok()),
+        Read::Gone => None,
+        Read::Unknown(e) => return Err(e),
+    };
+    let uid = rustix::process::getuid().as_raw();
+    let mut out = vec![];
+    for e in fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))? {
+        let e = e.map_err(|e| format!("/proc: {e}"))?;
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        let status = read(&format!("/proc/{pid}/status"));
+        if occupant(h, uid, inner, pid, status, || {
+            probe(&format!("/proc/{pid}/ns/pid"))
+        })? {
+            out.push(pid);
+        }
+    }
+    Ok(out)
 }
 
-/// PROCS' pids (each with its PID namespace's inode, when it could be read) in the holder's namespace that are not
-/// PID 1, the sleep or the sleep's parent INNER (the inner bubblewrap). Without INNER, nothing but PID 1 and the
-/// sleep is the holder's.
-pub fn others(h: &Holder, inner: Option<i32>, procs: &[(i32, Option<u64>)]) -> Vec<i32> {
-    procs
-        .iter()
-        .filter(|(_, ns)| *ns == Some(h.pidns))
-        .map(|(pid, _)| *pid)
-        .filter(|pid| *pid != h.pid1 && *pid != h.sleep && Some(*pid) != inner)
-        .collect()
+fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+    status.lines().find_map(|l| l.strip_prefix(name)).map(str::trim)
 }
 
-/// End the holder, and with it every process in the run's PID namespace (the kernel kills them with PID 1). A holder
-/// already gone, or a pid that is another process now, is done.
-pub fn kill(h: &Holder) {
-    kill_pid1(h.pid1, Some(h.pidns));
+/// Whether PID, its /proc status STATUS, is in the holder's namespace and not the holder's own (PID 1, the sleep, its
+/// parent INNER; without INNER that parent counts). A process of another uid is not (the namespace's user namespace
+/// maps only the caller's, and no process in it gains privileges), nor one with a single `NSpid` (the host's
+/// namespace); else its namespace (NS, read only then: a process of the caller's that is not dumpable can't be read)
+/// says. A process that exited is not; any status or namespace that can't be read is an error.
+pub fn occupant(
+    h: &Holder,
+    uid: u32,
+    inner: Option<i32>,
+    pid: i32,
+    status: Read,
+    ns: impl FnOnce() -> Probe,
+) -> Result<bool, String> {
+    if pid == h.pid1 || pid == h.sleep || Some(pid) == inner {
+        return Ok(false);
+    }
+    let t = match status {
+        Read::Text(t) => t,
+        Read::Gone => return Ok(false),
+        Read::Unknown(e) => return Err(e),
+    };
+    let ids: Vec<u32> = field(&t, "Uid:")
+        .ok_or_else(|| format!("/proc/{pid}/status: no Uid"))?
+        .split_whitespace()
+        .map(|x| x.parse().map_err(|_| format!("/proc/{pid}/status: Uid")))
+        .collect::<Result<_, _>>()?;
+    if !ids.contains(&uid) {
+        return Ok(false);
+    }
+    let depth = field(&t, "NSpid:")
+        .ok_or_else(|| format!("/proc/{pid}/status: no NSpid"))?
+        .split_whitespace()
+        .count();
+    if depth <= 1 {
+        return Ok(false);
+    }
+    match ns() {
+        Probe::Is(n) => Ok(n == h.pidns),
+        Probe::Gone => Ok(false),
+        Probe::Unknown(e) => Err(e),
+    }
 }
 
-fn kill_pid1(pid1: i32, pidns: Option<u64>) {
+/// End the holder, and with it every process in the run's PID namespace (the kernel kills them with PID 1): SIGKILL
+/// through a pidfd, then its exit awaited on the pidfd (review round 5, finding 2). `Ok` once it has exited, or when
+/// it was gone already (the pid exited, or runs in another namespace now); `Err` when the signal fails or it has not
+/// exited within 10 s.
+pub fn kill(h: &Holder) -> Result<(), String> {
+    kill_pid1(h.pid1, Some(h.pidns))
+}
+
+fn kill_pid1(pid1: i32, pidns: Option<u64>) -> Result<(), String> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let Some(pid) = rustix::process::Pid::from_raw(pid1) else {
-        return;
+        return Ok(());
     };
-    let Ok(fd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) else {
-        return;
+    let fd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::SRCH) => return Ok(()),
+        Err(e) => return Err(format!("the holder (pid {pid1}): {e}")),
     };
-    let path = format!("/proc/{pid1}/ns/pid");
     // checked with the pidfd open: the pid can't be another process's while we hold it
-    if pidns.is_some_and(|n| ino(&path) != Some(n)) {
-        return;
+    if let Some(n) = pidns {
+        match probe(&format!("/proc/{pid1}/ns/pid")) {
+            Probe::Gone => return Ok(()),
+            Probe::Is(m) if m != n => return Ok(()),
+            Probe::Is(_) => {}
+            Probe::Unknown(e) => return Err(e),
+        }
     }
-    let _ = rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL);
-    let start = Instant::now();
-    while ino(&path).is_some_and(|n| pidns.is_none_or(|p| p == n))
-        && start.elapsed() < Duration::from_secs(10)
-    {
-        std::thread::sleep(Duration::from_millis(10));
+    match rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(e) => return Err(format!("the holder (pid {pid1}): SIGKILL: {e}")),
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let t = Timespec {
+            tv_sec: i64::try_from(left.as_secs()).unwrap_or(10),
+            tv_nsec: i64::from(left.subsec_nanos()),
+        };
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&t)) {
+            Ok(0) => return Err(format!("the holder (pid {pid1}) still runs 10 s after SIGKILL")),
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(format!("the holder (pid {pid1}): waiting: {e}")),
+        }
     }
 }
 
@@ -262,8 +387,9 @@ fn kill_pid1(pid1: i32, pidns: Option<u64>) {
 mod tests {
     use super::*;
 
-    /// Whatever else is in the holder's namespace counts, named or not; the holder's own three never do, and a
-    /// process of another namespace (or one whose namespace could not be read) is not in it.
+    /// Whatever else is in the holder's namespace counts, named or not; the holder's own three never do; a process of
+    /// another uid or of the host's namespace is not in it; one that exited is absent; anything that can't be read is
+    /// an inspection failure, never absence (review round 5, finding 1).
     #[test]
     fn what_else_is_in_the_namespace() {
         let h = Holder {
@@ -273,19 +399,95 @@ mod tests {
             user2: 2,
             pidns: 9,
         };
-        let procs = [
-            (100, Some(9)),
-            (101, Some(9)),
-            (102, Some(9)),
-            (7, Some(8)),
-            (8, None),
-        ];
-        assert_eq!(others(&h, Some(101), &procs), Vec::<i32>::new());
-        let mut busy = procs.to_vec();
-        busy.push((140, Some(9)));
-        assert_eq!(others(&h, Some(101), &busy), [140]);
+        let st = |uid: u32, nspid: &str| {
+            Read::Text(format!(
+                "Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nNSpid:\t{nspid}\n"
+            ))
+        };
+        let is = |n| move || Probe::Is(n);
+        let never = || -> Probe { panic!("the namespace read when the status settled it") };
+        // the holder's own
+        for pid in [100, 101, 102] {
+            assert_eq!(
+                occupant(&h, 1000, Some(101), pid, st(1000, "5 2"), is(9)),
+                Ok(false)
+            );
+        }
         // the inner bubblewrap unknown: it counts, so the holder stays
-        assert_eq!(others(&h, None, &procs), [101]);
+        assert_eq!(occupant(&h, 1000, None, 101, st(1000, "101 2"), is(9)), Ok(true));
+        // a machine, whatever its name, in the namespace
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 140, st(1000, "140 7"), is(9)),
+            Ok(true)
+        );
+        // another namespace; another uid; the host's namespace; exited
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 141, st(1000, "141 7"), is(8)),
+            Ok(false)
+        );
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 142, st(0, "142 7"), never),
+            Ok(false)
+        );
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 143, st(1000, "143"), never),
+            Ok(false)
+        );
+        assert_eq!(occupant(&h, 1000, Some(101), 144, Read::Gone, never), Ok(false));
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 145, st(1000, "145 3"), || Probe::Gone),
+            Ok(false)
+        );
+        // not told: errors, never absence
+        let e = occupant(&h, 1000, Some(101), 146, st(1000, "146 3"), || {
+            Probe::Unknown("/proc/146/ns/pid: Permission denied".into())
+        });
+        assert_eq!(e, Err("/proc/146/ns/pid: Permission denied".into()));
+        assert!(
+            occupant(
+                &h,
+                1000,
+                Some(101),
+                147,
+                Read::Unknown("/proc/147/status: EIO".into()),
+                never
+            )
+            .is_err()
+        );
+        assert!(occupant(&h, 1000, Some(101), 148, Read::Text("Name:\tx\n".into()), never).is_err());
+        // which errors are an exit
+        let os = |n: i32| std::io::Error::from_raw_os_error(n);
+        assert!(exited(&os(2)) && exited(&os(3)));
+        assert!(!exited(&os(13)) && !exited(&os(5)));
+    }
+
+    /// kill ends the process through its pidfd and returns once it has exited; a pid gone, or now in another
+    /// namespace, is done (a process of this test's own: a sleep, in this test's namespace).
+    #[test]
+    fn kill_waits_for_the_exit() {
+        let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {
+            eprintln!("skipped: no sleep on PATH");
+            return;
+        };
+        let pid = i32::try_from(child.id()).unwrap();
+        let pidns = ino(&format!("/proc/{pid}/ns/pid")).unwrap();
+        let h = Holder {
+            pid1: pid,
+            sleep: pid,
+            user: 1,
+            user2: 2,
+            pidns,
+        };
+        // a holder in another namespace (this inode never matches): done, nothing signalled
+        let other = Holder {
+            pidns: pidns + 1,
+            ..h
+        };
+        assert_eq!(kill(&other), Ok(()));
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(kill(&h), Ok(()));
+        let s = child.wait().unwrap();
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&s), Some(9));
     }
 
     #[test]
@@ -326,6 +528,8 @@ mod tests {
             pidns: 3,
         };
         assert!(machines(&h, "pot-7446-dead001f").is_empty());
+        // the pid runs in another PID namespace (this test's): the holder is confirmed gone, not joined
+        assert!(attach(&h).unwrap().is_none());
         let e = join(&h).err().unwrap();
         assert!(e.contains("is not the run's"), "{e}");
     }

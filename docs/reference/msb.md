@@ -271,7 +271,8 @@ already collected kept; pot leaves the run's `after` pending, shows the line, an
   not yet collected recorded `unreachable: msb start: …`;
 - the collect is still incomplete: an item failed again (`the collect is still incomplete (its disk is kept): FILE
   failed: …`);
-- the run's holder could not be started or joined.
+- the run's holder could not be started, or the recorded one could not be joined though it may still run (`the
+  run's holder (pid N) could not be joined, so it is kept: …`): nothing replaces it or its record.
 
 **Final**, then the event: every item collected (or `none`), an item over its cap (collecting again would find the
 same), or msb listing the VMs without it (`gone: msb has no such VM`, what was collected before kept). Its plan gone
@@ -306,7 +307,11 @@ Then:
    invalid) and its record `holder`, only once its PID namespace provably holds nothing but the holder's own three
    processes. Anything else there, a machine whatever its name or an msb client, keeps both: `kept the run's holder
    (pid N): its VM still runs, which cleanup could not establish stopped (pid M in its namespace)`; so does a
-   namespace that can't be read (`… what runs in it can't be told: …`). This is done before step 3. Then
+   namespace that can't be fully inspected (`… what runs in it can't be told: …`: any error listing `/proc` or
+   reading a process's status or namespace but its exit; a process of another uid, or with a single `NSpid`, is
+   not in it), and a record that can't be read. The holder is ended with SIGKILL through a pidfd and its exit
+   awaited on the pidfd; only then does its record go (`… still runs 10 s after SIGKILL` keeps both). This is done
+   before step 3. Then
    `create.argv`, and, once the VM is gone for certain, `plan.json`, `started`, `created`, `name` and `msb/home`. A kept disk keeps `started`, so a second cleanup keeps it too, and
    `plan.json`, so `after` can still recover from it. `collect.json` and `status` stay.
 
@@ -368,7 +373,8 @@ in it, ends with PID 1. `run` ends it once the VM is stopped, `after` and `clean
 machine of the VM runs in it (msb's stop failed, or `after` couldn't tell how the VM was): killing it then would
 crash the VM. Nor is a machine waited for and killed after a stop msb said failed.
 A killed `run` (SIGKILL) leaves the holder and the VM running, and `after` joins them. A holder that
-died (killed, or its sleep ran out) takes the VM with it: `after` starts a new holder and `msb start`s the VM from
+died (killed, or its sleep ran out) takes the VM with it: once that is confirmed (PID 1 has exited, or its pid now
+runs in another PID namespace), `after` starts a new holder in place of the recorded one and `msb start`s the VM from
 its disk there. **What the guest had not yet written to the VM's disk is lost in such a crash** (a commit seconds
 old may be among it: the guest's kernel writes back after a few seconds); everything on the disk comes back. In a
 new namespace pids start again from 1, so a crashed VM's recorded pid can name a live process there, and msb then

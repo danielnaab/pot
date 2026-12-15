@@ -165,8 +165,19 @@ impl Files {
         serde_json::from_slice(&read_own(&self.look("collect.json")).ok()?).ok()
     }
     /// The run's holder, as `msb/holder` records it.
-    fn holder(&self) -> Option<holder::Holder> {
-        holder::Holder::parse(&String::from_utf8(read_own(&self.at("holder")).ok()?).ok()?)
+    /// `msb/holder`, strictly: none recorded (`Ok(None)`), or a record that can't be read or is not one pot-msb wrote
+    /// (`Err`: a holder may be running, and nothing may replace it).
+    fn holder_record(&self) -> Result<Option<holder::Holder>, String> {
+        let path = self.at("holder");
+        match read_own(&path) {
+            Ok(b) => String::from_utf8(b)
+                .ok()
+                .and_then(|t| holder::Holder::parse(&t))
+                .map(Some)
+                .ok_or_else(|| format!("{} is not a holder's record", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
@@ -787,12 +798,13 @@ impl Drop for Vm {
         if !holder::occupants(&self.holder).is_ok_and(|o| o.is_empty()) {
             return;
         }
-        holder::kill(&self.holder);
+        // the record goes only with the holder (round 5, finding 2)
+        let ended = holder::kill(&self.holder).is_ok();
         if let Some(c) = &mut self.child {
             let _ = c.kill();
             let _ = c.wait();
         }
-        if read_own(&self.record).ok().as_deref() == Some(self.holder.line().as_bytes()) {
+        if ended && read_own(&self.record).ok().as_deref() == Some(self.holder.line().as_bytes()) {
             let _ = fs::remove_file(&self.record);
         }
     }
@@ -1141,10 +1153,23 @@ fn vm_for(cfg: &Config, f: &Files, plan: Plan, fresh: bool) -> Result<Vm, String
         .ok_or("msb/name is missing or not a name pot-msb made (run prepare first)")?;
     let confine = Confine::new(cfg)?;
     let record = f.at("holder");
-    let running = (!fresh)
-        .then(|| f.holder())
-        .flatten()
-        .and_then(|h| holder::join(&h).ok().map(|j| (h, j)));
+    // the recorded holder, joined; a new one only where it is confirmed gone (or `run`'s, FRESH): one that can't be
+    // joined but may be running keeps its record, and this fails (round 5, finding 1)
+    let running = if fresh {
+        None
+    } else {
+        match f.holder_record()? {
+            None => None,
+            Some(h) => holder::attach(&h)
+                .map_err(|e| {
+                    format!(
+                        "the run's holder (pid {}) could not be joined, so it is kept: {e}",
+                        h.pid1
+                    )
+                })?
+                .map(|j| (h, j)),
+        }
+    };
     let (holder, joined, child) = if let Some((h, j)) = running {
         (h, j, None)
     } else {
@@ -1160,7 +1185,7 @@ fn vm_for(cfg: &Config, f: &Files, plan: Plan, fresh: bool) -> Result<Vm, String
         match placed.and_then(|()| holder::join(&h)) {
             Ok(j) => (h, j, Some(child)),
             Err(e) => {
-                holder::kill(&h);
+                let _ = holder::kill(&h);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e);
@@ -1860,14 +1885,24 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     // not be named) only once its namespace provably holds nothing but the holder: whatever else runs there, named or
     // not, or a namespace that can't be read, keeps it and its record, for `after` (round 4, finding 1)
     let mut placed = vec!["create.argv"];
-    let holder_free = match f.holder() {
-        None => true,
-        Some(h) => match holder::occupants(&h) {
-            Ok(o) if o.is_empty() => {
-                holder::kill(&h);
-                placed.push("holder");
-                true
-            }
+    let holder_free = match f.holder_record() {
+        Ok(None) => true,
+        Err(e) => {
+            kept.push(format!("kept the run's holder: {e}"));
+            false
+        }
+        Ok(Some(h)) => match holder::occupants(&h) {
+            // its record goes only once it has exited (round 5, finding 2)
+            Ok(o) if o.is_empty() => match holder::kill(&h) {
+                Ok(()) => {
+                    placed.push("holder");
+                    true
+                }
+                Err(e) => {
+                    kept.push(format!("kept the run's holder (pid {}): {e}", h.pid1));
+                    false
+                }
+            },
             Ok(o) => {
                 kept.push(format!(
                     "kept the run's holder (pid {}): its VM still runs, which cleanup could not establish stopped (pid {} in its namespace)",

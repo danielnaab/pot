@@ -17,7 +17,7 @@ clap = { version = "4.5", features = ["derive"] }   # the CLI (family convention
 serde = { version = "1", features = ["derive"] }    # the config, plan.json and collect.json
 serde_json = "1"                                    # reading and writing them; probe's output
 signal-hook = { version = "0.3", default-features = false } # run: SIGTERM and SIGHUP caught without unsafe, so the VM's command is stopped and its commits collected
-rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] } # the run's lock (flock), umask 077, KVM's device numbers, stopping an msb process, without unsafe
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "event"] } # the run's lock (flock), umask 077, KVM's device numbers, stopping an msb process, waiting on a pidfd, without unsafe
 
 [dev-dependencies]
 trycmd = "0.15"                                     # Markdown CLI transcripts (docs/reference/msb/)
