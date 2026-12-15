@@ -228,7 +228,8 @@ pub enum Probe {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Read {
-    Text(String),
+    /// The file's bytes: a status's `Name` may be any bytes, its numeric fields are ASCII.
+    Text(Vec<u8>),
     Gone,
     Unknown(String),
 }
@@ -248,7 +249,7 @@ fn probe(path: &str) -> Probe {
 }
 
 fn read(path: &str) -> Read {
-    match fs::read_to_string(path) {
+    match fs::read(path) {
         Ok(t) => Read::Text(t),
         Err(e) if exited(&e) => Read::Gone,
         Err(e) => Read::Unknown(format!("{path}: {e}")),
@@ -288,8 +289,14 @@ pub fn occupants(h: &Holder) -> Result<Vec<i32>, String> {
     Ok(out)
 }
 
-fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
-    status.lines().find_map(|l| l.strip_prefix(name)).map(str::trim)
+/// A status field's value (NAME `Uid:`, `NSpid:`, `PPid:`), from the bytes: only that line need be ASCII, never the
+/// rest (a process's `Name` may be any bytes). None when the field is missing or its value is not text.
+fn field<'a>(status: &'a [u8], name: &str) -> Option<&'a str> {
+    status
+        .split(|b| *b == b'\n')
+        .find_map(|l| l.strip_prefix(name.as_bytes()))
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .map(str::trim)
 }
 
 /// Whether PID, its /proc status STATUS, is in the holder's namespace and not the holder's own (PID 1, the sleep, its
@@ -400,9 +407,7 @@ mod tests {
             pidns: 9,
         };
         let st = |uid: u32, nspid: &str| {
-            Read::Text(format!(
-                "Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nNSpid:\t{nspid}\n"
-            ))
+            Read::Text(format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nNSpid:\t{nspid}\n").into_bytes())
         };
         let is = |n| move || Probe::Is(n);
         let never = || -> Probe { panic!("the namespace read when the status settled it") };
@@ -455,6 +460,27 @@ mod tests {
             .is_err()
         );
         assert!(occupant(&h, 1000, Some(101), 148, Read::Text("Name:\tx\n".into()), never).is_err());
+        // a Name that is not UTF-8 (any process may name itself so): the ASCII fields are read all the same
+        let mut odd = b"Name:\t\xff\xfeodd\n".to_vec();
+        odd.extend_from_slice(b"Uid:\t1000\t1000\t1000\t1000\nNSpid:\t150 7\nPPid:\t1\n");
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 150, Read::Text(odd.clone()), is(9)),
+            Ok(true)
+        );
+        let host = [
+            b"Name:\t\xff\n".as_slice(),
+            b"Uid:\t1000\t1000\t1000\t1000\nNSpid:\t151\n",
+        ]
+        .concat();
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 151, Read::Text(host), never),
+            Ok(false)
+        );
+        // a missing field is still an error
+        let no_nspid = [b"Name:\t\xff\n".as_slice(), b"Uid:\t1000\t1000\t1000\t1000\n"].concat();
+        assert!(occupant(&h, 1000, Some(101), 152, Read::Text(no_nspid), never).is_err());
+        assert_eq!(field(&odd, "PPid:"), Some("1"));
+        assert_eq!(field(&odd, "Gid:"), None);
         // which errors are an exit
         let os = |n: i32| std::io::Error::from_raw_os_error(n);
         assert!(exited(&os(2)) && exited(&os(3)));
