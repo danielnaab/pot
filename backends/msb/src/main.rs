@@ -14,6 +14,7 @@ mod holder;
 mod lifecycle;
 mod plan;
 mod probe;
+mod vsock;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -287,7 +288,7 @@ fn paths(cfg: &Config) -> Result<plan::Paths, String> {
     })
 }
 
-fn make_plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refusal> {
+fn make_plan(cfg: &Config, rundir: &Path, print: bool) -> Result<(Policy, Launch, Plan), Refusal> {
     let (p, l) = load(rundir)?;
     let refuse = |m: String| Refusal::new(&p.context, m);
     let paths = paths(cfg).map_err(refuse)?;
@@ -308,6 +309,8 @@ fn make_plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refu
         guest_closure: &guest,
         rundir: &abs.to_string_lossy(),
         limits,
+        // --print reads the config and its closure files only
+        net: &probe::net_tools(cfg, !print),
     })
     .map_err(|gaps| {
         refuse(format!(
@@ -437,10 +440,12 @@ fn create_args(plan: &Plan, name: &str, image_ref: &str) -> Vec<String> {
         &format!("{}s", l.max_duration + config::BACKSTOP_SECS),
         "-v",
         &format!("{}:/nix/store:ro", confine::STORE),
-        image_ref,
     ]
     .map(String::from)
-    .to_vec()
+    .into_iter()
+    .chain(vsock::create_args(&plan.routes))
+    .chain([image_ref.to_string()])
+    .collect()
 }
 
 fn random4() -> Result<[u8; 4], String> {
@@ -454,7 +459,7 @@ fn random4() -> Result<[u8; 4], String> {
 
 #[allow(clippy::too_many_lines)] // what prepare checks and places, in order
 fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
-    let (p, l, mut plan) = make_plan(cfg, rundir)?;
+    let (p, l, mut plan) = make_plan(cfg, rundir, print)?;
     let refuse = |m: String| Refusal::new(&p.context, m);
     let image_ref = cfg
         .image_ref
@@ -598,17 +603,54 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
             "--userns HOLDER_USERNS --userns2 SLEEP_USERNS --pidns HOLDER_PIDNS"
         )
     );
+    let store = if plan.whole_store {
+        format!(
+            "--ro-bind /nix/store {} (the whole store: the nix binding)",
+            confine::STORE
+        )
+    } else {
+        format!(
+            "--perms 0755 --dir {} and --ro-bind P {}/NAME for each of {} store paths (the guest's /nix/store)",
+            confine::STORE,
+            confine::STORE,
+            plan.store.len()
+        )
+    };
+    let vsock_bind = if plan.routes.is_empty() {
+        String::new()
+    } else {
+        format!(", --ro-bind $RUNDIR/{} {}", vsock::FOLDER, confine::VSOCK)
+    };
     let _ = writeln!(
         out,
         "# and --ro-bind P P for each of {} store paths (msb's closure); load adds --ro-bind IMAGE {}; create and \
-         start add --perms 0755 --dir {} and --ro-bind P {}/NAME for each of {} store paths (the guest's /nix/store) \
-         and no --die-with-parent; exec adds --new-session unless it runs with -t",
+         start add {store}{vsock_bind} and no --die-with-parent; exec adds --new-session unless it runs with -t",
         c.closure.len(),
         confine::IMAGE,
-        confine::STORE,
-        confine::STORE,
-        plan.store.len()
     );
+    // the host helpers, started before the VM boots, each in RUNDIR/msb/vsock
+    let h = &plan.helpers;
+    for (what, argv) in [
+        ("the proxy", &h.proxy),
+        ("the broker", &h.broker),
+        ("the nix relay", &h.nix_relay),
+    ] {
+        if let Some(a) = argv {
+            let _ = writeln!(
+                out,
+                "# {what}, on the host in $RUNDIR/{}: {}",
+                vsock::FOLDER,
+                words(a)
+            );
+        }
+    }
+    if let Some(script) = &h.nix_script {
+        let line = script.lines().find(|l| l.starts_with("exec ")).unwrap_or(script);
+        let _ = writeln!(out, "# its ./nix-relay, written there first (0500): {line}");
+    }
+    if let Some(a) = &h.clear {
+        let _ = writeln!(out, "# when the command ends, the pane is cleared: {}", words(a));
+    }
     let image = cfg.image.clone().unwrap_or_default();
     let _ = writeln!(
         out,
@@ -675,9 +717,14 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     );
     let _ = writeln!(
         out,
-        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system --anchored --no-wildcards --exclude=./.git/config --exclude=./.git/modules/NAME/config… -cf - .; then the git configs with no URL (remote.*.url, pushurl, submodule.*.url, url.*.insteadOf) | msb exec --stream -u {ug} NAME -- {} -C {} --ignore-zeros -xf -",
+        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system --anchored --no-wildcards --exclude=./.git/config --exclude=./.git/modules/NAME/config… -cf - .; then the git configs {} | msb exec --stream -u {ug} NAME -- {} -C {} --ignore-zeros -xf -",
         quote(&paths.tar),
         quote(&plan.clone),
+        if plan.keep_urls {
+            "with no pushurl or url.*.insteadOf (git.fetch: the clone's remote.*.url and submodule.*.url stay)"
+        } else {
+            "with no URL (remote.*.url, pushurl, submodule.*.url, url.*.insteadOf)"
+        },
         quote(&paths.tar),
         quote(&plan.workspace)
     );
@@ -702,6 +749,13 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         ),
         plan.pins.len()
     );
+    if !plan.relay_args.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}   # the guest's relays, as root, before the command",
+            exec("0:0", "RELAYS", &plan.relay_args)
+        );
+    }
     let _ = writeln!(
         out,
         "{} < (the run's variables, NUL-separated: {})",
@@ -1264,8 +1318,15 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     }
     f.mark("created")?;
     reached.created = true;
-    vm.msb(&Shape::Boot(p.store.clone()), &argv)
-        .map_err(|e| format!("msb create: {e}"))?;
+    // WP3: vsock Some(RUNDIR/msb/vsock) once run makes the folder and starts the helpers
+    vm.msb(
+        &Shape::Boot {
+            store: p.store_shape(),
+            vsock: None,
+        },
+        &argv,
+    )
+    .map_err(|e| format!("msb create: {e}"))?;
     // the guest's own kernel, before anything of the run's enters it
     let mut setup = vec![
         p.tools_path.clone(),
@@ -1418,7 +1479,8 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
 /// The clone's git configs as the seed carries them (the top's `.git/config` and each scion's
 /// `.git/modules/NAME/config`), copied into DIR at the same paths with every URL removed: `remote.*.url` and
 /// `pushurl`, `submodule.*.url` and `url.*.insteadOf` (a remote's or a mirror's URL can hold a credential or a signed
-/// query, and the guest is offline). A submodule whose URL went stays active (`submodule.NAME.active`), as its URL
+/// query, and the guest is offline); with a git.fetch binding the clone's `remote.*.url` and `submodule.*.url` stay
+/// (`Plan::seed_url_keys`). A submodule whose URL went stays active (`submodule.NAME.active`), as its URL
 /// made it. Host git, on pot's own copies only, reading no config but the file; no value is ever an argument.
 /// The paths written, relative (`./.git/config`, …).
 /// A config that is not there is not carried; any other read error (an unreadable file, one that is not a regular
@@ -1451,7 +1513,7 @@ fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> 
                 .output()
                 .map_err(|e| format!("can't run {git}: {e}"))
         };
-        let names = cfg(&["-z", "--name-only", "--get-regexp", lifecycle::URL_KEYS])?;
+        let names = cfg(&["-z", "--name-only", "--get-regexp", p.seed_url_keys()])?;
         // 1: none matched
         if !names.status.success() && names.status.code() != Some(1) {
             return Err(format!(
@@ -1724,7 +1786,10 @@ fn recover(cfg: &Config, f: &Files) -> Result<(), Again> {
         Some(_) => {
             // stopped or crashed: started again with its disk, in the run's namespace, as its create was
             if let Err(e) = vm.msb(
-                &Shape::Boot(vm.plan.store.clone()),
+                &Shape::Boot {
+                    store: vm.plan.store_shape(),
+                    vsock: None,
+                },
                 &["start".into(), vm.name.clone()],
             ) {
                 let _ = vm.stop();
@@ -1998,6 +2063,11 @@ fn empty_plan() -> Plan {
             bundle_max: 0,
             max_duration: 0,
         },
+        whole_store: false,
+        routes: vec![],
+        helpers: plan::Helpers::default(),
+        relay_args: vec![],
+        keep_urls: false,
     }
 }
 

@@ -1,0 +1,39 @@
+{
+  "argv": [
+    "agent"
+  ],
+  "cwd": "/tmp/pot-test/nc",
+  "home": "/home/u",
+  "user": "u",
+  "group": "users",
+  "uid": 1000,
+  "gid": 100,
+  "closure": [
+    "/nix/store/zwplch93wbpj82bp7riwaixmdx2xi0ah-coreutils-9.7",
+    "/nix/store/scikhwasnkiqmjsi9iczrrx59bwbn379-pot-kits"
+  ],
+  "git": {
+    "name": "U",
+    "email": "u@example.test"
+  },
+  "xdgRuntime": "/run/user/1000",
+  "potBin": "/nix/store/7v2kq1n2h0b8yq1d4l3s1w8d0m2c9x3a-pot/bin",
+  "resolve": {},
+  "pane": "%7",
+  "hostTools": {
+    "tmux": "/nix/store/t1m2u3x4a5b6c7d8e9f0g1h2i3j4k5l6-tmux-3.5a/bin/tmux",
+    "ssh": "/nix/store/s9s8h7a6b5c4d3e2f1g0h9i8j7k6l5m4-openssh-10.0p2/bin/ssh",
+    "workmux": "/nix/store/m4w5x6y7z8a9b0c1d2e3f4g5h6i7j8k9-workmux-0.1/bin/workmux",
+    "nix": "/nix/store/n0i1x2a3b4c5d6e7f8g9h0i1j2k3l4m5-nix-2.34.6/bin/nix"
+  },
+  "clone": {
+    "base": "4f1c2b7e9a0d3c5b8e6f1a2d4c7b9e0f3a5d8c1b",
+    "scions": [
+      {
+        "name": "scions/nkp",
+        "path": "scions/nkp",
+        "commit": "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d"
+      }
+    ]
+  }
+}

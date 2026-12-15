@@ -1,7 +1,8 @@
-//! The run's plan: a pure function of the policy, the launcher's facts, the config's store paths and the run folder's
-//! path. Everything this slice can't carry out is a gap, all of them said in one refusal (the container's form). The
-//! plan is what `prepare` writes as `msb/plan.json` (with the clone's pins, mapped onto the workspace's path) and what
-//! `run` carries out.
+//! The run's plan: a pure function of the policy, the launcher's facts, the config's store paths and programs (and
+//! what probe.rs found of them) and the run folder's path. Everything this backend can't carry out is a gap, all of
+//! them said in one refusal (the container's form). The plan is what `prepare` writes as `msb/plan.json` (with the
+//! clone's pins, mapped onto the workspace's path) and what `run` carries out: with the network or a relay binding,
+//! its vsock routes, the host helpers' argv and the guest relays' arguments too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,8 +11,9 @@ use pot_backend::policy::Policy;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Limits;
-use crate::confine::store_top;
+use crate::confine::{Store, store_top};
 use crate::guest::Pin;
+use crate::vsock::Route;
 
 /// The store paths and programs the plan names (the config's).
 #[derive(Debug, Clone)]
@@ -27,6 +29,26 @@ pub struct Paths {
     pub mount: String,
 }
 
+/// The network's and the relays' programs (the config's, `None` when it names none), their closures' lines, and what
+/// probe.rs found missing of them ([`crate::probe::net_tools`]).
+#[derive(Debug, Clone, Default)]
+pub struct NetTools {
+    pub python: Option<String>,
+    pub proxy: Option<String>,
+    pub broker: Option<String>,
+    pub shim: Option<String>,
+    pub socat: Option<String>,
+    pub setpriv: Option<String>,
+    pub net_closure: Vec<String>,
+    pub shim_closure: Vec<String>,
+    /// [`crate::probe::net_gaps`]: empty, the network is carried out (and probe lists private-proxy).
+    pub net_gaps: Vec<String>,
+    /// [`crate::probe::broker_gaps`]: empty, status.relay and git.fetch are.
+    pub broker_gaps: Vec<String>,
+    /// [`crate::probe::relay_gaps`]: what every route needs (nix's relay).
+    pub relay_gaps: Vec<String>,
+}
+
 pub struct Inputs<'a> {
     pub policy: &'a Policy,
     pub launch: &'a Launch,
@@ -37,6 +59,7 @@ pub struct Inputs<'a> {
     /// The run folder's real path.
     pub rundir: &'a str,
     pub limits: Limits,
+    pub net: &'a NetTools,
 }
 
 /// One scion of the clone: its git directory's name under `.git/modules`, its path, the commit the clone records.
@@ -82,6 +105,37 @@ pub struct Plan {
     /// The fixed files in the home (each bound read-only); the clone's pins, added by `prepare` (pins.py clone).
     pub pins: Vec<Pin>,
     pub limits: PlanLimits,
+    /// With a nix binding: the guest's `/nix/store` is the host's whole store, read-only (`Store::Whole`), so the
+    /// host daemon's new outputs appear in it. Each of the fields below defaults, so a plan.json written before them
+    /// loads for recovery as an offline run's.
+    #[serde(default)]
+    pub whole_store: bool,
+    /// The vsock routes (`RUNDIR/msb/vsock/SOCK` at PORT), in the table's order ([`crate::vsock::PORTS`]).
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    /// The host helpers `run` starts before the VM boots, in `RUNDIR/msb/vsock`.
+    #[serde(default)]
+    pub helpers: Helpers,
+    /// [`crate::guest::RELAYS`]' arguments (`PATH UID GID SOCAT PYTHON SHIM ROUTE…`): empty with no route.
+    #[serde(default)]
+    pub relay_args: Vec<String>,
+    /// With a git.fetch binding the seed keeps the clone's `remote.*.url` and `submodule.*.url` (lead decision 1):
+    /// [`Plan::seed_url_keys`].
+    #[serde(default)]
+    pub keep_urls: bool,
+}
+
+/// The host helpers' argv, each run in `RUNDIR/msb/vsock` (its sockets relative there): pot's proxy (`proxy.sock`),
+/// its broker (`relay.sock`, `git.sock`), the nix relay (`nix.sock`, running `nix-relay`, `nix_script`, which `run`
+/// writes there first) and, with status.relay, workmux and a pane, what clears the pane when the command ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Helpers {
+    pub proxy: Option<Vec<String>>,
+    pub broker: Option<Vec<String>>,
+    pub nix_relay: Option<Vec<String>>,
+    pub nix_script: Option<String>,
+    pub clear: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,13 +164,61 @@ fn in_home(home: &str, v: &str) -> String {
 /// A sibling's or a pre-commit hook's variables, set last (bwrap's `run`).
 const HOOK_ENV: &[&str] = &["GIT_INDEX_FILE", "GIT_PREFIX"];
 
-/// What the gaps' list says of each binding's capability.
-fn binding_gap(cap: &str) -> String {
+/// The proxy's URL in the guest: socat relays 127.0.0.1:3128 to the host's proxy over vsock.
+pub const PROXY_URL: &str = "http://127.0.0.1:3128";
+
+/// The variables bwrap's `run_env` sets to the proxy's URL in a run with the network.
+const PROXY_VARS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+fn is_proxy_var(n: &str) -> bool {
+    PROXY_VARS.contains(&n) || n == "NO_PROXY" || n == "no_proxy"
+}
+
+/// The git config keys the seed removes with a git.fetch binding (lead decision 1): `remote.*.pushurl` and the
+/// mirrors (`url.*.insteadOf`, `pushInsteadOf`), never `remote.*.url` or `submodule.*.url` (pot's clone holds them
+/// with no credential, query or fragment since 0.12.0). Without git.fetch, `lifecycle::URL_KEYS`: every URL.
+pub const FETCH_URL_KEYS: &str = r"^(remote\..*\.pushurl|url\..*\.(insteadof|pushinsteadof))$";
+
+/// What the gaps' list says of each binding's capability, given what probe.rs found of the programs (NET) and
+/// launch.json's host tools.
+fn binding_gaps(cap: &str, p: &Policy, l: &Launch, net: &NetTools) -> Vec<String> {
+    let programs = |what: &str, g: &[String]| {
+        format!("a {cap} binding (the config's {what} programs: {})", g.join(", "))
+    };
+    let mut out = vec![];
     match cap {
-        "credential" => "a credential binding (credentials come later)".into(),
-        "mcp" => "an mcp binding (credentials come later)".into(),
-        other => format!("a {other} binding"),
+        "credential" => out.push("a credential binding (credentials come later)".into()),
+        "mcp" => out.push("an mcp binding (credentials come later)".into()),
+        "status.relay" | "git.fetch" => {
+            if !net.broker_gaps.is_empty() {
+                out.push(programs("broker", &net.broker_gaps));
+            }
+            if cap == "git.fetch" && l.host_tools.ssh.is_none() {
+                out.push("git.fetch's broker needs ssh on the host's PATH".into());
+            }
+        }
+        "nix" => {
+            if !net.relay_gaps.is_empty() {
+                out.push(programs("relay", &net.relay_gaps));
+            }
+            if l.host_tools.nix.is_none() {
+                out.push("the nix capability's relay needs nix on the host's PATH".into());
+            }
+            // core drops closure-store for a nix run: only a hand-made policy has both
+            if p.proves("closure-store") {
+                out.push("closure-store with the nix binding (it shares the whole store)".into());
+            }
+        }
+        other => out.push(format!("a {other} binding")),
     }
+    out
 }
 
 /// The path is absolute and plain: no `.` or `..` part, no empty part, no trailing slash.
@@ -143,12 +245,10 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     if p.mode == "clone" && p.access != "write" {
         gaps.push(format!("a clone with access {} (a clone is written)", p.access));
     }
-    for g in p
-        .backend
-        .proved
-        .iter()
-        .filter(|g| !crate::probe::GUARANTEES.contains(&g.as_str()))
-    {
+    // private-proxy only where the config's proxy programs are there (probe lists it then)
+    for g in p.backend.proved.iter().filter(|g| {
+        !crate::probe::KNOWN.contains(&g.as_str()) || (*g == "private-proxy" && !i.net.net_gaps.is_empty())
+    }) {
         gaps.push(format!("the {g} guarantee"));
     }
     let net: Vec<&str> = p
@@ -156,11 +256,17 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
         .filter(|n| n.class == "reach")
         .map(|n| n.value.as_str())
         .collect();
-    if !net.is_empty() {
-        gaps.push(format!("the network ({}: this slice is offline)", net.join(", ")));
+    if !net.is_empty() && !i.net.net_gaps.is_empty() {
+        gaps.push(format!(
+            "the network ({}: the config's proxy programs: {})",
+            net.join(", "),
+            i.net.net_gaps.join(", ")
+        ));
     }
     let caps: BTreeSet<&str> = p.bindings.iter().map(|b| b.capability.as_str()).collect();
-    gaps.extend(caps.iter().map(|c| binding_gap(c)));
+    for c in &caps {
+        gaps.extend(binding_gaps(c, p, l, i.net));
+    }
     let state: Vec<&str> = p
         .effective("state")
         .filter_map(|s| s.at.as_deref())
@@ -283,6 +389,9 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     if !gaps.is_empty() {
         return Err(gaps);
     }
+    let routes = crate::vsock::routes(p);
+    let has = |c: &str| caps.contains(c);
+    let shims = has("status.relay") || has("git.fetch");
     let (set, pass, defaults) = environment(i);
     let hidden: String = p
         .effective("hidden")
@@ -299,6 +408,15 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
         .chain(p.effective("package").map(|x| x.value.as_str()))
         .chain(p.effective("file").filter_map(|x| x.source.as_deref()))
         .chain(l.pot_bin.as_deref())
+        // the guest's relays (socat) with any route; the shims (python, shim.py) with status.relay or git.fetch
+        .chain(
+            i.net
+                .net_closure
+                .iter()
+                .filter(|_| !routes.is_empty())
+                .map(String::as_str),
+        )
+        .chain(i.net.shim_closure.iter().filter(|_| shims).map(String::as_str))
         .chain(
             [
                 &i.paths.sh,
@@ -323,6 +441,22 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             tools.push(d);
         }
     }
+    let tools_path = tools.join(":");
+    let relay_args = if routes.is_empty() {
+        vec![]
+    } else {
+        let mut v = vec![
+            tools_path.clone(),
+            l.uid.to_string(),
+            l.gid.to_string(),
+            i.net.socat.clone().unwrap_or_default(),
+            i.net.python.clone().unwrap_or_default(),
+            i.net.shim.clone().unwrap_or_default(),
+        ];
+        v.extend(crate::vsock::guest_ends(&routes));
+        v
+    };
+    let helpers = helpers(i, !net.is_empty(), &net);
     Ok(Plan {
         context: p.context.clone(),
         run: p.run.clone(),
@@ -344,7 +478,7 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
         hidden,
         pot_bin: l.pot_bin.as_ref().map(|b| b.trim_end_matches('/').to_string()),
         store: store.into_iter().collect(),
-        tools_path: tools.join(":"),
+        tools_path,
         pins,
         limits: PlanLimits {
             cpus: i.limits.cpus,
@@ -353,12 +487,142 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             bundle_max: i.limits.bundle_max,
             max_duration: i.limits.max_duration,
         },
+        whole_store: has("nix"),
+        routes,
+        helpers,
+        relay_args,
+        keep_urls: has("git.fetch"),
     })
 }
 
-/// The run's environment (the container's `environment`, bwrap's `run_env`, less the bindings and the network): pot's
-/// values, then the names passed from the host (TERM and COLORTERM, and the env items), each with pot's value as its
-/// default; a sibling's or a hook's variables last.
+/// The host helpers' argv (design §5). WP1 STUB: these mirror the container's builders (`render.rs`'s `proxy_argv`,
+/// `broker_argv`, the nix relay's) until `pot_backend::helpers` holds them; replace each with the shared one then.
+/// The broker gets the opt-in limits (lead decision 2: `--max-status 4`, `--max-fetches 8`); the nix relay runs under
+/// setpriv's `--pdeathsig` with at most 8 connections at once.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)] // the container's three builders; p, l, t, v, w: its names
+fn helpers(i: &Inputs, net: bool, allow: &[&str]) -> Helpers {
+    let (p, l, t) = (i.policy, i.launch, i.net);
+    let has = |c: &str| p.bindings.iter().any(|b| b.capability == c);
+    let denials = format!("{}/denials", i.rundir.trim_end_matches('/'));
+    let python = t.python.clone().unwrap_or_default();
+    let proxy = net.then(|| {
+        let mut v: Vec<String> = [
+            python.as_str(),
+            "-I",
+            "-S",
+            t.proxy.as_deref().unwrap_or_default(),
+            "proxy.sock",
+            "--denials",
+            &denials,
+            "--context",
+            &p.context,
+        ]
+        .map(String::from)
+        .to_vec();
+        if let (Some(tmux), Some(pane)) = (&l.host_tools.tmux, &l.pane) {
+            v.extend(["--tmux".to_string(), tmux.clone(), "--pane".into(), pane.clone()]);
+        }
+        v.extend([
+            "--fix".to_string(),
+            l.net_fix
+                .clone()
+                .unwrap_or_else(|| "the repo kit's requests.network".into()),
+        ]);
+        if l.sibling_of.as_ref().is_some_and(|s| !s.is_null()) {
+            v.extend(["--sibling".to_string(), "1".into()]);
+        }
+        v.extend(allow.iter().map(|a| (*a).to_string()));
+        v
+    });
+    let broker = (has("status.relay") || has("git.fetch")).then(|| {
+        let mut v: Vec<String> = [
+            python.as_str(),
+            "-I",
+            "-S",
+            t.broker.as_deref().unwrap_or_default(),
+            "--context",
+            &p.context,
+            "--denials",
+            &denials,
+        ]
+        .map(String::from)
+        .to_vec();
+        if has("status.relay") {
+            v.extend(["--status".to_string(), "relay.sock".into(), "--workmux".into()]);
+            match &l.host_tools.workmux {
+                Some(w) => {
+                    v.push(w.clone());
+                    if let Some(pane) = &l.pane {
+                        v.extend(["--pane".to_string(), pane.clone()]);
+                    }
+                }
+                None => v.push("/bin/false".into()),
+            }
+            v.extend(["--max-status".to_string(), "4".into()]);
+        }
+        if has("git.fetch") {
+            v.extend(["--git".to_string(), "git.sock".into(), "--ssh".into()]);
+            v.push(l.host_tools.ssh.clone().unwrap_or_default());
+            for b in p.bindings.iter().filter(|b| b.capability == "git.fetch") {
+                for r in b.remotes.iter().flatten() {
+                    v.extend(["--remote".to_string(), r.clone()]);
+                }
+                if let Some(f) = b
+                    .key
+                    .as_ref()
+                    .and_then(|k| k.get("file"))
+                    .and_then(|f| f.as_str())
+                    .filter(|f| !f.is_empty())
+                {
+                    // as written: run expands `~` with the caller's HOME (bwrap's expanduser)
+                    v.extend(["--key-file".to_string(), f.to_string()]);
+                }
+            }
+            v.extend(["--max-fetches".to_string(), "8".into()]);
+        }
+        v
+    });
+    let nix = has("nix");
+    Helpers {
+        proxy,
+        broker,
+        nix_relay: nix.then(|| {
+            [
+                t.setpriv.as_deref().unwrap_or_default(),
+                "--pdeathsig",
+                "TERM",
+                "--",
+                t.socat.as_deref().unwrap_or_default(),
+                "-lf",
+                "/dev/null",
+                "UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600,max-children=8",
+                "EXEC:./nix-relay",
+            ]
+            .map(String::from)
+            .to_vec()
+        }),
+        nix_script: l.host_tools.nix.as_ref().filter(|_| nix).map(|n| {
+            // the container's (verified on Nix 2.34.6, bwrap's): both features, every time
+            format!(
+                "#!/bin/sh\nexec {n} daemon --stdio --force-untrusted --process-ops --extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n"
+            )
+        }),
+        clear: match (&l.host_tools.workmux, &l.pane) {
+            (Some(w), Some(pane)) if has("status.relay") => Some(
+                [w.as_str(), "set-window-status", "clear", pane.as_str()]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            _ => None,
+        },
+    }
+}
+
+/// The run's environment (the container's `environment`, bwrap's `run_env`, in its order): pot's values (with the
+/// shims' folder first on `PATH` and host nix's folder after pot's, with their bindings), `env.set`, git.fetch's and
+/// nix's variables, then the names passed from the host (TERM and COLORTERM, and the env items), each with pot's
+/// value as its default; the proxy's variables, which beat `env.set` and an item of the same name; a sibling's or a
+/// hook's variables last.
 #[allow(clippy::type_complexity)] // the set values, the names passed, their defaults
 fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<String, String>) {
     let (p, l) = (i.policy, i.launch);
@@ -376,6 +640,14 @@ fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<Stri
     }
     if let Some(pb) = &l.pot_bin {
         path.push(pb.trim_end_matches('/').to_string());
+    }
+    let has = |c: &str| p.bindings.iter().any(|b| b.capability == c);
+    let nix = has("nix");
+    if let Some(n) = l.host_tools.nix.as_deref().filter(|_| nix) {
+        path.push(n.rsplit_once('/').map_or("", |(d, _)| d).to_string());
+    }
+    if has("status.relay") || has("git.fetch") {
+        path.insert(0, format!("{}/bin", p.mounts.run));
     }
     let ca = "/etc/ssl/certs/ca-certificates.crt";
     let mut env: BTreeMap<String, String> = [
@@ -408,6 +680,18 @@ fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<Stri
             env.insert(n.to_string(), in_home(home, v));
         }
     }
+    // bwrap's run_env, after env.set and before the items: git.fetch's ssh shim, nix's daemon socket
+    if has("git.fetch") {
+        env.insert("GIT_SSH_COMMAND".into(), format!("{}/bin/pot-ssh", p.mounts.run));
+        env.insert("GIT_SSH_VARIANT".into(), "ssh".into());
+    }
+    if nix {
+        env.insert("NIX_REMOTE".into(), format!("unix://{}/nix.sock", p.mounts.run));
+        env.insert(
+            "NIX_CONFIG".into(),
+            "experimental-features = nix-command flakes".into(),
+        );
+    }
     let items: Vec<String> = p.effective("env").map(|e| e.value.clone()).collect();
     let mut pass: Vec<String> = ["TERM", "COLORTERM"]
         .iter()
@@ -418,6 +702,17 @@ fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<Stri
         if !pass.contains(&n) {
             pass.push(n);
         }
+    }
+    // the network last, as bwrap's run_env: the proxy's variables beat env.set and the items (an item of the same
+    // name is not passed)
+    if p.effective("network").any(|n| n.class == "reach") {
+        for v in PROXY_VARS {
+            env.insert((*v).to_string(), PROXY_URL.into());
+        }
+        for v in ["NO_PROXY", "no_proxy"] {
+            env.insert(v.to_string(), "localhost,127.0.0.1,::1".into());
+        }
+        pass.retain(|n| !is_proxy_var(n));
     }
     for (n, v) in l
         .hook_env
@@ -436,6 +731,25 @@ fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<Stri
 }
 
 impl Plan {
+    /// What the guest's `/nix/store` shares ([`Plan::whole_store`]).
+    pub fn store_shape(&self) -> Store {
+        if self.whole_store {
+            Store::Whole
+        } else {
+            Store::Paths(self.store.clone())
+        }
+    }
+
+    /// The git config keys the seed removes from its copies of the clone's configs ([`FETCH_URL_KEYS`] with a
+    /// git.fetch binding, else every URL).
+    pub fn seed_url_keys(&self) -> &'static str {
+        if self.keep_urls {
+            FETCH_URL_KEYS
+        } else {
+            crate::lifecycle::URL_KEYS
+        }
+    }
+
     /// The records' names, in order: [`ENTRY`](crate::guest::ENTRY)'s NAMES.
     pub fn names(&self) -> Vec<String> {
         self.set
@@ -530,7 +844,16 @@ mod tests {
         .unwrap()
     }
 
+    /// A config that names none of the network's programs.
     fn try_plan(v: &serde_json::Value, l: &Launch) -> Result<Plan, Vec<String>> {
+        try_plan_with(
+            v,
+            l,
+            &crate::probe::net_tools(&crate::config::Config::default(), false),
+        )
+    }
+
+    fn try_plan_with(v: &serde_json::Value, l: &Launch, net: &NetTools) -> Result<Plan, Vec<String>> {
         let p = policy::parse(&v.to_string()).unwrap();
         plan(&Inputs {
             policy: &p,
@@ -540,7 +863,248 @@ mod tests {
             guest_closure: &["/nix/store/g-git".into()],
             rundir: "/r",
             limits: crate::config::Config::default().limits().unwrap(),
+            net,
         })
+    }
+
+    /// The network's and the relays' programs, all there (probe found no gap).
+    fn tools() -> NetTools {
+        let s = |x: &str| Some(format!("/nix/store/{x}"));
+        NetTools {
+            python: s("y-python/bin/python3"),
+            proxy: s("q-pot/proxy.py"),
+            broker: s("q-pot/broker.py"),
+            shim: s("q-pot/shim.py"),
+            socat: s("n-socat/bin/socat1"),
+            setpriv: s("u-util-linux-bin/bin/setpriv"),
+            net_closure: vec!["/nix/store/n-socat".into(), "/nix/store/w-netwrap".into()],
+            shim_closure: vec!["/nix/store/y-python".into(), "/nix/store/q-pot".into()],
+            ..NetTools::default()
+        }
+    }
+
+    /// FIXTURE's bindings of CAPS (with their effective capability items) added to the msb clone policy V.
+    fn with_bindings(mut v: serde_json::Value, caps: &[&str]) -> serde_json::Value {
+        for (fixture, cap) in [
+            ("nix", "nix"),
+            ("git-fetch", "git.fetch"),
+            ("work-bindings", "status.relay"),
+            ("work-bindings", "credential"),
+        ] {
+            if !caps.contains(&cap) {
+                continue;
+            }
+            let f: serde_json::Value =
+                serde_json::from_str(&read(&format!("contracts/fixtures/policy-1/{fixture}.json"))).unwrap();
+            for b in f["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["capability"] == cap)
+            {
+                v["bindings"].as_array_mut().unwrap().push(b.clone());
+            }
+            for it in f["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["kind"] == "capability" && i["value"] == cap && i["effective"] == true)
+            {
+                v["items"].as_array_mut().unwrap().push(it.clone());
+            }
+        }
+        if caps.contains(&"nix") {
+            // core drops closure-store for a nix run
+            v["backend"]["proved"] = serde_json::json!(
+                crate::probe::GUARANTEES
+                    .iter()
+                    .filter(|g| **g != "closure-store")
+                    .collect::<Vec<_>>()
+            );
+        }
+        v
+    }
+
+    /// Design §2: the network passes with the proxy's programs there; else its gap names what is missing.
+    #[test]
+    fn the_network_needs_the_proxy_programs() {
+        let e = try_plan(&fixture(), &launch()).unwrap_err();
+        assert_eq!(
+            e,
+            [
+                "the network (nothing.invalid:1, nothing.invalid:2: the config's proxy programs: no python, no proxy, \
+              no socat, no setpriv, no netClosure)"
+            ]
+        );
+        let p = try_plan_with(&fixture(), &launch(), &tools()).unwrap();
+        assert_eq!(
+            p.routes,
+            [Route {
+                port: 3128,
+                sock: "proxy.sock".into()
+            }]
+        );
+        assert!(!p.whole_store && !p.keep_urls);
+        // socat's closure joins the guest's store; the shims' does not
+        assert!(p.store.iter().any(|x| x == "/nix/store/w-netwrap"));
+        assert!(!p.store.iter().any(|x| x == "/nix/store/q-pot"));
+        assert_eq!(
+            p.relay_args[3..],
+            [
+                "/nix/store/n-socat/bin/socat1",
+                "/nix/store/y-python/bin/python3",
+                "/nix/store/q-pot/shim.py",
+                "tcp:3128"
+            ]
+        );
+        assert_eq!(p.relay_args[0], p.tools_path);
+        assert_eq!(p.relay_args[1..3], ["1000", "100"]);
+        assert_eq!(
+            p.helpers.proxy.as_ref().unwrap().join(" "),
+            "/nix/store/y-python/bin/python3 -I -S /nix/store/q-pot/proxy.py proxy.sock --denials /r/denials \
+             --context dispatch --fix the repo kit's requests.network nothing.invalid:1 nothing.invalid:2"
+        );
+        assert_eq!(p.helpers.broker, None);
+        assert_eq!(p.helpers.nix_relay, None);
+        // the proxy's variables last: they beat env.set and an item of the same name
+        let set: BTreeMap<_, _> = p.set.iter().cloned().collect();
+        for v in PROXY_VARS {
+            assert_eq!(set[*v], "http://127.0.0.1:3128", "{v}");
+        }
+        assert_eq!(set["NO_PROXY"], "localhost,127.0.0.1,::1");
+        assert_eq!(set["no_proxy"], "localhost,127.0.0.1,::1");
+        assert!(!p.pass.iter().any(|n| is_proxy_var(n)));
+        // an offline run has none of it
+        let o = try_plan_with(&offline(fixture()), &launch(), &tools()).unwrap();
+        assert!(o.routes.is_empty() && o.relay_args.is_empty() && o.helpers == Helpers::default());
+        assert!(!o.store.iter().any(|x| x == "/nix/store/w-netwrap"));
+        // private-proxy proved: known, but only with the proxy's programs
+        let mut v = offline(fixture());
+        v["backend"]["proved"]
+            .as_array_mut()
+            .unwrap()
+            .push("private-proxy".into());
+        try_plan_with(&v, &launch(), &tools()).unwrap();
+        assert_eq!(
+            try_plan(&v, &launch()).unwrap_err(),
+            ["the private-proxy guarantee"]
+        );
+    }
+
+    /// Design §2, lead decision 4: the relay bindings, each with its route, without the network too; nix shares the
+    /// whole store; credential and mcp are still refused.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // one run with every relay binding, then each gap
+    fn the_relay_bindings() {
+        let mut l = launch();
+        l.host_tools.ssh = Some("/nix/store/s-ssh/bin/ssh".into());
+        l.host_tools.nix = Some("/nix/store/x-nix/bin/nix".into());
+        l.host_tools.workmux = Some("/nix/store/m-workmux/bin/workmux".into());
+        l.pane = Some("%7".into());
+        let v = with_bindings(offline(fixture()), &["nix", "git.fetch", "status.relay"]);
+        let p = try_plan_with(&v, &l, &tools()).unwrap();
+        let ports: Vec<u32> = p.routes.iter().map(|r| r.port).collect();
+        assert_eq!(ports, [3129, 3130, 3131]);
+        assert!(p.whole_store && p.keep_urls);
+        assert_eq!(p.store_shape(), Store::Whole);
+        assert_eq!(p.seed_url_keys(), FETCH_URL_KEYS);
+        assert_eq!(
+            p.relay_args[6..],
+            ["unix:relay:3129", "unix:git:3130", "unix:nix:3131"]
+        );
+        for s in ["/nix/store/q-pot", "/nix/store/y-python", "/nix/store/n-socat"] {
+            assert!(p.store.iter().any(|x| x == s), "{s}");
+        }
+        assert_eq!(
+            p.helpers.broker.as_ref().unwrap().join(" "),
+            "/nix/store/y-python/bin/python3 -I -S /nix/store/q-pot/broker.py --context dispatch --denials /r/denials \
+             --status relay.sock --workmux /nix/store/m-workmux/bin/workmux --pane %7 --max-status 4 \
+             --git git.sock --ssh /nix/store/s-ssh/bin/ssh --remote ssh://git@fake.example/* --max-fetches 8"
+        );
+        assert_eq!(
+            p.helpers.nix_relay.as_ref().unwrap().join(" "),
+            "/nix/store/u-util-linux-bin/bin/setpriv --pdeathsig TERM -- /nix/store/n-socat/bin/socat1 -lf /dev/null \
+             UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600,max-children=8 EXEC:./nix-relay"
+        );
+        assert!(
+            p.helpers
+                .nix_script
+                .as_ref()
+                .unwrap()
+                .starts_with("#!/bin/sh\nexec /nix/store/x-nix/bin/nix daemon --stdio --force-untrusted")
+        );
+        assert_eq!(
+            p.helpers.clear.as_ref().unwrap().join(" "),
+            "/nix/store/m-workmux/bin/workmux set-window-status clear %7"
+        );
+        assert_eq!(p.helpers.proxy, None);
+        // bwrap's run_env: the shims first on PATH, host nix's folder after pot's; git.fetch's and nix's variables
+        let set: BTreeMap<_, _> = p.set.iter().cloned().collect();
+        assert!(set["PATH"].starts_with("/run/pot/bin:"), "{}", set["PATH"]);
+        assert!(
+            set["PATH"].ends_with(":/nix/store/p-pot/bin:/nix/store/x-nix/bin"),
+            "{}",
+            set["PATH"]
+        );
+        assert_eq!(set["GIT_SSH_COMMAND"], "/run/pot/bin/pot-ssh");
+        assert_eq!(set["GIT_SSH_VARIANT"], "ssh");
+        assert_eq!(set["NIX_REMOTE"], "unix:///run/pot/nix.sock");
+        assert_eq!(set["NIX_CONFIG"], "experimental-features = nix-command flakes");
+        assert!(!set.contains_key("HTTPS_PROXY"));
+        // status.relay alone, offline (lead decision 4): its route and shims, not the whole store
+        let r = try_plan_with(
+            &with_bindings(offline(fixture()), &["status.relay"]),
+            &l,
+            &tools(),
+        )
+        .unwrap();
+        assert_eq!(r.routes.iter().map(|r| r.port).collect::<Vec<_>>(), [3129]);
+        assert!(!r.whole_store && !r.keep_urls);
+        assert!(r.store.iter().any(|x| x == "/nix/store/q-pot"));
+        assert_eq!(r.seed_url_keys(), crate::lifecycle::URL_KEYS);
+        // the gaps: no host ssh or nix, no programs, closure-store proved with nix, a credential
+        let mut bare = launch();
+        bare.host_tools.workmux = None;
+        let e = try_plan(&v, &bare).unwrap_err();
+        assert_eq!(
+            e,
+            [
+                "a git.fetch binding (the config's broker programs: no python, no broker, no shim, no shimClosure, \
+                 no socat, no setpriv, no netClosure)",
+                "git.fetch's broker needs ssh on the host's PATH",
+                "a nix binding (the config's relay programs: no socat, no setpriv, no netClosure)",
+                "the nix capability's relay needs nix on the host's PATH",
+                "a status.relay binding (the config's broker programs: no python, no broker, no shim, no shimClosure, \
+                 no socat, no setpriv, no netClosure)",
+            ]
+        );
+        let mut cs = with_bindings(offline(fixture()), &["nix"]);
+        cs["backend"]["proved"]
+            .as_array_mut()
+            .unwrap()
+            .push("closure-store".into());
+        assert_eq!(
+            try_plan_with(&cs, &l, &tools()).unwrap_err(),
+            ["closure-store with the nix binding (it shares the whole store)"]
+        );
+        let c = with_bindings(offline(fixture()), &["credential"]);
+        assert_eq!(
+            try_plan_with(&c, &l, &tools()).unwrap_err(),
+            ["a credential binding (credentials come later)"]
+        );
+    }
+
+    /// An old plan.json, written before the network's fields, loads for recovery as an offline run's.
+    #[test]
+    fn an_old_plan_loads() {
+        let p = try_plan(&offline(fixture()), &launch()).unwrap();
+        let mut v = serde_json::to_value(&p).unwrap();
+        for k in ["whole_store", "routes", "helpers", "relay_args", "keep_urls"] {
+            v.as_object_mut().unwrap().remove(k).unwrap();
+        }
+        let old: Plan = serde_json::from_value(v).unwrap();
+        assert_eq!(old, p);
+        assert_eq!(old.store_shape(), Store::Paths(p.store.clone()));
     }
 
     fn offline(mut v: serde_json::Value) -> serde_json::Value {
@@ -555,13 +1119,14 @@ mod tests {
         v
     }
 
-    /// The fixture's only gap is its network: this slice is offline.
+    /// The fixture's only gap, with a config that names no proxy programs, is its network.
     #[test]
     fn the_dispatch_clone_is_refused_for_its_network_only() {
         let e = try_plan(&fixture(), &launch()).unwrap_err();
-        assert_eq!(
-            e,
-            ["the network (nothing.invalid:1, nothing.invalid:2: this slice is offline)"]
+        assert_eq!(e.len(), 1);
+        assert!(
+            e[0].starts_with("the network (nothing.invalid:1, nothing.invalid:2: "),
+            "{e:?}"
         );
         try_plan(&offline(fixture()), &launch()).unwrap();
     }

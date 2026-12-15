@@ -21,6 +21,16 @@ pub const HOME: &str = "/pot-msb/home";
 pub const IMAGE: &str = "/pot-msb/image.tar";
 /// Where `create` and `start` see the store paths they share into the guest as its `/nix/store`.
 pub const STORE: &str = "/pot-store";
+/// Where `create` and `start` see the run's vsock sockets (`RUNDIR/msb/vsock`, read-only: connecting is not a write).
+pub const VSOCK: &str = crate::vsock::INNER;
+
+/// What the guest's `/nix/store` shares: the run's store paths, each read-only under [`STORE`]; or, with a nix
+/// binding, the whole host store read-only at [`STORE`], so the host daemon's new outputs appear in the guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Store {
+    Paths(Vec<String>),
+    Whole,
+}
 
 /// The run's namespaces, each an inheritable descriptor in this process (`crate::holder::Joined`): the holder's user
 /// namespace (the PID namespace's owner), its inner user namespace (no user namespace can be made in it), its PID
@@ -39,8 +49,9 @@ pub enum Shape {
     Plain,
     /// `load`: the image archive, read-only.
     Load(String),
-    /// `create`, `start`: the guest's store, each path read-only under [`STORE`]; the machine outlives this process.
-    Boot(Vec<String>),
+    /// `create`, `start`: the guest's store under [`STORE`] and, with VSOCK (the run's `RUNDIR/msb/vsock`), its
+    /// sockets read-only at [`VSOCK`]; the machine outlives this process.
+    Boot { store: Store, vsock: Option<String> },
     /// `exec`; with `tty`, msb's client keeps the caller's terminal session (its window size), else a session of its
     /// own.
     Exec { tty: bool },
@@ -139,12 +150,20 @@ impl Confine {
         match shape {
             Shape::Plain => {}
             Shape::Load(image) => s(&mut v, &["--ro-bind", image, IMAGE]),
-            Shape::Boot(store) => {
-                // 0755: msb's virtiofs shows the folder as it is, and the guest's user must be able to enter it
-                s(&mut v, &["--perms", "0755", "--dir", STORE]);
-                for p in store {
-                    let name = p.strip_prefix("/nix/store/").unwrap_or(p);
-                    s(&mut v, &["--ro-bind", p, &format!("{STORE}/{name}")]);
+            Shape::Boot { store, vsock } => {
+                match store {
+                    Store::Paths(paths) => {
+                        // 0755: msb's virtiofs shows the folder as it is, and the guest's user must be able to enter it
+                        s(&mut v, &["--perms", "0755", "--dir", STORE]);
+                        for p in paths {
+                            let name = p.strip_prefix("/nix/store/").unwrap_or(p);
+                            s(&mut v, &["--ro-bind", p, &format!("{STORE}/{name}")]);
+                        }
+                    }
+                    Store::Whole => s(&mut v, &["--ro-bind", "/nix/store", STORE]),
+                }
+                if let Some(d) = vsock {
+                    s(&mut v, &["--ro-bind", d, VSOCK]);
                 }
             }
             Shape::Exec { tty } => {
@@ -154,7 +173,7 @@ impl Confine {
             }
         }
         // the machine `create` and `start` make outlives them; every other msb process ends with pot-msb
-        if !matches!(shape, Shape::Boot(_)) {
+        if !matches!(shape, Shape::Boot { .. }) {
             v.push("--die-with-parent".into());
         }
         v.push("--".into());
@@ -299,15 +318,38 @@ mod tests {
             .argv(
                 Some(ns),
                 None,
-                &Shape::Boot(vec!["/nix/store/x-bash".into()]),
+                &Shape::Boot {
+                    store: Store::Paths(vec!["/nix/store/x-bash".into()]),
+                    vsock: None,
+                },
                 &["create".into()],
             )
             .join(" ");
         assert!(
-            b.contains("--perms 0755 --dir /pot-store --ro-bind /nix/store/x-bash /pot-store/x-bash"),
+            b.contains("--perms 0755 --dir /pot-store --ro-bind /nix/store/x-bash /pot-store/x-bash -- "),
             "{b}"
         );
-        assert!(!b.contains("--die-with-parent"), "{b}");
+        assert!(!b.contains("--die-with-parent") && !b.contains("vsock"), "{b}");
+        // design §3, §7: with a nix binding the whole store, and the run's sockets read-only
+        let w = c()
+            .argv(
+                Some(ns),
+                None,
+                &Shape::Boot {
+                    store: Store::Whole,
+                    vsock: Some("/r/msb/vsock".into()),
+                },
+                &["start".into()],
+            )
+            .join(" ");
+        assert!(
+            w.contains("--ro-bind /nix/store /pot-store --ro-bind /r/msb/vsock /pot-msb/vsock -- /s/msb/bin/msb start"),
+            "{w}"
+        );
+        assert!(
+            !w.contains("--dir /pot-store") && !w.contains("--die-with-parent"),
+            "{w}"
+        );
     }
 
     /// The holder: PID 1 in the user namespace that owns the run's PID namespace (no /dev, so no second one), its
