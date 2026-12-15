@@ -1,0 +1,12 @@
+#!/bin/sh
+# A stand-in for msb 0.8.5 in probe's transcript: `msb --version` only. Never a real msb, so nothing here boots a VM.
+# probe runs msb with the caller's environment cleared but for HOME and MSB_HOME, both a private folder of its own;
+# the transcripts' runner sets MSB_HOME and POT_MSB_TRANSCRIPT_CALLER, and neither may reach it.
+if [ -n "${POT_MSB_TRANSCRIPT_CALLER+x}" ] || [ "${MSB_HOME:-}" = /nonexistent/caller-msb-home ] \
+  || [ -z "${MSB_HOME:-}" ] || [ "$MSB_HOME" != "${HOME:-}" ]; then
+  echo "fake-msb: the caller's environment reached msb" >&2; exit 1
+fi
+case "$*" in
+  --version) echo "msb 0.8.5" ;;
+  *) echo "fake-msb: $*" >&2; exit 1 ;;
+esac

@@ -1,0 +1,147 @@
+//! The run folder's files, never through a link (audit F9): what every Rust backend writes, reads and removes there.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+/// An error that names its path.
+pub fn at(path: &Path) -> impl Fn(std::io::Error) -> std::io::Error + '_ {
+    move |e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+/// Write PATH afresh: whatever is there is removed first (a file pot left read-only, or a link someone planted),
+/// then a new file is created exclusively, which never follows a link (audit F9).
+///
+/// # Errors
+///
+/// The I/O error, naming PATH.
+pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "a folder is in the way",
+            ))
+            .map_err(at(path));
+        }
+        Ok(_) => fs::remove_file(path).map_err(at(path))?,
+        Err(_) => {}
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .map_err(at(path))?;
+    f.write_all(bytes).map_err(at(path))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(at(path))
+}
+
+/// A folder of the run's: created, or kept when it is a real folder; a link there is refused.
+///
+/// # Errors
+///
+/// The I/O error, naming PATH.
+pub fn dir_new(path: &Path) -> std::io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "not a folder",
+        ))
+        .map_err(at(path)),
+        Err(_) => fs::create_dir(path).map_err(at(path)),
+    }
+}
+
+/// A file of the run's, read only when it is a regular file: never through a link planted in the run folder.
+///
+/// # Errors
+///
+/// The I/O error, naming PATH.
+pub fn read_own(path: &Path) -> std::io::Result<Vec<u8>> {
+    let m = path.symlink_metadata().map_err(at(path))?;
+    if !m.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ))
+        .map_err(at(path));
+    }
+    fs::read(path).map_err(at(path))
+}
+
+/// Remove PATH: a folder with what is in it, or a file or link (never followed). Missing is done.
+///
+/// # Errors
+///
+/// The I/O error of the removal.
+pub fn remove_tree(path: &Path) -> std::io::Result<()> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+    }
+}
+
+/// PATH is a real folder (not a link to one).
+#[must_use]
+pub fn is_real_dir(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+/// PATH is a regular file (not a link to one).
+#[must_use]
+pub fn is_own_file(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.file_type().is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("pot-backend-files-{name}-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        fs::create_dir(&d).unwrap();
+        d
+    }
+
+    /// F9: a link planted where the run writes is replaced, never written through; a folder there is refused.
+    #[test]
+    fn write_new_never_writes_through_a_link() {
+        let d = dir("write");
+        let target = d.join("target");
+        fs::write(&target, "kept").unwrap();
+        std::os::unix::fs::symlink(&target, d.join("f")).unwrap();
+        write_new(&d.join("f"), b"new", 0o600).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"kept");
+        assert_eq!(fs::read(d.join("f")).unwrap(), b"new");
+        assert!(!d.join("f").symlink_metadata().unwrap().file_type().is_symlink());
+        fs::create_dir(d.join("sub")).unwrap();
+        assert!(write_new(&d.join("sub"), b"x", 0o600).is_err());
+        remove_tree(&d).unwrap();
+    }
+
+    /// `read_own` refuses a link; `remove_tree` removes a link, never what it names; `dir_new` refuses a link.
+    #[test]
+    fn links_are_never_followed() {
+        let d = dir("links");
+        let other = d.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("keep"), "x").unwrap();
+        std::os::unix::fs::symlink(&other, d.join("ln")).unwrap();
+        std::os::unix::fs::symlink(other.join("keep"), d.join("fl")).unwrap();
+        assert!(read_own(&d.join("fl")).is_err());
+        assert!(dir_new(&d.join("ln")).is_err());
+        assert!(!is_real_dir(&d.join("ln")) && !is_own_file(&d.join("fl")));
+        remove_tree(&d.join("ln")).unwrap();
+        assert!(other.join("keep").exists());
+        remove_tree(&d.join("missing")).unwrap();
+        remove_tree(&d).unwrap();
+        assert!(!d.exists());
+    }
+}

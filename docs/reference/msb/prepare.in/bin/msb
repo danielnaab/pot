@@ -1,0 +1,3 @@
+#!/bin/sh
+# A stand-in: prepare --print names msb and bubblewrap and checks each is a file, but runs neither.
+echo "msb: never run in the transcripts" >&2; exit 1

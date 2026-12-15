@@ -1,8 +1,9 @@
-# pot's Rust code: one workspace, so crane and cargo-deny see one lock. Each member is a binary pot calls behind
-# a contract (strategic-stack decision 3); the Python core stays in core/.
+# pot's Rust code: one workspace, so crane and cargo-deny see one lock. Each backend is a binary pot calls behind
+# a contract (strategic-stack decision 3), with what they share in one library (backends/common, pot-backend); the
+# Python core stays in core/.
 [workspace]
 resolver = "3"
-members = ["backends/container"]
+members = ["backends/common", "backends/container", "backends/msb"]
 
 [profile.release]
 strip = true

@@ -79,6 +79,75 @@ def fold(name):
 
 GIT = fold(".git")
 
+TOP_KEY = "top"
+
+
+def scion_key(path):
+    """A scion's key, one for each path and never the top-level repository's (`top`): `scion-` and its path with `%`
+    as `%25` and `/` as `%2F` (`a/b` is scion-a%2Fb, `a-b` scion-a-b, `top` scion-top). It names the scion's staging
+    (RUNDIR/staging/KEY.git) and, in the msb backend, its bundle (msb/look/KEY.bundle), as pot-msb names it too."""
+    return "scion-" + path.replace("%", "%25").replace("/", "%2F")
+
+
+def scion_path(key):
+    """scion_key's path again, or None for the top-level repository's key (or a key that is no scion's)."""
+    if not key.startswith("scion-"):
+        return None
+    return key[len("scion-"):].replace("%2F", "/").replace("%25", "%")
+
+
+LAYOUT = "scion-keys 1\n"     # staging/layout: the staging names its scions by scion_key
+
+
+def mark_staging(rundir):
+    """RUNDIR/staging/layout, there before any repository in the staging is opened, made or reused: the staging
+    names its scions by scion_key. A staging without it is an older pot's (old_scion_key). An unmarked staging found
+    here is an older pot's interrupted one (its after never logged: a completed run is never staged again): never
+    reused, it is set aside whole as RUNDIR/staging.legacy (removed with the clone). The replacement is built as
+    RUNDIR/staging.new with its marker, then renamed into place, so it is never seen unmarked. Interrupted, either
+    step is finished next time: a staging.new that holds only its marker is used, and an unmarked staging that holds
+    nothing beside staging.legacy (an older pot of this release's making) is removed. An unmarked staging with
+    anything in it beside staging.legacy is refused, never guessed."""
+    d = os.path.join(rundir, "staging")
+    if staging_marked(rundir):
+        return
+    legacy, new = os.path.join(rundir, "staging.legacy"), os.path.join(rundir, "staging.new")
+    if os.path.lexists(d):
+        if not os.path.lexists(legacy):
+            os.rename(d, legacy)
+        elif os.path.isdir(d) and not os.path.islink(d) and not os.listdir(d):
+            os.rmdir(d)
+        else:
+            raise OSError(f"{d} is unmarked beside {legacy} (an older pot's staging set aside): pot review --discard")
+    if os.path.lexists(new):
+        names = os.listdir(new) if os.path.isdir(new) and not os.path.islink(new) else None
+        if names is None or set(names) - {"layout"}:
+            raise OSError(f"{new} holds more than a new staging's marker: pot review --discard")
+        for n in names:
+            os.unlink(os.path.join(new, n))
+    else:
+        os.mkdir(new, 0o700)
+    fd = os.open(os.path.join(new, "layout"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(LAYOUT)
+    os.rename(new, d)
+
+
+def staging_marked(rundir):
+    """Whether RUNDIR's staging is marked (mark_staging): read never through a link."""
+    try:
+        fd = os.open(os.path.join(rundir, "staging", "layout"), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    with os.fdopen(fd) as f:
+        return stat.S_ISREG(os.fstat(f.fileno()).st_mode) and f.read(64) == LAYOUT
+
+
+def old_scion_key(path):
+    """The key pot 0.11 and earlier staged a scion under (its path with / as -), which could collide: read only, so
+    a run staged by an older pot is still fetched."""
+    return path.replace("/", "-")
+
 
 def walk_named(top, names):
     """The .git entries under TOP, and the entries a **/NAME pattern names (NAMES), each compared folded; never below

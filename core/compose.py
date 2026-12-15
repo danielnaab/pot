@@ -2257,6 +2257,11 @@ def validate_root(root):
         # pot phase 2: a context's backend is one the root offers (mkRoot says so first, as it evaluates)
         if b not in (None, "auto") and b not in (root.get("backends") or {}):
             raise KitError(f"the root's contexts: {n}: backend = \"{b}\": the root offers {', '.join(sorted(root.get('backends') or {})) or 'none'}")
+        # the msb backend runs dispatch clones only (its work comes out of the VM as commits)
+        if b not in (None, "auto") and ((root.get("backends") or {}).get(b) or {}).get("kind") == "msb" \
+                and resolve_context(root, n)["mode"] != "clone":
+            raise KitError(f"the root's contexts: {n}: backend = \"{b}\" runs dispatch clones only: give mode = \"clone\" "
+                           "(or extends = \"dispatch\")")
     for h in root.get("hidden") or []:
         norm_path(h, "the root's hidden")
     for h in (root.get("inspect") or {}).get("home") or []:

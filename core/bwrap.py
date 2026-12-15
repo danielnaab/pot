@@ -1182,10 +1182,11 @@ def host_git_z(cfg, gitdir, *args):
 
 def stage(cfg, rundir, clone, gitdir, name, alternates):
     """Fetch refs/heads/* of one git directory of the clone into <run dir>/staging/<name>.git (host-owned,
-    bare), through the sandboxed upload-pack, with fsck. Returns the staging directory, or None."""
+    bare), through the sandboxed upload-pack, with fsck. NAME is `top` or a scion's key (pins.scion_key). Returns the
+    staging directory, or None."""
+    P.mark_staging(rundir)      # before any staging repository is made or reused
     sd = os.path.join(rundir, "staging", f"{name}.git")
     if not os.path.isdir(sd):
-        os.makedirs(os.path.dirname(sd), exist_ok=True)
         subprocess.run([cfg["git"], "init", "-q", "--bare", sd], capture_output=True,
                        env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         if alternates and os.path.isdir(alternates):
@@ -1200,9 +1201,9 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     def failed(what, r):
         lines = [l for l in (r.stderr if r else "").strip().splitlines() if l.strip()] if r else []
         for l in lines[-6:]:     # F8: one line per line, never \x0a
-            print(visible(f"pot: staging {name}: {l}"), file=sys.stderr)
+            print(visible(f"pot: staging {P.scion_path(name) or name}: {l}"), file=sys.stderr)
         first = next((l for l in lines if l.startswith("error:")), lines[0] if lines else None)   # git's own error (F8)
-        FETCH_FAILED.append((f"{name} " if name != "top" else "") + what + ": "
+        FETCH_FAILED.append((f"{P.scion_path(name)} " if P.scion_path(name) is not None else "") + what + ": "
                             + (visible(first)[:200] if first else ("timed out" if r is None else f"git exit {r.returncode}")))
 
     try:
@@ -1313,13 +1314,20 @@ def clone_after(cfg, rundir, policy, launch, b, ev):
         ev["refCommits"] = {n: int(host_git(cfg, sd, "rev-list", "--count", o, "--not", base).stdout.strip() or 0)
                             for n, o in moved.items()}
         if moved:
-            commits = [c for c in host_git(cfg, sd, "rev-list", *moved.values(), "--not", base).stdout.split() if c]
+            # each commit and its header in one call (rev-list --format=raw: `commit ID`, the header's lines, a blank
+            # line, the message indented four spaces), never one call per commit
+            raw = host_git(cfg, sd, "rev-list", "--format=raw", *moved.values(), "--not", base).stdout
+            commits, signed, in_head = [], set(), False
+            for l in raw.split("\n"):
+                if l.startswith("commit ") and not in_head:
+                    commits.append(l[len("commit "):].strip())
+                    in_head = True
+                elif in_head and not l:
+                    in_head = False
+                elif in_head and l.startswith("gpgsig "):
+                    signed.add(commits[-1])
             ev["commits"] += [c[:12] for c in commits]
-            for c in commits:
-                body = host_git(cfg, sd, "cat-file", "commit", c).stdout
-                head = body.split("\n\n", 1)[0]
-                if "\ngpgsig " not in head and not head.startswith("gpgsig "):
-                    ev["unsigned"] += 1
+            ev["unsigned"] += sum(1 for c in commits if c not in signed)
             changed = set()
             for o in moved.values():
                 # R3: -z, so a path is never C-quoted (dossier-é/justfile stays itself); shown through visible()
@@ -1358,15 +1366,18 @@ def clone_after(cfg, rundir, policy, launch, b, ev):
         gd = os.path.join(clone, ".git", "modules", m["name"])
         if not os.path.isdir(gd):
             continue
-        key = m["path"].replace("/", "-")
+        key = P.scion_key(m["path"])     # never `top`, never another scion's (a/b and a-b)
         ssd = stage(cfg, rundir, clone, gd, key, m.get("objects"))
         if not ssd:
             continue
-        tips = [l.split(" ", 1)[1] for l in git_lines(host_git(cfg, ssd, "for-each-ref", "--format=%(refname) %(objectname)").stdout) if " " in l]
-        tips = [t for t in tips if t != m["commit"]]
+        staged = dict(l.split(" ", 1) for l in git_lines(host_git(cfg, ssd, "for-each-ref", "--format=%(refname) %(objectname)",
+                                                                  "refs/heads", "refs/pot/head").stdout) if " " in l)
+        staged = {r: o for r, o in staged.items() if o != m["commit"]}     # what the run moved, as staged
+        tips = list(staged.values())
         cs = [c[:12] for c in host_git(cfg, ssd, "rev-list", *tips, "--not", m["commit"]).stdout.split()] if tips else []
         if cs:
-            ev["scions"][m["path"]] = {"commits": cs}
+            # tips: each staged ref the run moved and its commit, which --fetch checks the staging still holds
+            ev["scions"][m["path"]] = {"commits": cs, "tips": staged}
             # v2.19.1: the scion's changed paths, from its base commit to each tip, under the scion's path: its agent
             # configuration and its host-run files are the clone's as much as the top's
             changed = set()

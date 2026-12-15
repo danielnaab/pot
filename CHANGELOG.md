@@ -5,6 +5,75 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **The msb backend (draft): a microVM per run.** A root offers it with mkRoot's `msb = { }` (`programs.pot.msb`; x86_64
+  Linux, with KVM), and a context names it: `contexts.vm = { extends = "dispatch"; backend = "msb"; }`. Each run boots
+  its own kernel under a pinned msb (microsandbox 0.8.5, `nix/msb.nix`; `packages.msb`), every msb process in
+  bubblewrap, and proves `separate-kernel`, which no other backend does. In this first slice it runs dispatch
+  clones only, offline, with no bindings: the clone goes into the VM, and its commits come back as git bundles, which
+  the host validates (branches only, prerequisites present, every object fscked) and stages as it stages a bubblewrap
+  clone's, so `pot review`, `--fetch` and the exit line are unchanged (`core/msblook.py`). What the run left
+  uncommitted is discarded with the VM, and said so: `N uncommitted (discarded with the VM)`. An in-place run under
+  it is refused (exit 2: `pot (work): the msb backend runs dispatch clones only: pot dispatch CMD, or pot --clone
+  CMD`), as is a context under it that is not a clone, when the root builds, and `defaultBackend = "msb"`, when it
+  evaluates. Its probe is never cached; `pot doctor` has its row. [Which backend](docs/reference/pot.md#which-backend),
+  [the msb backend](docs/reference/msb.md). policy.json/1's `backend.name` gains the value `msb`.
+
+### Fixed
+
+- **`pot review --fetch` of a run whose top commit records a scion's new commit.** git's fetch went on into the
+  scion and asked its upstream for a commit only the run had, so the fetch failed (`upload-pack: not our ref`). The
+  top-level fetch no longer recurses into submodules; the scions' commits come from their own staging, as before.
+- **A clone's origin URL carries no credentials.** The clone copied the source's resolved origin, so a token in it
+  (`https://user:token@host/x`) reached the run, and with the msb backend the VM, whose seed is the clone and its
+  `.git/config`. The clone's origin, and each submodule's, now has its user and password, its query and its fragment
+  dropped (an ssh URL keeps a bare user); a signed query string (`?X-Amz-Signature=…`) no longer reaches it either.
+  A run that fetched over https with a token in the URL no longer can.
+- **`pot review --fetch` fetches each repository on its own and checks each.** A scion's failed fetch was ignored and
+  the run marked fetched, so its staging could be pruned with the commits still in it: a scion whose `HEAD` stayed at
+  its gitlink had no `refs/pot/head` to fetch (the msb backend's bundles). And a run whose top-level staging failed
+  never fetched its scions'. Now each repository is fetched with only the refs its staging holds; when any fails, or
+  the run's staging had failed, `--fetch` names each failure, exits 1, and the run stays in `review`. Branch names come
+  over as they are: a branch named `detached` is that branch (it was taken for the detached `HEAD`, and dropped), and
+  a detached `HEAD` that would land where a branch named `detached` does is refused, not fetched over it. A
+  submodule's after event now records its staged tips (runs/2 `scions.<path>.tips`), and `--fetch` checks the
+  staging still holds each; for an older event, that the fetched refs hold every commit it recorded.
+- **Scion staging names no longer collide.** A scion's staging was its path with `/` as `-`, so `a/b` and `a-b`
+  shared one, and a scion at `top` shared the top-level repository's. It is now `scion-` and its path with `%` as
+  `%25` and `/` as `%2F` (`staging/scion-a%2Fb.git`); the msb backend's bundles are named the same way
+  (`msb/look/scion-a%2Fb.bundle`). New staging is marked (`staging/layout`), and `--fetch` reads an unmarked run, an
+  earlier pot's, by the old names, refusing a name two of its scions shared. An older pot's interrupted staging
+  (unmarked, its after never logged) is never reused: it is set aside whole as `staging.legacy/`, and the new staging
+  is built marked (`staging.new/`, then renamed), so a second interruption is finished next time, never refused.
+- **A recovery that can be retried is no longer recorded as final.** With the msb backend, killing pot alone left its
+  backend's run going; a `pot runs` that came first got a failed look after 15 seconds and recorded it as the run's
+  `after` event, so the run's commits were never collected. The same happened when a recovery failed for a reason
+  that passes (msb unreachable, a collection still incomplete with the VM's disk kept). A backend's `after` may now
+  exit 75, not final ([policy.json/1](contracts/policy-1.md#for-backend-authors)): pot records nothing, shows the
+  run as `recovering` with the backend's line (`note       recovering: msb ls failed …; pot runs ID again`, and
+  `pot: run ID: recovery pending: …` on stderr), and a later reader tries again. `pot review ID --discard` stays the
+  way out: it runs the backend's cleanup first, and waits while the backend's own run still holds the run.
+- **Nothing of a run is deleted unless its backend cleaned up.** `pot review --discard` and the `keepDays` and
+  `maxSize` pruning removed a run's clone, staging and `msb/` whatever the backend's cleanup said, so a VM msb
+  could not stop lost its disk under it. Both now run the backend's `cleanup` first and delete nothing of the run
+  unless it exited 0 ([policy.json/1](contracts/policy-1.md#for-backend-authors)): `pot: run ID: kept: its
+  backend's cleanup failed (exit 1); pot review ID --discard again`, the run still listed. A cleanup exiting 75 (the
+  backend's own run still holds the run) is busy: the run is kept, to try later. Pruning's plain `cleanup` keeps a
+  run's uncollected commits, so it never deletes them; `--discard` passes the msb backend `cleanup --discard`, which
+  may remove them with the stopped VM.
+- **The msb backend's staging has one budget.** msblook read each bundle's whole ref list before counting it, and gave
+  each ref its own fetch and 600-second timeout. It now reads each header itself (at most 1 MiB), allows 1,000 refs
+  and `bundleMax` bytes across all the run's bundles, gives every git call one 600-second deadline and keeps at most
+  64 KiB of its output, and fetches each bundle once, fsck first, installing no ref of a bundle that fails. Each git
+  call runs in its own process group, killed whole at the deadline and once it ends (its leader reaped only after,
+  so the group's id is never another's; SIGCHLD set to its default first, and no signal once the leader is not
+  pot's to wait for), with CPU-time and file-size limits; the host's
+  look after the staging (the same as bubblewrap's) runs under the same deadline, and bubblewrap's look reads every
+  commit's header in one call, not one call per commit.
+
 ## v0.11.1 - 2026-12-09
 
 ### Fixed

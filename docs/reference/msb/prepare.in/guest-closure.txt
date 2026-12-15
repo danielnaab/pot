@@ -1,0 +1,4 @@
+/nix/store/mv32qvnnwxw2h1i1kk9mwkr751z2b4jl-git-minimal-2.50.1
+/nix/store/76df6j9sq1ar58id3y3v4rkijany1wxp-gnutar-1.35
+/nix/store/9a1kd0w7m3p2x5c8v4b6n1q0z7y3t2r5-util-linux-2.41-mount
+/nix/store/q8w4n0k2m6z1x9c3v7b5l1j8h4g2f0d6-glibc-2.40-66

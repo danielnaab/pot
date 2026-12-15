@@ -10,9 +10,9 @@ How to change pot, test it, and release it.
 | Path | Contents |
 |---|---|
 | `flake.nix` | `lib.mkRoot`, `lib.pot.kitsFor`, `kits.claude-code`, `kits.pi`, `apis`, `homeManagerModules.pot` (and `.default`), pot with its default root (`packages.default`, `apps.default`, both also named `pot`), and the checks. It declares no `inputs.self.submodules`: pot is other flakes' input. |
-| `core/` | pot's Python: the command (`pot.py`, which holds `VERSION`), composition and checks (`compose.py`), the backends (`bwrap.py`, `seatbelt.py`), the proxy, the broker, clones, runs, siblings and the shims. Only its `.py` files reach the store, so a change elsewhere changes no root. |
+| `core/` | pot's Python: the command (`pot.py`, which holds `VERSION`), composition and checks (`compose.py`), the backends (`bwrap.py`, `seatbelt.py`), the host's look at a clone for the backends built apart (`clonelook.py` for the container's, `msblook.py` for msb's), the proxy, the broker, clones, runs, siblings and the shims. Only its `.py` files reach the store, so a change elsewhere changes no root. |
 | `lib/` | `kits-for.nix` (`kitsFor`, [pot-lib/1](../contracts/pot-lib-1.md): the bundle a producer gives) and `kit.nix` (a kit as a manifest). |
-| `nix/` | `root.nix` (`mkRoot`, the standard set), `hm.nix` (`homeManagerModules.pot`), `rust.nix` (the container backend), `release.nix` (`packages.pot-release`, the [release tarball](reference/release.md)) and `rex-lua.nix` (the Rex module's check). |
+| `nix/` | `root.nix` (`mkRoot`, the standard set), `hm.nix` (`homeManagerModules.pot`), `rust.nix` (the Rust backends, `pot-container` and `pot-msb`, from one workspace), `msb.nix` (msb, pinned for the msb backend), `release.nix` (`packages.pot-release`, the [release tarball](reference/release.md)) and `rex-lua.nix` (the Rex module's check). |
 | `kits/` | The agent kits, `claude-code.nix` and `pi.nix`, and `apis.nix`. |
 | `rex/` | pot's [Rex module](guides/rex.md), `pot.lua` (installed as the package's `share/rex/pot.lua`), its tests `test_pot.lua` (Lua 5.1 and dkjson, `nix/rex-lua.nix`) and `testdata/`. |
 | `contracts/` | [pot's contracts](../contracts/README.md): the formats pot shares, each versioned, with schemas and fixtures where they have them. |
@@ -20,10 +20,12 @@ How to change pot, test it, and release it.
 | `dev/flake.nix` | Development-only inputs (knowledge-base-kit) and the docs check, kept out of pot's lock and so out of every root's and producer's. |
 | `docs/`, `README.md`, `AGENTS.md` | Documentation, checked against knowledge-base-kit's conventions. |
 
-`backends/container/` is pot's first Rust code, the [container backend](reference/container.md) (draft): a member of
+`backends/container/` is pot's first Rust code, the [container backend](reference/container.md) (draft); beside it
+`backends/msb/`, the [msb backend](reference/msb.md) (draft: a microVM per run), and `backends/common/`
+(`pot-backend`, the policy reader and launch facts both share). Each is a member of
 the Cargo workspace at the root (`Cargo.toml`, `Cargo.lock`, `deny.toml`, `rustfmt.toml`), built by `nix/rust.nix`
 with crane, on grove's conventions (clippy pedantic with warnings denied, `unsafe` forbidden, few dependencies with
-a reason each, trycmd transcripts under `docs/reference/container/`). `nix develop` has cargo, clippy, rustfmt and
+a reason each, trycmd transcripts under `docs/reference/container/` and `docs/reference/msb/`). `nix develop` has cargo, clippy, rustfmt and
 cargo-deny.
 
 ## Test
@@ -31,7 +33,9 @@ cargo-deny.
 ```
 nix flake check                  # bash -n and shellcheck, the unit tests, the golden grant test, roots and kits build
 nix flake check ./dev            # the docs check
-tests/run.sh                     # contracts kits pot pi dispatch sibling, against throwaway repositories and roots
+tests/run.sh                     # contracts kits pot pi dispatch sibling msb, against throwaway repositories and roots
+POT_TEST_MSB=1 tests/run.sh msb  # the msb backend's microVMs (x86_64 Linux, a /dev/kvm you can open; else skipped)
+POT_TEST_MSB=$(nix build --print-out-paths .#msb)/bin/msb cargo test -p pot-msb  # its tests/vm.rs (boots VMs)
 tests/run.sh kits pot            # some sections only
 tests/run.sh rollback            # graft v2.21.0's pot on this pot's state (a release check; fetches graft)
 KEEP=1 tests/run.sh              # the same, and keep the work directory to debug a failure
@@ -41,13 +45,14 @@ KEEP=1 tests/run.sh              # the same, and keep the work directory to debu
 parts that start runs are skipped, saying so. On macOS the `pot` section runs the Seatbelt backend's own part
 (`pot_seatbelt`).
 
-`nix flake check` runs `shellcheck`, the container backend's build, tests (its unit tests and transcripts),
-clippy, rustfmt and cargo-deny (`pot-container`, `-test`, `-clippy`, `-fmt`, `-deny`; in `nix develop`, `cargo test`
+`nix flake check` runs `shellcheck`, the Rust backends' builds, tests (their unit tests and transcripts),
+clippy, rustfmt and cargo-deny (`pot-container`, `pot-msb`, `pot-container-test`, `-clippy`, `-fmt`, `-deny`, workspace-wide; in `nix develop`, `cargo test`
 and `TRYCMD=overwrite cargo test` to rewrite a transcript's output), the unit tests (`pot-unit`, and `pot-unit-python311` under the release's floor, Python 3.11; `tests/test_release.py` checks that core imports only the standard library and names no store path), the golden grant test (`pot-golden`: the
 canonical grant items and digests of the default root's `claude-code@personal` and of `tests/golden.nix`'s root,
 equal `tests/golden.json` byte for byte; never regenerate it to make the check pass), and checks that roots, the
 kits and the home-manager module build, and that the release tarball holds what it should (`pot-release`, `pot-root`, `pot-root-claude`, `pot-gateway`, `pot-pi`, `pot-root-pi`,
-`pot-removed`, `pot-markers`, `pot-hm`), and the Rex module's tests under Lua 5.1 (`rex-lua`, `nix/rex-lua.nix`; by
+`pot-removed`, `pot-markers`, `pot-hm`; the msb backend's root on x86_64 Linux and its refusals when a root
+evaluates, `pot-root-msb`, `pot-msb-refused`), and the Rex module's tests under Lua 5.1 (`rex-lua`, `nix/rex-lua.nix`; by
 hand, `cd rex && lua test_pot.lua` with dkjson).
 
 **A test-only fault point.** `POT_TEST_FAULT=after` (an error in the host's look at a clone) and

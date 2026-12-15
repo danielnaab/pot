@@ -109,15 +109,39 @@ def tracked_hooks(gitbin, top, base, value):
     return v if r.returncode == 0 and r.stdout.strip() == "tree" else None
 
 
+def without_credentials(url):
+    """A remote URL with nothing in it that can carry a credential. In a URL with a scheme (scheme://…): the user and
+    password (userinfo, up to the last @ before the path), the query (from the first ?) and the fragment (from the
+    first #) are dropped, so https://user:token@host/x.git?X-Amz-Signature=…#f is https://host/x.git; an ssh URL keeps
+    a bare user (ssh://git@host/x, no password), an ssh user being no secret. Anything else (the scp form git@host:x,
+    a local path) is kept as it is: it has no password, query or fragment. A clone carries origin URLs this way only:
+    the source's resolved origin may hold a token, and a clone reaches places the source's config never does."""
+    u = url.strip()
+    if "://" not in u:
+        return u
+    scheme, _, rest = u.partition("://")
+    auth, slash, path = rest.partition("/")
+    if "@" in auth:
+        # the userinfo first, up to the authority's last @: a password may hold ? or # as git takes it, unencoded
+        user, _, auth = auth.rpartition("@")
+        keep = scheme.lower() in ("ssh", "git+ssh", "ssh+git") and not any(c in user for c in ":?#")
+        auth = (user + "@" if keep else "") + auth
+    rest = auth + slash + path
+    for c in "?#":
+        rest = rest.split(c, 1)[0]
+    return f"{scheme}://{rest}"
+
+
 def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks=None):
     """runs/<id>/clone: a full clone of TOP at BASE (no hard links), its submodules from the source's own
-    module directories, carrying user.* and the raw origin URLs only (§9.1, §9.2)."""
+    module directories, carrying user.* and the origin URLs only (§9.1, §9.2), each without its credentials
+    (without_credentials)."""
     r = git(gitbin, os.path.dirname(dest), "clone", "-q", "--no-hardlinks", "--no-checkout", top, dest)
     if r.returncode != 0:
         raise CloneError(f"git clone failed: {r.stderr.strip()}")
     name = branch or f"pot-{rid}"
     if origin:
-        git(gitbin, dest, "remote", "set-url", "origin", origin, check=True)
+        git(gitbin, dest, "remote", "set-url", "origin", without_credentials(origin), check=True)
     else:
         git(gitbin, dest, "remote", "remove", "origin")
     for k, v in (user or {}).items():
@@ -147,7 +171,7 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
         git(gitbin, wt, "checkout", "-q", "--detach", s["commit"])
         drop_heads(gitbin, wt)                  # F1: a scion's clone has its gitlink only (a detached HEAD)
         if s.get("url"):
-            git(gitbin, wt, "remote", "set-url", "origin", s["url"])
+            git(gitbin, wt, "remote", "set-url", "origin", without_credentials(s["url"]))
         scions.append({"name": s["name"], "path": s["path"], "commit": s["commit"], "objects": os.path.join(src, "objects")})
         if submodules_at(gitbin, wt, s["commit"]):
             nested.append(s["path"])
@@ -211,12 +235,13 @@ def writable_tree(top):
 
 
 def remove_clone(state, rundir):
-    """clone/ and staging/ of one run, only under pot's own runs folder; links inside are removed, never followed."""
+    """clone/ and staging/ of one run (and staging.legacy/, an older pot's interrupted staging set aside), and msb/ (the msb backend's: its VM's state and what came back from it), only
+    under pot's own runs folder; links inside are removed, never followed."""
     runs = os.path.join(os.path.realpath(state), "runs") + "/"
     rd = os.path.realpath(rundir)
     if not rd.startswith(runs) or os.path.dirname(rd) + "/" != runs:
         raise CloneError(f"refusing to remove {rundir}: not a run folder of pot's state")
-    for d in ("clone", "staging"):
+    for d in ("clone", "staging", "staging.legacy", "staging.new", "msb"):
         p = os.path.join(rd, d)
         if os.path.islink(p):
             os.unlink(p)
@@ -262,9 +287,10 @@ def remove_run_dir(state, rundir):
         shutil.rmtree(rd, ignore_errors=True)
 
 
-def prune(state, clones_cfg, log, alive, now=None):
+def prune(state, clones_cfg, log, alive, now=None, cleanup=None):
     """keepDays and maxSize (Daniel's rule: pot never deletes unfetched commits on its own): only clones that
-    are fetched, discarded or hold no commits are removed. Returns the review runs to name when the clones
+    are fetched, discarded or hold no commits are removed, and each only once CLEANUP(id, run dir), the run's backend's
+    cleanup, says its state is gone (a run whose cleanup fails is kept whole, and counts as not removable). Returns the review runs to name when the clones
     still exceed maxSize: [(id, size)], oldest first, and the total."""
     now = now or datetime.datetime.now()
     keep = int(clones_cfg.get("keepDays", 14))
@@ -283,6 +309,9 @@ def prune(state, clones_cfg, log, alive, now=None):
         removable = rec["state"] != "review"
         size = size_of(rd, R.last(ev, "after"))
         if removable and now - end >= datetime.timedelta(days=keep):
+            if cleanup and not cleanup(rid, rd):
+                kept.append((end, rid, rd, size, False))
+                continue
             remove_clone(state, rd)
             log(rd, {"ev": "discard", "by": "host", "why": "keepDays", "time": now.isoformat(timespec="seconds")})
             continue
@@ -292,7 +321,7 @@ def prune(state, clones_cfg, log, alive, now=None):
     for end, rid, rd, size, removable in list(kept):
         if total <= cap:
             break
-        if removable:
+        if removable and (not cleanup or cleanup(rid, rd)):
             remove_clone(state, rd)
             log(rd, {"ev": "discard", "by": "host", "why": "maxSize", "time": now.isoformat(timespec="seconds")})
             total -= size

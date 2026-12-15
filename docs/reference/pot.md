@@ -149,7 +149,8 @@ and no default root baked into a wrapper.
 | `limits.memoryMax`, `limits.tasksMax` | The [resource scope](#resource-limits)'s limits, in systemd's units (`"8G"`, `"50%"`, `"infinity"`). Default `"50%"` and `2048`. Another key: `pot.lib.mkRoot: limits is { memoryMax; tasksMax; } and clones { keepDays; maxSize; } (not X)`. |
 | `clones.keepDays`, `clones.maxSize` | How long a [dispatch](#dispatch) clone that needs no review is kept, and the clones' total size. Default `14` and `"20G"`. Neither removes unfetched commits. |
 | `container` | Linux (unreleased): the root offers the [container backend](container.md) too, beside bubblewrap: `{ engine = "podman"; }` or `"docker"`, with `program` (an absolute path, or a package with `bin/ENGINE`; podman's default is the root's `pkgs.podman`, docker's must be given, such as `pkgs.docker-client`: pot never runs an engine it finds on `PATH`, where a repository's `bin` or a run could put one) and `image` (docker's empty image, default `localhost/pot-empty:1`). The root builds the backend's config itself: bubblewrap's programs and closures, `pins`, the shims' closure and socat's real file. Checked when the root evaluates: `pot.lib.mkRoot: container.engine is "podman" or "docker" (not "lxc")`, `pot.lib.mkRoot: container is { engine; program; image; } (not X)`, `pot.lib.mkRoot: container.program: give docker's program (pkgs.docker-client, or an absolute path such as "/run/current-system/sw/bin/docker"): pot never runs an engine it finds on PATH`, `pot.lib.mkRoot: container.program = "podman": give an absolute path or a package (pot never runs an engine it finds on PATH)`, and on Darwin `pot.lib.mkRoot: container: the container backend binds the host's /nix/store, so it is Linux's (this root is aarch64-darwin's)`. |
-| `defaultBackend` | The backend of a context whose `backend` is `auto` (unreleased): `bubblewrap` (on Darwin `seatbelt`) unless `"container"`, with `container`. A backend the root does not offer, here or as a context's `backend`, is an evaluation error: `pot.lib.mkRoot: defaultBackend = "container": the root offers bubblewrap (container = { engine = "podman"; } offers the container backend)`, `pot.lib.mkRoot: contexts.ci: backend = "container": the root offers bubblewrap`. See [Which backend](#which-backend). |
+| `msb` | x86_64 Linux (unreleased): the root offers the [msb backend](msb.md) too, a microVM per run under a pinned msb (microsandbox 0.8.5) and KVM: `{ }`, or with any of `cpus` (default `2`), `memory` (`"4G"`), `disk` (`"16G"`: the VM's disk, which holds the clone), `maxDuration` (`"12h"`) and `bundleMax` (`"2G"`: what the run's commits may weigh on their way back). A context names it (`contexts.vm = { extends = "dispatch"; backend = "msb"; };`): it runs dispatch clones only, offline. The root builds its config: the pinned msb, its guest image, bubblewrap, git, tar and mount for the guest, `pins` and `msblook`. Checked when the root evaluates: `pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; } (not X)`, `pot.lib.mkRoot: msb.memory, msb.disk and msb.bundleMax are sizes such as "4G" (a number, then K, M, G or T)`, `pot.lib.mkRoot: msb.maxDuration is a duration such as "12h" (a number, then s, m or h)`, `pot.lib.mkRoot: msb.cpus is a whole number of vCPUs, 1 or more (not 0)`, on Darwin `pot.lib.mkRoot: msb: the msb backend is Linux's in this release (this root is aarch64-darwin's)`, and on another Linux `pot.lib.mkRoot: msb: the msb backend's msb is pinned for x86_64-linux only in this release (this root is aarch64-linux's)`; when it builds, a context under it that is not a clone: `the root's contexts: vm: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")`. |
+| `defaultBackend` | The backend of a context whose `backend` is `auto` (unreleased): `bubblewrap` (on Darwin `seatbelt`) unless `"container"`, with `container`. Never `"msb"`, which runs dispatch clones only: `pot.lib.mkRoot: defaultBackend = "msb": the msb backend runs dispatch clones only, and the default backend runs every context: name it in a context (contexts.vm = { extends = "dispatch"; backend = "msb"; })`. A backend the root does not offer, here or as a context's `backend`, is an evaluation error: `pot.lib.mkRoot: defaultBackend = "container": the root offers bubblewrap (container = { engine = "podman"; } offers the container backend)`, `pot.lib.mkRoot: contexts.ci: backend = "container": the root offers bubblewrap`. See [Which backend](#which-backend). |
 
 The other options are mkRoot's arguments. While `programs.pot.enable` is on, the module asserts that workmux's
 Docker sandbox is off, because `pot` replaces it for agent panes and never stacks with it:
@@ -353,7 +354,11 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   branch gives that branch); a tag, a commit or a detached `HEAD` gives a branch `pot-<id>`. The clone keeps only
   that branch (its other local branches are deleted after the checkout), and each submodule's clone only its gitlink,
   on a detached `HEAD`, so only the refs a run moves come back.
-- **What the clone carries:** your `user.name` and `user.email`, the origin URL, and `core.hooksPath` when it is a
+- **What the clone carries:** your `user.name` and `user.email`, the origin URL without what can carry a credential
+  (in a URL with a scheme, its user and password, everything from the first `?` (the query) and from the first `#`
+  (the fragment) are dropped: `https://user:token@host/x.git?X-Amz-Signature=…` becomes `https://host/x.git`; an ssh
+  URL keeps a bare user, `ssh://git@host/x`; the scp form `git@host:x` and a local path are kept as they are), the
+  same for each submodule's, and `core.hooksPath` when it is a
   relative path naming a tracked folder (`.githooks`); nothing else of your config. So commits the run makes in the
   clone run the repository's [hook commands](#hook-commands), as siblings, as in place. The host's git runs every command
   in a clone with no global or system config and hooks disabled, so no hook or filter of the clone's runs on the
@@ -392,7 +397,8 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   as `pot: staging top: error: …`, one line per line. Such a run stays in `review`, and `keepDays` and `maxSize`
   never remove it. If the host's look itself fails, the run is recorded the same way, with `fetch failed: the
   host's look failed (TYPE: MESSAGE)`, and its exit line says `pot: run ID · fetch failed: …: pot review ID`: the
-  run is in `review`, `pot review` lists it, and the caps keep it. Each git call has a 600-second timeout. Host git
+  run is in `review`, `pot review` lists it, and the caps keep it. Each git call has a 600-second timeout. Each
+  submodule's staging is named for its path, never for another's or the top's (`scion-scions%2Fsbd.git`). Host git
   reads names as bytes and splits its output at newlines only, so a branch or path that is not UTF-8, or holds
   U+0085 or U+2028, is staged and fetched like any other (`1 on b\xfe`, `pot-ID/b\xfe`); paths are read
   NUL-separated (`diff-tree -z`, `git grep --null`), so a name such as `dossier-é/justfile` is never quoted, and
@@ -414,11 +420,19 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   as `running` with NOTE `recovering · pot runs ID again` (`pot runs ID`: `note       recovering: another pot is
   completing this run's staging; pot runs ID again`, and `its commits are being staged` in the clone row). A clone with commits is then in
   `review`, like any other; `pot runs ID` says `ended      unknown: pot ended without an exit (killed or
-  crashed)`.
+  crashed)`. When the run's backend says its `after` is not final (exit 75, [policy.json/1](../../contracts/policy-1.md#for-backend-authors)):
+  its own run still holds the run (pot alone was killed, and the backend's run goes on), or a recovery it can retry
+  (msb unreachable, a collection still incomplete with the VM's disk kept), nothing is recorded: the run shows as
+  `recovering` with the backend's line (`note       recovering: msb ls failed (exit 1): …; pot runs ID again`, and
+  on stderr `pot: run ID: recovery pending: …`), and a later reader tries again. `pot review ID --discard` stays the
+  way out: it runs the backend's cleanup, then removes the clone, refused while the backend's own run still holds
+  the run (`pot: run ID: its backend's run still holds it (pid N): pot review ID --discard once it ends`).
 - **Keeping clones.** A clone stays until `pot review ID --discard`. Removing a clone never follows a link: a link
   in it is removed, never entered, so a folder it points to keeps its contents and mode. At each clone-mode start, `clones.keepDays`
   (default 14) and `clones.maxSize` (default `"20G"`) remove clones that were fetched, discarded or have no
-  commits, oldest first; never a running one, and **never unfetched commits**. Still over the size cap, pot names
+  commits, oldest first; never a running one, and **never unfetched commits**. Each only once its backend's
+  `cleanup` exited 0; otherwise it is kept whole and pot says `pot: kept run 1ac1's clone: its backend's cleanup
+  failed (exit 1)`. Still over the size cap, pot names
   up to three runs waiting for review: `pot: the clones use 189.7 MB, over clones.maxSize (20G); the oldest still
   in review: pot review 9b0e --discard, pot review c41d --discard`.
 - <a id="nested-dispatch"></a>**Inside a run,** `pot dispatch`, `pot --clone` and `--detach` are refused (exit 1): `pot (work): pot dispatch is
@@ -1169,10 +1183,11 @@ A run has one backend (unreleased: pot phase 2). pot takes the first of:
 1. `--backend NAME` (`auto` is the next step's choice). A [sibling](#siblings-and-the-children-table) runs under its
    caller's backend.
 2. The context's `backend`, unless `auto`.
-3. The root's `defaultBackend`: bubblewrap on Linux, Seatbelt on macOS, unless the root makes it `container`.
+3. The root's `defaultBackend`: bubblewrap on Linux, Seatbelt on macOS, unless the root makes it `container`
+   (never `msb`).
 
 A name pot has no backend for, or a backend the root does not offer, is usage (exit 2):
-`pot (work): --backend lxc: pot has no backend lxc (its backends: bubblewrap, container, seatbelt)`, and
+`pot (work): --backend lxc: pot has no backend lxc (its backends: bubblewrap, container, msb, seatbelt)`, and
 `pot (work): --backend container: this root does not offer the container backend (it offers bubblewrap); a root
 offers it with pot.lib.mkRoot's container = { engine = "podman"; } (programs.pot.container)`. A context's or the
 root's backend that the root does not offer fails the root's evaluation (mkRoot's `defaultBackend`). A container
@@ -1184,6 +1199,19 @@ pot (work): the container backend (podman, the root's default) proves nothing he
 not found. No run starts under it, and pot never runs one unsandboxed: --backend bubblewrap chooses another of this
 root's backends, pot host CMD runs unsandboxed; pot doctor shows each backend.
 ```
+
+The [msb backend](msb.md) (unreleased; x86_64 Linux) runs each run in a microVM of its own, offered by mkRoot's
+`msb = { }` (`programs.pot.msb`) and named by a context's `backend = "msb"`; not offered: `…; a root offers it with
+pot.lib.mkRoot's msb = { } (programs.pot.msb)`. It runs dispatch clones only. An in-place run under it is usage,
+refused before any clone or run folder exists: `pot (work): the msb backend runs dispatch clones only: pot dispatch
+CMD, or pot --clone CMD` (exit 2). Its probe runs for every run, never from a cache, as KVM's and msb's state can
+change under one build; when it proves nothing (KVM can't be opened, the pinned msb is not there), the run stops
+as the container's does: `pot (vm): the msb backend (context vm (backend = "msb")) proves nothing here: /dev/kvm:
+…. No run starts under it, …`. In this release it is offline and carries out no binding: a context with network
+reach, a credential, MCP, state mounts or `read`/`write` items is refused by the backend's prepare
+([msb.md](msb.md)). The run's commits come back as git bundles, which the host validates and stages as it stages a
+bubblewrap clone's (`core/msblook.py`); what the run left uncommitted stays on the VM's disk and is discarded with
+it: the exit line and `pot runs ID` say `N uncommitted (discarded with the VM)`, not `they stay in the clone`.
 
 `pot explain` says why under its `backend` row (`chosen by the root's default · engine podman`, `chosen by
 --backend bubblewrap`, `chosen by context ci (backend = "container")`, `chosen by its caller's backend (a sibling
@@ -1215,6 +1243,13 @@ bubblewrap proves `closure-store`, `own-netns`, `own-pidns`, `no-tiocsti`, `prot
 `in-place`, `same-path-clone`, `private-proxy` and `root-files`, `resource-limits` for a run in the resource
 scope. It lacks `separate-kernel` and `nest`. Every run gets `--disable-userns`. An `inspect` run lacks
 `closure-store`.
+
+The msb backend proves `separate-kernel` (KVM and the pinned guest kernel; each run checks that the guest's boot and
+kernel are not the host's before the command starts), `own-netns`, `own-pidns`, `no-tiocsti`, `local-listen` and
+`same-path-clone`, and `closure-store` where its probe lists it ([msb.md](msb.md)). It lacks `in-place` (clones
+only), `protected-as-mounts` (protected paths are still read-only bind mounts in the guest, made by the guest's root,
+which the run's user can't undo), `private-proxy` (it has no proxy: offline), `root-files`, `resource-limits` (the
+VM has its own `cpus`, `memory`, `disk` and `maxDuration` instead) and `nest`.
 
 Seatbelt (macOS) proves `closure-store`, `no-tiocsti`, `in-place` and `private-proxy`. It lacks `own-netns`,
 `own-pidns`, `protected-as-mounts`, `local-listen`, `same-path-clone`, `nest`, `resource-limits`, `root-files` and
@@ -1744,13 +1779,33 @@ pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [-
   `sign:` appears only when your git config signs: it makes a local branch `pot-ID` of the run's commits and
   signs them, and `take it:` then merges that branch (`git merge pot-1ac1`); without signing, `take it:` is
   `git merge pot-1ac1/main`. `--fetch` fetches only the refs the run moved, and names the base's branch first,
-  then the others by name, as the exit line counts them. A submodule's line appears only for a submodule
+  then the others by name, as the exit line counts them. Each repository is fetched on its own, with only the refs
+  its staging holds (a submodule whose `HEAD` stayed at its gitlink has no `pot-<id>/detached`), so one that fails
+  does not stop the others. When any fails, or the run's staging had failed (`fetch_failed`), it names each failure
+  on stderr (`pot: fetching run 1ac1: scions/sbd: …`, `pot: fetching run 1ac1: main: not in the run's staging`),
+  then what did come over (`pot: fetched only refs/remotes/pot-1ac1/main`), and is refused (exit 1): `pot: run 1ac1
+  stays in review: not every commit was fetched (pot review 1ac1 --fetch again, or pot review 1ac1 --discard)`. The
+  run is not marked fetched, so its staging is kept. Each ref keeps its name (a branch named `detached` is
+  `pot-<id>/detached`); a detached `HEAD` that would land there too, at another commit, is refused, never fetched over
+  it: `a branch named detached and the detached HEAD both come back as pot-1ac1/detached`. A submodule's detached
+  `HEAD` still at its gitlink is not fetched. A submodule's after event records each ref the run moved and its
+  commit (`tips`); the staging must still hold each, else `pot: fetching run 1ac1: scions/sbd: refs/heads/b: not in
+  the run's staging`. For an older record without them, the fetched refs must hold every commit it recorded: `…:
+  scions/sbd: 1 of its commits are not in the run's staging (…)`. A run staged by pot 0.11 or earlier (no `staging/layout`) is read by
+  the old names, and a name two of its submodules shared is refused: `scions/a/b: an older pot staged scions/a/b and
+  scions/a-b together (scions-a-b.git): pot review --discard`. A submodule's line appears only for a submodule
   with commits; a run whose
   only commits are a submodule's says `…: its submodules' commits`. A second `--fetch` fetches the same refs again. With no
   commits: `pot: run 1ac1 has no commits to fetch` (exit 0). Refused (exit 1): `pot: run 1ac1 worked in place:
   there is nothing to fetch`; `pot: run 1ac1 is running`; `pot: run 1ac1's clone was discarded (2026-11-17); its
   log stays: pot runs 1ac1`; `pot: run 1ac1's repository DIR is gone`.
-- **`pot review RUN --discard`** removes the run's clone and staging from pot's state, and keeps its log:
+- **`pot review RUN --discard`** runs the run's backend's `cleanup` first (for the msb backend `cleanup --discard`:
+  its VM stopped and gone, with a disk or bundles whose commits never came back; pruning's plain `cleanup` keeps
+  those, so it never deletes uncollected commits). Only when that exits 0 does it remove anything: otherwise it removes nothing of the run (clone, staging,
+  `msb/`), the run stays listed, and it is refused (exit 1) with the backend's own line on stderr and `pot: run 1ac1:
+  kept: its backend's cleanup failed (exit 1); pot review 1ac1 --discard again` (`… kept: its backend's run still
+  holds it; …` when the backend says its run still holds the run). Then it removes the run's clone and staging
+  from pot's state, and keeps its log:
   `pot: discarded run 1ac1's clone (189.7 MB); its log stays: pot runs 1ac1`, then, for each fetched ref,
   `  the fetched refs stay: git branch -r -d pot-1ac1/main`. Refused: a running run, and one that worked in place
   (`… it has no clone`). A dispatch stopped with 125 has a clone too, and `--discard` removes it with the same
@@ -1792,7 +1847,8 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
   with `next       start it again`; a stopped dispatch's next adds its clone: `next       pot grant flexion-assistant ·
   its clone is kept until 2026-12-02: pot review ID --discard`), `ended      DATE · exit S · DURATION`, or
   `ended      unknown: pot ended without an exit (killed or crashed)`; `clone` (the base, commits, unsigned, size,
-  `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files), for a `pot host` run `commits    N on HEAD
+  `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files: `N uncommitted (they stay in the clone)`, or
+for an msb run `(discarded with the VM)`), for a `pot host` run `commits    N on HEAD
   · M fetched · pot runs ID --json` (and `note       fetched commits not told apart (no reflog for REF)`), a `note`
   row for each submodule whose own submodules were not cloned, `attention`, and `next` (for review,
   `pot review ID · pot review ID --fetch`, or after a failed staging with nothing staged `pot review ID · pot review ID --discard (the staging fetch failed: nothing to fetch)`; for stopped, the fix):
@@ -1859,7 +1915,8 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   `container (podman): the engine works; proves …; lacks …`, or, marked, `! backend  container (podman): podman:
   can't run …: not found; no run starts under it`. Only a backend the root selects (its `defaultBackend`, or a
   context's `backend`) is marked, so makes doctor exit 1; another is a note, `… no run starts under it (only
-  --backend container selects it)`.
+  --backend container selects it)`. The msb backend's row is `msb: KVM and msb work; proves …; lacks …`, or its probe's
+  error, `msb: /dev/kvm: …; no run starts under it`, marked the same way.
   bubblewrap's row is the probe (`… cannot create a user namespace here, so no run starts (pot host CMD runs unsandboxed)`
   when it fails; when `PATH` has no `true` for it to run, `! backend  bubblewrap: its probe runs true, and PATH has
   none (PATH=…); user namespaces were not tested`). A run that meets the same probe failure stops (exit 1):
@@ -2365,7 +2422,7 @@ The message says why. `pot` never runs the command with a weaker policy, a weake
 |---|---|
 | `runs/<id>/` | Each run's `policy.json`, `log.jsonl` (its record, [runs/2](../../contracts/runs-2.md)), `README.md`, `denials` and its other files. `<id>` is four hex digits. A 125 leaves one too, with its `stop` event. |
 | `runs/<id>/clone/` | A [dispatch](#dispatch) run's clone, with its submodules in `clone/.git/modules/`. Removed by `pot review ID --discard`, or by `keepDays` and `maxSize` once it needs no review. |
-| `runs/<id>/staging/<key>.git` | The host's bare copies of the clone's branches and its detached `HEAD` (`top.git`, or a submodule's path with `/` as `-`), which `--fetch` reads. |
+| `runs/<id>/staging/<key>.git` | The host's bare copies of the clone's branches and its detached `HEAD` (`top.git`, or for a submodule `scion-` and its path with `%` as `%25` and `/` as `%2F`: `scions/sbd` is `scion-scions%2Fsbd.git`), which `--fetch` reads. `staging/layout` marks this layout (an older pot's interrupted, unmarked staging is set aside whole as `runs/<id>/staging.legacy/`, never reused, and removed with the clone; its replacement is built as `staging.new/` with the marker and renamed into place, and an interrupted replacement is finished the next time); a run staged by pot 0.11 or earlier has none, and a submodule's staging under its path with `/` as `-`, which `--fetch` still reads. |
 | `runs/<id>/output.log` | A `--detach` run's output. |
 | `trees/<id>/slot-N` | The siblings' slots of the tree whose top run is `<id>` (16 files, each held with `flock` by a sibling's broker while it runs); removed when that run ends. |
 | `state/<hash>/<name>` | A `state` request's directory, one per kit, workspace (or `none`) and context; or per kit for `shared`. |
