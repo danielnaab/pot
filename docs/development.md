@@ -89,7 +89,8 @@ pot's grants and state outlive any one release, and a root must be able to move 
 2. **Rollback.** `tests/run.sh rollback` builds two roots with the same arguments, one from this checkout and one
    from graft v2.21.0 (`POT_ROLLBACK_FROM`, default `github:danielnaab/graft/v2.21.0`), on one grants file and one
    state folder in its work directory (never your own). This pot grants, runs and dispatches; graft's pot then runs
-   with no grant asked again, lists and fetches this pot's runs, and leaves the grants file unchanged; then this pot
+   with no grant asked again, lists this pot's runs (its `runs --json` checked against the runs/N its `version`
+   names: runs/1 for graft's pot, runs/2 for pot since v0.10.0) and fetches them, and leaves the grants file unchanged; then this pot
    reads what graft's pot wrote. So reverting a root to graft's pot works ([CHANGELOG](../CHANGELOG.md)). For a
    later release, point `POT_ROLLBACK_FROM` at the previous pot release (`github:danielnaab/pot/v0.1.0`).
 3. `nix flake check`, `nix flake check ./dev` and `tests/run.sh` pass.
