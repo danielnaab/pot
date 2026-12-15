@@ -3718,17 +3718,20 @@ EOF
     packages.$sys.pot-kits = let pkgs = pot.inputs.nixpkgs.legacyPackages.$sys; in pot.lib.pot.kitsFor {
       inherit pkgs;
       self = { kit = { requests.network = [ "example.com" ]; requests.capabilities = [ { name = "nix"; } ];
-        packages = [ pkgs.curl ]; }; file = "flake.nix (fixture)"; };
+        tools = [ pkgs.curl ]; }; file = "flake.nix (fixture)"; };
+      files = [ "scions" ];
     };
   };
 }
 EOF
+  # a flake repo kit is read where a submodule is (pot-kits/1's flake directory)
   echo "# vmnet" > README.md
-  commit init && quiet nix flake lock && commit lock
+  by_hand smb && commit init && quiet nix flake lock && commit lock
   git_ remote add origin ssh://git@fake.example/mn.git
   # shellcheck disable=SC2317 # run through ran
   mtty_() { local a=$1; shift; (sleep 2; printf '%s' "$a") | script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE $*" /dev/null; }
   ran "msb: grant the repo kit's network and nix" mtty_ $'y\ny\n' "$work/mr/bin/pot" grant mn
+  expect "it records the kit's network and nix" jq -e '.grants["repo:fake.example/mn"].requests | index("capability nix") and index("network example.com:443")' "$work/mgrants/grants.json"
   # shellcheck disable=SC2016 # the run's shell expands them
   ran "msb: a run with the network and nix (vmnet)" ml vmnet sh -c 'curl -sS -o /dev/null --max-time 20 -w "allowed=%{http_code}\n" https://example.com/
     echo "eval=$(nix eval --expr 1+1)"
