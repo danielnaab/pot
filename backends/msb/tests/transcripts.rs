@@ -85,10 +85,80 @@ fn msb_clone_policy() -> Value {
     p
 }
 
+/// POLICY with the policy-1 fixtures' bindings of CAPS added, and their effective capability items; with nix,
+/// `closure-store` not proved (core drops it for a nix run).
+fn with_bindings(mut p: Value, caps: &[&str]) -> Value {
+    for (fixture, cap) in [
+        ("nix", "nix"),
+        ("git-fetch", "git.fetch"),
+        ("work-bindings", "status.relay"),
+    ] {
+        if !caps.contains(&cap) {
+            continue;
+        }
+        let f = read_json(&fixtures().join(format!("{fixture}.json")));
+        for b in f["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["capability"] == cap)
+        {
+            p["bindings"].as_array_mut().unwrap().push(b.clone());
+        }
+        for it in f["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "capability" && i["value"] == cap && i["effective"] == true)
+        {
+            p["items"].as_array_mut().unwrap().push(it.clone());
+        }
+    }
+    if caps.contains(&"nix") {
+        p["backend"]["proved"] = json!(
+            PROVED
+                .iter()
+                .filter(|g| **g != "closure-store")
+                .collect::<Vec<_>>()
+        );
+    }
+    p
+}
+
+/// The msb clone policy with its network in effect (policy-1's fixture as written: `nothing.invalid:1` and `:2`).
+fn msb_net_policy() -> Value {
+    let mut p = msb_clone_policy();
+    for it in p["items"].as_array_mut().unwrap() {
+        if it["kind"] == "network" && it["why"] == "network = \"none\"" {
+            it["effective"] = json!(true);
+            it.as_object_mut().unwrap().remove("why");
+        }
+    }
+    // the probe lists private-proxy where the config's proxy programs are there
+    p["backend"]["proved"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("private-proxy"));
+    p
+}
+
 fn prepare_dirs() {
     let d = docs().join("prepare.in");
     let launch = d.join("launch.json");
     run_dir(&d.join("clone"), msb_clone_policy(), &launch, true);
+    let net = d.join("launch-net.json");
+    run_dir(
+        &d.join("net"),
+        with_bindings(msb_net_policy(), &["status.relay", "git.fetch"]),
+        &net,
+        true,
+    );
+    run_dir(
+        &d.join("nix"),
+        with_bindings(msb_clone_policy(), &["nix"]),
+        &net,
+        true,
+    );
 }
 
 fn refusal_dirs() {
@@ -136,6 +206,23 @@ fn refusal_dirs() {
     let mut elsewhere = msb_clone_policy();
     elsewhere["workspace"][0]["clone"] = json!("/tmp/pot-test/nstate/runs/7446/clone");
     run_dir(&d.join("clone-elsewhere"), elsewhere, &launch, false);
+    // the relays' gaps, with a config that names the network's programs (config-net.json)
+    let net = d.join("launch-net.json");
+    run_dir(
+        &d.join("nix-no-host-nix"),
+        with_bindings(msb_clone_policy(), &["nix"]),
+        &launch,
+        true,
+    );
+    let mut store = with_bindings(msb_clone_policy(), &["nix"]);
+    store["backend"]["proved"] = json!(PROVED);
+    run_dir(&d.join("nix-closure-store"), store, &net, true);
+    run_dir(
+        &d.join("git-fetch-no-ssh"),
+        with_bindings(msb_clone_policy(), &["git.fetch"]),
+        &launch,
+        true,
+    );
 }
 
 #[test]

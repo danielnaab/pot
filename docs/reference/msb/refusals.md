@@ -4,7 +4,7 @@ status: draft
 # pot-msb: refusals
 
 What `prepare` says to each of [policy.json/1's fixtures](../../../contracts/fixtures/policy-1/), and to policies
-written for this backend that ask for what its first slice does not carry out. Every gap is named in one line, `pot
+written for this backend that ask for what it does not carry out. Every gap is named in one line, `pot
 (<context>): the msb backend does not carry out yet: X; Y`, exit 1, never dropped ([the msb backend](../msb.md#refusals)).
 
 These transcripts run in `refusals.in/`. The run folders are written by the test before the pages run
@@ -56,21 +56,23 @@ pot (work): policy.json is for the bubblewrap backend, not msb
 
 ## The fixtures as if written for msb
 
-The same fixtures with `backend.name` msb and nothing else changed: what each would need from this slice. A guarantee
-the policy proves that this backend's probe never lists is a gap (`in-place`, `protected-as-mounts`,
-`private-proxy`, `root-files`, `resource-limits`), and so is each effective network host, binding, state mount,
-`read`, `write` or `socket` item, `view`, `dir` item and `file` item but a fixed one in the home. A run in place is
+The same fixtures with `backend.name` msb and nothing else changed: what each would need from this backend. A
+guarantee the policy proves that this backend's probe never lists is a gap (`in-place`, `protected-as-mounts`,
+`root-files`, `resource-limits`; and `private-proxy` here, since `config.json` names no proxy programs), and so is
+each credential or mcp binding, state mount, `read`, `write` or `socket` item, `view`, `dir` item and `file` item
+but a fixed one in the home; the network and the relay bindings are gaps here for their programs
+([below](#the-network-and-the-relays)). A run in place is
 refused here too; pot refuses it before (exit 2, before any clone exists: [Which backend](../pot.md#which-backend)).
 `msb-seatbelt`'s workspace is not where this `launch.json` starts the command:
 
 ```console
 $ pot-msb --config config.json prepare --print msb-dispatch-clone
 ? 1
-pot (dispatch): the msb backend does not carry out yet: the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1, nothing.invalid:2: this slice is offline)
+pot (dispatch): the msb backend does not carry out yet: the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1, nothing.invalid:2: the config's proxy programs: no proxy, no socat, no setpriv, no netClosure)
 
 $ pot-msb --config config.json prepare --print msb-git-fetch
 ? 1
-pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1: this slice is offline); a git.fetch binding
+pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1: the config's proxy programs: no proxy, no socat, no setpriv, no netClosure); a git.fetch binding (the config's broker programs: no broker, no shim, no shimClosure, no socat, no setpriv, no netClosure); git.fetch's broker needs ssh on the host's PATH
 
 $ pot-msb --config config.json prepare --print msb-inspect
 ? 1
@@ -78,27 +80,27 @@ pot (inspect): the msb backend does not carry out yet: in-place runs (it runs di
 
 $ pot-msb --config config.json prepare --print msb-nix
 ? 1
-pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (inline.example:443, nothing.invalid:1: this slice is offline); a nix binding
+pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (inline.example:443, nothing.invalid:1: the config's proxy programs: no proxy, no socat, no setpriv, no netClosure); a nix binding (the config's relay programs: no socat, no setpriv, no netClosure); the nix capability's relay needs nix on the host's PATH
 
 $ pot-msb --config config.json prepare --print msb-pi-agent
 ? 1
-pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (api.pi-test.example:443, lan.pi-test.example:11434: this slice is offline); a credential binding (credentials come later); a status.relay binding; state mounts (~/.pi/agent); dir items
+pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (api.pi-test.example:443, lan.pi-test.example:11434: the config's proxy programs: no proxy, no socat, no setpriv, no netClosure); a credential binding (credentials come later); a status.relay binding (the config's broker programs: no broker, no shim, no shimClosure, no socat, no setpriv, no netClosure); state mounts (~/.pi/agent); dir items
 
 $ pot-msb --config config.json prepare --print msb-seatbelt
 ? 1
-pot (dispatch): the msb backend does not carry out yet: clone mode at the clone's own path (the policy does not prove same-path-clone); the in-place guarantee; the private-proxy guarantee; the network (api.x:443: this slice is offline); a working directory outside the workspace and the home (/tmp/pot-test/nc)
+pot (dispatch): the msb backend does not carry out yet: clone mode at the clone's own path (the policy does not prove same-path-clone); the in-place guarantee; the private-proxy guarantee; the network (api.x:443: the config's proxy programs: no proxy, no socat, no setpriv, no netClosure); a working directory outside the workspace and the home (/tmp/pot-test/nc)
 
 $ pot-msb --config config.json prepare --print msb-sibling
 ? 1
-pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1: this slice is offline)
+pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1: the config's proxy programs: no proxy, no socat, no setpriv, no netClosure)
 
 $ pot-msb --config config.json prepare --print msb-work-bindings
 ? 1
-pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1, mcp.example:443: this slice is offline); a credential binding (credentials come later); an mcp binding (credentials come later); a status.relay binding; state mounts (~/.st); the reassert file ~/.st/conf.json (only a fixed file in the home)
+pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1, mcp.example:443: the config's proxy programs: no proxy, no socat, no setpriv, no netClosure); a credential binding (credentials come later); an mcp binding (credentials come later); a status.relay binding (the config's broker programs: no broker, no shim, no shimClosure, no socat, no setpriv, no netClosure); state mounts (~/.st); the reassert file ~/.st/conf.json (only a fixed file in the home)
 
 $ pot-msb --config config.json prepare --print msb-work-siblings
 ? 1
-pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1, nothing.invalid:2, nothing.invalid:3: this slice is offline)
+pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the private-proxy guarantee; the root-files guarantee; the resource-limits guarantee; the network (nothing.invalid:1, nothing.invalid:2, nothing.invalid:3: the config's proxy programs: no proxy, no socat, no setpriv, no netClosure)
 
 ```
 
@@ -119,6 +121,36 @@ pot (vm): the msb backend does not carry out yet: clone mode at the clone's own 
 $ pot-msb --config config.json prepare --print clone-elsewhere
 ? 1
 pot (vm): the msb backend does not carry out yet: a clone that is not the run folder's (/tmp/pot-test/nstate/runs/7446/clone, not [CWD]/clone-elsewhere/clone)
+
+```
+
+## The network and the relays
+
+With `config.json`, which names none of the network's programs (`proxy`, `socat`, `setpriv`, `netClosure`, and for
+the broker `broker`, `shim`, `shimClosure`), each network grant and relay binding above says what is missing:
+`the network (HOSTS: the config's proxy programs: …)`, `a status.relay binding (the config's broker programs: …)`,
+`a nix binding (the config's relay programs: …)`. `--print` reads only the config and its closure files; without
+it, each program must also be a file, and socat a real one (no link). `config-net.json` names them all, and
+`launch-net.json` the host's tmux, ssh, workmux and nix. What is still refused then: a nix binding without host
+nix (`launch.json` names none), a policy that proves `closure-store` with a nix binding (core drops it: the run
+shares the whole store), git.fetch without host ssh, and credentials:
+
+```console
+$ pot-msb --config config-net.json prepare --print nix-no-host-nix
+? 1
+pot (vm): the msb backend does not carry out yet: the nix capability's relay needs nix on the host's PATH
+
+$ pot-msb --config config-net.json prepare --print nix-closure-store
+? 1
+pot (vm): the msb backend does not carry out yet: closure-store with the nix binding (it shares the whole store)
+
+$ pot-msb --config config-net.json prepare --print git-fetch-no-ssh
+? 1
+pot (vm): the msb backend does not carry out yet: git.fetch's broker needs ssh on the host's PATH
+
+$ pot-msb --config config-net.json prepare --print msb-work-bindings
+? 1
+pot (work): the msb backend does not carry out yet: in-place runs (it runs dispatch clones only: pot dispatch, or --clone); the protected-as-mounts guarantee; the in-place guarantee; the root-files guarantee; the resource-limits guarantee; a credential binding (credentials come later); an mcp binding (credentials come later); state mounts (~/.st); the reassert file ~/.st/conf.json (only a fixed file in the home)
 
 ```
 
@@ -177,6 +209,7 @@ pot (work): policy.json's version is not 1: this backend reads version 1 only
 
 - [backends/common/src/policy.rs](../../../backends/common/src/policy.rs): `parse`, `check_backend` (shared with
   the container backend)
-- [backends/msb/src/plan.rs](../../../backends/msb/src/plan.rs): `plan` (each gap), `binding_gap`
+- [backends/msb/src/plan.rs](../../../backends/msb/src/plan.rs): `plan` (each gap), `binding_gaps`
+- [backends/msb/src/probe.rs](../../../backends/msb/src/probe.rs): `net_gaps`, `broker_gaps`, `relay_gaps`
 - [backends/msb/src/main.rs](../../../backends/msb/src/main.rs): `load`, `make_plan`
 - [backends/msb/tests/transcripts.rs](../../../backends/msb/tests/transcripts.rs): `refusal_dirs`

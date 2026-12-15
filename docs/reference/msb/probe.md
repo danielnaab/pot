@@ -65,6 +65,10 @@ $ pot-msb --config unknown-key.json probe .
 
 ```
 
+Past its last check (never reached here: KVM is not usable), probe lists `private-proxy` too when the config's
+network programs are there: `python` and `proxy` files, `socat` a real file (no link) under a path of `netClosure`,
+and `setpriv` a file (`net_gaps`, which `prepare` shares).
+
 The limits (`cpus`, `memory`, `disk`, `maxDuration`, `bundleMax`) are read by `prepare`, not here
 ([prepare](prepare.md)).
 
@@ -74,7 +78,7 @@ so a line with one is cut there).
 ## Sources
 
 - [backends/msb/src/probe.rs](../../../backends/msb/src/probe.rs): `probe`, `version_gap`, `kvm_gap`, `clone_tools`,
-  `GUARANTEES`
+  `GUARANTEES`, `KNOWN`, `net_gaps`, `guarantees`
 - [backends/msb/src/config.rs](../../../backends/msb/src/config.rs): `read` (unknown keys, `./NAME`), `program`,
   `NOT_FROM_PATH`
 - [backends/msb/tests/transcripts.rs](../../../backends/msb/tests/transcripts.rs): the runner, and the caller's
