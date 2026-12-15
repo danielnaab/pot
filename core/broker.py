@@ -1,7 +1,7 @@
 """pot's host-side broker for one run: the status.relay and git.fetch bindings (design §6.3, §8).
 
-Usage: broker.py --context NAME --denials FILE [--status SOCK --workmux BIN [--pane PANE]]
-                 [--git SOCK --ssh BIN [--key-file F] --remote PATTERN...]
+Usage: broker.py --context NAME --denials FILE [--status SOCK --workmux BIN [--pane PANE] [--max-status N]]
+                 [--git SOCK --ssh BIN [--key-file F] --remote PATTERN... [--max-fetches N]]
 
 status.relay: the run's `workmux` shim sends one JSON line, its argv. Only `set-window-status` and
   `register-agent` are forwarded, to host workmux, aimed at the pane that launched the run (its
@@ -10,6 +10,9 @@ git.fetch: the run's ssh shim (GIT_SSH_COMMAND) sends one JSON line, {argv, prot
   parses ssh's arguments itself, allows only `git-upload-pack '<path>'` to a URL matching a bound
   remote pattern, answers "OK" or "ERR <why>", then runs host ssh (the agent's keys, or the
   binding's key file) and relays the stream. Push is from the host until phase 2.
+--max-status N, --max-fetches N (opt-in; pot-msb passes them, since each request starts a host process outside the
+  VM's memory cap): a request read and allowed while N of its kind run is answered "ERR busy: N … at once" and
+  closed, before workmux or ssh starts. Without them there is no limit.
 It exits when pot's backend, its parent, is gone. Sockets are relative paths in the run directory
 (AF_UNIX allows 108 bytes).
 """
@@ -33,6 +36,29 @@ while args:
         A[k[2:]] = args.pop(0)
 STATUS_ALLOW = ("set-window-status", "register-agent")
 SSH_OPTS_WITH_VALUE = {"-p", "-o", "-l", "-i", "-F", "-J", "-c", "-m", "-b", "-E"}
+LIMITS = {"status": (A.get("max-status"), "status updates"), "git": (A.get("max-fetches"), "fetches")}
+PLACES = {}  # kind: asyncio.Semaphore, made in main() (inside the running loop)
+
+
+class Busy(Exception):
+    pass
+
+
+async def take(kind):
+    """A place for one request of this kind (None without a limit), never waited for: Busy when all are taken.
+    Release it with free()."""
+    sem = PLACES.get(kind)
+    if sem is None:
+        return None
+    if sem.locked():
+        raise Busy(f"busy: {LIMITS[kind][0]} {LIMITS[kind][1]} at once")
+    await sem.acquire()  # free, so it returns at once: nothing else ran since locked()
+    return sem
+
+
+def free(sem):
+    if sem is not None:
+        sem.release()
 
 
 def clean(s, n=200):
@@ -52,9 +78,12 @@ def denied(what):
 
 
 async def status(r, w):
+    place = None
     try:
         argv = json.loads(await r.readline())
         ok = isinstance(argv, list) and argv and argv[0] in STATUS_ALLOW and len(argv) <= 8
+        if ok:
+            place = await take("status")
         note(f"status.relay {'relayed' if ok else 'refused'}: {' '.join(clean(a, 40) for a in (argv or [])[:3])}")
         if ok and A.get("pane"):
             p = await asyncio.create_subprocess_exec(A["workmux"], *[clean(a) for a in argv],
@@ -64,8 +93,14 @@ async def status(r, w):
             await p.wait()
         w.write(b"OK\n" if ok else b"ERR only set-window-status and register-agent are relayed\n")
         await w.drain()
+    except Busy as e:
+        note(f"status.relay {e}")
+        w.write(f"ERR {e}\n".encode())
+        await w.drain()
     except (ValueError, OSError):
         pass
+    finally:
+        free(place)
     w.close()
 
 
@@ -105,6 +140,7 @@ async def pipe(r, w, eof=None):
 
 
 async def git(r, w):
+    place = None
     try:
         head = json.loads(await r.readline())
         dest, port, command = parse_ssh([str(a) for a in head["argv"]])
@@ -118,6 +154,7 @@ async def git(r, w):
         key = normalise_origin(url)
         if not any(fnmatch.fnmatchcase(key, pattern_key(p)) for p in A["remote"]):
             raise PermissionError(f"the run tried git fetch {clean(url)} (not a bound git.fetch remote): pot why {clean(dest.split('@')[-1])}")
+        place = await take("git")
         proto = head.get("protocol") or ""
         env = dict(os.environ)
         if re.fullmatch(r"version=[0-9]", proto):
@@ -135,6 +172,11 @@ async def git(r, w):
         await w.drain()
         await asyncio.gather(pipe(r, p.stdin), pipe(p.stdout, w))
         note(f"fetch {url}: ssh exited {await p.wait()}")
+    except Busy as e:
+        note(f"fetch {url}: {e}")
+        w.write(f"ERR {e}\n".encode())
+        await w.drain()
+        w.close()
     except PermissionError as e:
         denied(str(e))
         w.write(f"ERR {e}\n".encode())
@@ -143,6 +185,8 @@ async def git(r, w):
     except (ValueError, KeyError, TypeError, OSError):
         w.write(b"ERR malformed request\n")
         w.close()
+    finally:
+        free(place)
 
 
 async def orphaned(parent):
@@ -152,6 +196,9 @@ async def orphaned(parent):
 
 async def main():
     parent = os.getppid()
+    for kind, (n, _) in LIMITS.items():
+        if n is not None:
+            PLACES[kind] = asyncio.Semaphore(int(n))
     servers = []
     if A.get("status"):
         servers.append(await asyncio.start_unix_server(status, A["status"]))

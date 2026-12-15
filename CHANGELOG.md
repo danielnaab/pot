@@ -5,6 +5,14 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **The broker's opt-in limits:** `broker.py --max-fetches N` and `--max-status N` answer a request read and allowed
+  while N of its kind run `ERR busy: N fetches at once` (`… status updates at once`) and close it, before ssh or
+  workmux starts. pot-msb will pass them; bubblewrap and the container don't, and are unchanged.
+
 ## v0.12.0 - 2026-12-15
 
 ### Added

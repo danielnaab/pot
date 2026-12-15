@@ -872,6 +872,9 @@ write runs only.
   30 s)
 - [core/broker.py](../../core/broker.py) (status.relay's and git.fetch's broker), [core/shim.py](../../core/shim.py)
   (the run's shims)
+- [backends/common/src/helpers.rs](../../backends/common/src/helpers.rs) (`pot_backend::helpers`, shared with pot-msb):
+  the proxy's, broker's and nix relay's commands, starting them and `stop_helpers`; `proxy_refusals` (the after
+  event's denials and loopback)
 - [core/pins.py](../../core/pins.py): `Pins`, `resolve_workspace` (the pins), `before_look`, `look_after` (the look)
 - [core/bwrap.py](../../core/bwrap.py): `prepare`, `run_env`, `credentials`, `deliver`, `mcp_servers`, `write_own`,
   `start_bindings`, `stop_helpers`, `masked`, `Pins`, `cleanup`, `run` (the proxy, workmux's clear),

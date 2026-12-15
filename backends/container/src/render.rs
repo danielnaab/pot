@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::host::{Entry, Host};
 use crate::launch::{BrokerTools, ImageMode, Kind, Launch, LookTools, NetTools, Paths, Placeholder, WsPins};
 use crate::policy::{Policy, known_kind};
+use pot_backend::helpers::{BrokerLimits, broker_argv, nix_relay_argv, nix_script, proxy_argv};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
@@ -73,7 +74,7 @@ pub const RELAY_SOCKS: &[(&str, &str)] = &[
 ];
 
 /// The nix relay's script in the run folder (bwrap's `nix-relay`), which run writes and socat runs for each connection.
-pub const NIX_SCRIPT: &str = "nix-relay";
+pub const NIX_SCRIPT: &str = pot_backend::helpers::NIX_SCRIPT;
 
 /// The proxy's address in the run, as bwrap's `run_env` gives it.
 pub const PROXY_URL: &str = "http://127.0.0.1:3128";
@@ -675,7 +676,7 @@ pub fn has_siblings(p: &Policy, l: &Launch) -> bool {
 }
 
 /// The children broker's socket, in the run folder and in the run (bwrap's).
-pub const CHILDREN_SOCK: &str = "children.sock";
+pub const CHILDREN_SOCK: &str = pot_backend::helpers::CHILDREN_SOCK;
 
 /// What launch.json's `hookEnv` may name (launch.json/1: no other variable).
 pub const HOOK_ENV: &[&str] = &["GIT_INDEX_FILE", "GIT_PREFIX"];
@@ -1485,7 +1486,7 @@ pub fn render(i: &Inputs) -> Result<Plan, Vec<String>> {
         piped,
         defaults,
         fifo,
-        proxy: net_tools.map(|t| proxy_argv(t, &p.context, l, &rd("denials"), &net)),
+        proxy: net_tools.map(|t| proxy_argv(&t.python, &t.proxy, &p.context, l, &rd("denials"), &net)),
         creds,
         hostless,
         secrets_at: format!("{run}/secrets"),
@@ -1495,21 +1496,33 @@ pub fn render(i: &Inputs) -> Result<Plan, Vec<String>> {
         notes,
         stat,
         checks,
-        broker: shims.map(|t| broker_argv(t, p, l, &rd("denials"))),
+        // the container's broker has no limits (pot-msb's has)
+        broker: shims.map(|t| {
+            broker_argv(
+                &t.python,
+                &t.broker,
+                p,
+                l,
+                &rd("denials"),
+                BrokerLimits::default(),
+            )
+        }),
         nix_relay: i
             .nix_socat
             .filter(|_| has_cap("nix"))
-            .map(|s| [s, "-lf", "/dev/null", "UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600", "EXEC:./nix-relay"].map(String::from).to_vec()),
-        nix_script: l.host_tools.nix.as_ref().filter(|_| has_cap("nix")).map(|nix| {
-            // verified on Nix 2.34.6 (bwrap's): both features, every time
-            format!(
-                "#!/bin/sh\nexec {nix} daemon --stdio --force-untrusted --process-ops --extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n"
-            )
-        }),
+            .map(|s| nix_relay_argv(s, None)),
+        nix_script: l
+            .host_tools
+            .nix
+            .as_deref()
+            .filter(|_| has_cap("nix"))
+            .map(nix_script),
         clear: match (&l.host_tools.workmux, &l.pane) {
-            (Some(w), Some(pane)) if has_cap("status.relay") && shims.is_some() => {
-                Some([w.as_str(), "set-window-status", "clear", pane.as_str()].map(String::from).to_vec())
-            }
+            (Some(w), Some(pane)) if has_cap("status.relay") && shims.is_some() => Some(
+                [w.as_str(), "set-window-status", "clear", pane.as_str()]
+                    .map(String::from)
+                    .to_vec(),
+            ),
             _ => None,
         },
         file_checks,
@@ -1566,60 +1579,6 @@ fn siblings_argv(t: &BrokerTools, p: &Policy, l: &Launch, rundir: &str, host: &d
     .to_vec()
 }
 
-/// pot's broker as bwrap's `start_bindings` starts it, in the run folder (its sockets relative there): status.relay's
-/// socket and host workmux (`/bin/false` when the host has none) aimed at the caller's pane; git.fetch's socket, host
-/// ssh, each binding's remotes and key file (as written: `run` expands its `~` with the caller's `HOME`).
-#[allow(clippy::many_single_char_names)] // t, p, l, v, w: the tools, policy, launch, argv, workmux (bwrap.py's names)
-fn broker_argv(t: &BrokerTools, p: &Policy, l: &Launch, denials: &str) -> Vec<String> {
-    let mut v: Vec<String> = [
-        t.python.as_str(),
-        "-I",
-        "-S",
-        t.broker.as_str(),
-        "--context",
-        p.context.as_str(),
-        "--denials",
-        denials,
-    ]
-    .map(String::from)
-    .to_vec();
-    let caps = |c: &str| -> Vec<&crate::policy::Binding> {
-        p.bindings.iter().filter(|b| b.capability == c).collect()
-    };
-    if !caps("status.relay").is_empty() {
-        v.extend(["--status".to_string(), "relay.sock".into(), "--workmux".into()]);
-        match &l.host_tools.workmux {
-            Some(w) => {
-                v.push(w.clone());
-                if let Some(pane) = &l.pane {
-                    v.extend(["--pane".to_string(), pane.clone()]);
-                }
-            }
-            None => v.push("/bin/false".into()),
-        }
-    }
-    if !caps("git.fetch").is_empty() {
-        v.extend(["--git".to_string(), "git.sock".into(), "--ssh".into()]);
-        v.push(l.host_tools.ssh.clone().unwrap_or_default());
-        for b in caps("git.fetch") {
-            for r in b.remotes.iter().flatten() {
-                v.extend(["--remote".to_string(), r.clone()]);
-            }
-            if let Some(f) = b
-                .key
-                .as_ref()
-                .and_then(|k| k.get("file"))
-                .and_then(|f| f.as_str())
-                .filter(|f| !f.is_empty())
-            {
-                // A2: as written; run expands `~` with the caller's HOME (bwrap's expanduser)
-                v.extend(["--key-file".to_string(), f.to_string()]);
-            }
-        }
-    }
-    v
-}
-
 /// The broker's and the shims' programs: python and broker.py run on the host (files); the shims run python and
 /// shim.py in the run, so each, and its real path, must be a file under a path the run binds (shimClosure's, with
 /// closure-store). Not `--print`, which reads no host file.
@@ -1654,40 +1613,6 @@ pub fn broker_gaps(t: &BrokerTools, plan: &Plan, host: &dyn Host, run: &dyn Host
     }
     out.dedup();
     out
-}
-
-/// pot's proxy as bwrap's `run` starts it, in the run folder (its socket `proxy.sock`, relative: a run folder's
-/// path may be longer than `sun_path`'s 108 bytes), with the run's denials file, its tmux notices, the fix a denial
-/// names, and the allowlist: the effective network reach items.
-fn proxy_argv(t: &NetTools, context: &str, l: &Launch, denials: &str, allow: &[String]) -> Vec<String> {
-    let mut v: Vec<String> = [
-        t.python.as_str(),
-        "-I",
-        "-S",
-        t.proxy.as_str(),
-        "proxy.sock",
-        "--denials",
-        denials,
-        "--context",
-        context,
-    ]
-    .map(String::from)
-    .to_vec();
-    if let (Some(tmux), Some(pane)) = (&l.host_tools.tmux, &l.pane) {
-        v.extend(["--tmux".to_string(), tmux.clone(), "--pane".into(), pane.clone()]);
-    }
-    v.extend([
-        "--fix".to_string(),
-        l.net_fix
-            .clone()
-            .unwrap_or_else(|| "the repo kit's requests.network".into()),
-    ]);
-    if l.sibling_of.as_ref().is_some_and(|s| !s.is_null()) {
-        // no one-run line: pot --net is the host's
-        v.extend(["--sibling".to_string(), "1".into()]);
-    }
-    v.extend(allow.iter().cloned());
-    v
 }
 
 /// A bind: podman's `--volume`; docker's `--mount`, since docker's `--volume` creates a missing source as root.

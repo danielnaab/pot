@@ -7,6 +7,7 @@ use std::process::ExitStatus;
 use crate::launch::Launch;
 use crate::policy::Policy;
 use crate::render::{Engine, podman_globals};
+use pot_backend::helpers::proxy_refusals;
 
 /// The diff id of an empty layer (a tar of 1024 zero bytes, which `docker import` keeps as is): docker's run
 /// image has exactly this one layer.
@@ -261,86 +262,6 @@ const LOOKED: &[&str] = &[
     "sealed_left",
 ];
 
-/// What the proxy refused, from its log (bwrap's `after`): each `DENY host:port` (or `DENY (malformed)`) counted, and
-/// each `LOOPBACK host:port address` (a host that resolved to the host's own loopback), sorted. Run-chosen text is
-/// made safe for a terminal.
-pub fn proxy_refusals(log: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-    use std::collections::BTreeMap;
-    let mut denied: BTreeMap<String, u64> = BTreeMap::new();
-    let mut local: BTreeMap<(String, String), u64> = BTreeMap::new();
-    for line in log.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        match parts.first() {
-            Some(&"DENY") => *denied.entry(parts[1..].join(" ")).or_default() += 1,
-            Some(&"LOOPBACK") if parts.len() == 3 => {
-                *local
-                    .entry((parts[1].to_string(), parts[2].to_string()))
-                    .or_default() += 1;
-            }
-            _ => {}
-        }
-    }
-    (
-        denied
-            .into_iter()
-            .map(|(h, n)| serde_json::json!({ "host": crate::visible(&h), "count": n }))
-            .collect(),
-        local
-            .into_iter()
-            .map(|((h, a), n)| serde_json::json!({ "host": crate::visible(&h), "address": crate::visible(&a), "count": n }))
-            .collect(),
-    )
-}
-
-/// Whether CMDLINE is pot's proxy for this run: started in the run folder with its socket `proxy.sock` and the run's
-/// own `--denials RUNDIR/denials` (main.rs checks its working folder too).
-pub fn names_proxy(cmdline: &[u8], rundir: &str) -> bool {
-    let r = rundir.trim_end_matches('/');
-    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-    let denials = format!("{r}/denials");
-    args.iter().any(|a| *a == b"proxy.sock")
-        && args
-            .windows(2)
-            .any(|w| w[0] == b"--denials" && w[1] == denials.as_bytes())
-}
-
-/// Which of pot's helpers for this run CMDLINE is, by the program it must be (main.rs checks that program,
-/// `/proc/PID/exe`, and the working folder, the run folder, too: A3): the proxy ([`names_proxy`]) and the broker (its
-/// socket `relay.sock` or `git.sock` and the run's `--denials`) are the config's python; the nix relay (socat listening
-/// on `nix.sock`, running `./nix-relay`) is the config's socat; a daemon it started for a connection (`nix daemon
-/// --stdio --force-untrusted`) is `hostTools.nix`.
-pub fn helper_program(cmdline: &[u8], rundir: &str) -> Option<Helper> {
-    let denials = format!("{}/denials", rundir.trim_end_matches('/'));
-    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-    let has = |w: &str| args.contains(&w.as_bytes());
-    let broker = (has("relay.sock") || has("git.sock"))
-        && args
-            .windows(2)
-            .any(|w| w[0] == b"--denials" && w[1] == denials.as_bytes());
-    // v2.20.0: the children broker (siblings.py): its socket and the run's own `--run RUNDIR`
-    let children = has(crate::render::CHILDREN_SOCK)
-        && args
-            .windows(2)
-            .any(|w| w[0] == b"--run" && w[1] == rundir.trim_end_matches('/').as_bytes());
-    if names_proxy(cmdline, rundir) || broker || children {
-        Some(Helper::Python)
-    } else if has("UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600") && has("EXEC:./nix-relay") {
-        Some(Helper::Socat)
-    } else if has("daemon") && has("--stdio") && has("--force-untrusted") {
-        Some(Helper::Nix)
-    } else {
-        None
-    }
-}
-
-/// The program a helper runs: the config's python or socat, or `hostTools.nix`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Helper {
-    Python,
-    Socat,
-    Nix,
-}
-
 /// The names the configured engine program runs under: its own name, its real file's, and nix's wrapped name
 /// (`.NAME-wrapped`, which conmon's exit command names).
 pub fn engine_names(program: &str) -> Vec<String> {
@@ -426,44 +347,6 @@ mod tests {
         );
         assert_eq!(run_argv(&argv, false), argv);
         assert!(!run_argv(&argv, true).iter().any(|a| a == "--preserve-fd"));
-    }
-
-    /// bwrap's after: DENY lines counted per host:port, LOOPBACK lines per host and address; other lines ignored;
-    /// run-chosen text made safe for a terminal.
-    #[test]
-    fn the_proxy_log_gives_denials_and_loopback() {
-        let log = "ALLOW example.com:443\nDENY example.org:443\nDENY example.org:443\nDENY (malformed)\n\
-                   LOOPBACK localhost:8080 127.0.0.1\nLOOPBACK localhost:8080 127.0.0.1\nNOTOKEN\nDENY a\u{1b}b:1\n";
-        let (d, l) = proxy_refusals(log);
-        assert_eq!(
-            d,
-            [
-                serde_json::json!({ "host": "(malformed)", "count": 1 }),
-                serde_json::json!({ "host": "a\\x1bb:1", "count": 1 }),
-                serde_json::json!({ "host": "example.org:443", "count": 2 }),
-            ]
-        );
-        assert_eq!(
-            l,
-            [serde_json::json!({ "host": "localhost:8080", "address": "127.0.0.1", "count": 2 })]
-        );
-        assert_eq!(proxy_refusals(""), (vec![], vec![]));
-    }
-
-    #[test]
-    fn the_runs_proxy_is_known_by_its_socket_and_denials() {
-        let c = b"/nix/store/p/bin/python3\0-I\0-S\0/x/proxy.py\0proxy.sock\0--denials\0/s/runs/abc/denials\0--context\0w\0";
-        assert!(names_proxy(c, "/s/runs/abc"));
-        assert!(names_proxy(c, "/s/runs/abc/"));
-        assert!(!names_proxy(c, "/s/runs/ab"));
-        assert!(!names_proxy(
-            b"tail\0-f\0/s/runs/abc/denials\0proxy.sock\0",
-            "/s/runs/abc"
-        ));
-        assert!(!names_proxy(
-            b"python3\0proxy.py\0x.sock\0--denials\0/s/runs/abc/denials\0",
-            "/s/runs/abc"
-        ));
     }
 
     #[test]

@@ -24,6 +24,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use pot_backend::files::{at, dir_new, is_real_dir, read_own, remove_tree, write_new};
+use pot_backend::helpers::{
+    HelperExes, PROXY_KEEP, binding_socks, fresh_log, make_room, start_proxy, stop_helpers, stop_process,
+};
 use pot_backend::visible;
 
 use launch::{Config, Launch};
@@ -1296,124 +1299,6 @@ fn feed_fifo(
     })
 }
 
-/// The caller's variables pot's proxy keeps (when set): what it needs to show a denial on the caller's tmux pane. The
-/// rest of the caller's environment (its secrets among them) never reaches the proxy.
-const PROXY_KEEP: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "TMUX",
-    "TMUX_TMPDIR",
-    "XDG_RUNTIME_DIR",
-];
-
-/// Start pot's proxy (ARGV, which `prepare` wrote) in the run folder, as bwrap's `run` does: its log `proxy.log`
-/// (written afresh, never through a link), its socket `proxy.sock` (whatever is there removed first, never a folder).
-/// It is this process's child: when `run` is gone (even killed with SIGKILL), the proxy stops itself (`proxy.py`'s `orphaned`).
-fn start_proxy(abs: &Path, argv: &[String]) -> Result<std::process::Child, String> {
-    use std::os::unix::fs::FileTypeExt as _;
-    let sock = abs.join("proxy.sock");
-    make_room(&sock)?;
-    let log_path = abs.join("proxy.log");
-    let log = fresh_log(&log_path)?;
-    let err = log
-        .try_clone()
-        .map_err(|e| format!("{}: {e}", log_path.display()))?;
-    let mut c = std::process::Command::new(&argv[0]);
-    c.args(&argv[1..]).current_dir(abs).env_clear();
-    for k in PROXY_KEEP {
-        if let Some(v) = std::env::var_os(k) {
-            c.env(k, v);
-        }
-    }
-    let mut child = c
-        .stdin(std::process::Stdio::null())
-        .stdout(log)
-        .stderr(err)
-        .spawn()
-        .map_err(|e| format!("can't start the network proxy ({}): {e}", argv[0]))?;
-    let start = std::time::Instant::now();
-    let listening = || sock.symlink_metadata().is_ok_and(|m| m.file_type().is_socket());
-    while !listening() && start.elapsed() < std::time::Duration::from_secs(5) {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    if listening() {
-        return Ok(child);
-    }
-    stop_process(&mut child);
-    let said = read_own(&log_path).unwrap_or_default();
-    let said = String::from_utf8_lossy(&said);
-    Err(format!(
-        "the network proxy did not start: {}",
-        said.lines().last().unwrap_or("(nothing in its log)")
-    ))
-}
-
-/// Whatever is at PATH removed (a link: the link, never followed); a folder there refused.
-fn make_room(path: &Path) -> Result<(), String> {
-    match path.symlink_metadata() {
-        Ok(m) if m.is_dir() => Err(format!("{}: a folder is in the way", path.display())),
-        Ok(_) => fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
-        Err(_) => Ok(()),
-    }
-}
-
-/// A helper's log, made afresh: whatever is at its path removed first, then created exclusively (never through a link).
-fn fresh_log(path: &Path) -> Result<fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    make_room(path)?;
-    fs::OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// The caller's variables pot's broker keeps (when set): the proxy's, and the ssh agent's socket (git.fetch's
-/// `key.agent`). Host workmux gets the pane from the broker (`TMUX_PANE`), never from the run.
-const BROKER_KEEP: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "TMUX",
-    "TMUX_TMPDIR",
-    "XDG_RUNTIME_DIR",
-    "SSH_AUTH_SOCK",
-    // A4: GSSAPI ssh's credential cache
-    "KRB5CCNAME",
-];
-
-/// The caller's variables the nix relay keeps (when set): what host nix reads to reach the caller's store and its
-/// configuration. The run is an untrusted client whatever they say (`--force-untrusted`).
-const RELAY_KEEP: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "TMPDIR",
-    "XDG_RUNTIME_DIR",
-    "XDG_CONFIG_HOME",
-    "XDG_CONFIG_DIRS",
-    "XDG_CACHE_HOME",
-    "NIX_REMOTE",
-    "NIX_CONF_DIR",
-    "NIX_USER_CONF_FILES",
-    "NIX_CONFIG",
-    // A4: where host nix finds the caller's daemon and store
-    "NIX_DAEMON_SOCKET_PATH",
-    "NIX_STATE_DIR",
-    "NIX_STORE_DIR",
-];
-
 /// A1 (QA 2026-11-22): each binding's socket as the entry must find it, appended to `binds.txt` (prepare's lines
 /// kept, the file written afresh): its device and inode as `lstat` sees it now, just before the engine starts, never
 /// through a link. A link or another kind there is refused. The entry then stops the command (125) when the engine bound
@@ -1438,112 +1323,22 @@ fn record_sockets(abs: &Path, socks: &[(String, String)]) -> Result<(), String> 
     write_new(&list, text.as_bytes(), 0o444).map_err(|e| e.to_string())
 }
 
-/// A2 (QA 2026-11-22): git.fetch's key files in the broker's command, each `~` the caller's `HOME` (bwrap's
-/// `expanduser`, as the credential bindings take it), never launch.json's `home`.
-fn expand_key_files(argv: &[String], getenv: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(argv.len());
-    for a in argv {
-        let key = out.last().is_some_and(|p| p == "--key-file");
-        out.push(if key {
-            bindings::expand_home(a, getenv).to_string_lossy().into_owned()
-        } else {
-            a.clone()
-        });
-    }
-    out
-}
-
-/// The bindings' sockets the run folder's helpers make: status.relay's and git.fetch's (the broker), nix's (the relay).
-fn binding_socks(env: &EngineEnv) -> Vec<&'static str> {
-    let mut socks = vec![];
-    if let Some(b) = &env.broker {
-        for s in ["relay.sock", "git.sock"] {
-            if b.iter().any(|a| a == s) {
-                socks.push(s);
-            }
-        }
-    }
-    if env.nix_relay.is_some() {
-        socks.push("nix.sock");
-    }
-    socks
-}
-
-/// The host side of the bindings, as bwrap's `start_bindings`: pot's broker (status.relay, git.fetch) and the nix relay
-/// (socat, running the script `nix-relay` for each connection), each in the run folder with an environment of its own,
-/// their stderr in `bindings.log` (made afresh). Whatever is at a socket's or the script's name is removed first (a link
-/// is removed, never followed); `run` waits up to 5 s for every socket, else refuses with the log's last line. The
-/// broker stops itself when `run` is gone (`orphaned`); the relay does not, and `cleanup` stops it.
+/// The host side of the bindings (`pot_backend::helpers::start_bindings`) in the run folder, their stderr in
+/// `bindings.log`: what starts is recorded in HELPERS, which stops and removes it when the command ends.
 fn start_bindings(abs: &Path, env: &EngineEnv, helpers: &mut Helpers) -> Result<(), String> {
-    use std::os::unix::fs::FileTypeExt as _;
-    let socks = binding_socks(env);
-    if socks.is_empty() {
+    if binding_socks(env.broker.as_deref(), env.nix_relay.is_some()).is_empty() {
         return Ok(());
     }
     helpers.rundir = Some(abs.to_path_buf());
-    for s in &socks {
-        helpers.files.push(abs.join(s));
-        make_room(&abs.join(s))?;
-    }
-    let log_path = abs.join("bindings.log");
-    let log = fresh_log(&log_path)?;
-    let spawn = |argv: &[String], keep: &[&str]| -> Result<std::process::Child, String> {
-        let mut c = std::process::Command::new(&argv[0]);
-        c.args(&argv[1..]).current_dir(abs).env_clear();
-        for k in keep {
-            if let Some(v) = std::env::var_os(k) {
-                c.env(k, v);
-            }
-        }
-        let err = log
-            .try_clone()
-            .map_err(|e| format!("{}: {e}", log_path.display()))?;
-        c.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(err)
-            .spawn()
-            .map_err(|e| format!("can't start the run's bindings ({}): {e}", argv[0]))
-    };
-    if let Some(b) = &env.broker {
-        helpers.procs.push(spawn(
-            &expand_key_files(b, &|n| std::env::var_os(n)),
-            BROKER_KEEP,
-        )?);
-    }
-    if let (Some(relay), Some(script)) = (&env.nix_relay, &env.nix_script) {
-        let path = abs.join(render::NIX_SCRIPT);
-        helpers.files.push(path.clone());
-        write_new(&path, script.as_bytes(), 0o500).map_err(|e| e.to_string())?;
-        helpers.procs.push(spawn(relay, RELAY_KEEP)?);
-    }
-    let start = std::time::Instant::now();
-    let up = || {
-        socks.iter().all(|s| {
-            abs.join(s)
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_socket())
-        })
-    };
-    while !up() && start.elapsed() < std::time::Duration::from_secs(5) {
-        if helpers
-            .procs
-            .iter_mut()
-            .any(|c| matches!(c.try_wait(), Ok(Some(_))))
-        {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    if up() {
-        return Ok(());
-    }
-    let said = read_own(&log_path).unwrap_or_default();
-    let said = String::from_utf8_lossy(&said);
-    Err(format!(
-        "the run's bindings ({}) did not start: {}",
-        socks.join(", "),
-        said.lines().last().unwrap_or("(nothing in bindings.log)")
-    ))
+    let nix = env.nix_relay.as_deref().zip(env.nix_script.as_deref());
+    pot_backend::helpers::start_bindings(
+        abs,
+        &abs.join("bindings.log"),
+        env.broker.as_deref(),
+        nix,
+        &mut helpers.procs,
+        &mut helpers.files,
+    )
 }
 
 /// v2.20.0, bwrap's `start_bindings`: the run's children broker (siblings.py), in the run folder, its socket
@@ -1607,28 +1402,6 @@ fn libc_nofollow() -> i32 {
 /// `stop_helpers` waits 12 s for it.
 const SIBLINGS_GRACE: std::time::Duration = std::time::Duration::from_secs(12);
 
-/// SIGTERM, then SIGKILL after 2 s (bwrap's `stop_helpers`); the child is reaped.
-fn stop_process(child: &mut std::process::Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-    if let Some(pid) = i32::try_from(child.id())
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-    }
-    let start = std::time::Instant::now();
-    while start.elapsed() < std::time::Duration::from_secs(2) {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// What `run` started beside the engine, stopped and removed when the command ends (and on every early return): the
 /// proxy, its socket and the named pipe. A `run` killed with SIGKILL leaves them to the proxy itself (it stops when its parent
 /// is gone) and to `cleanup`.
@@ -1687,7 +1460,7 @@ impl Drop for Helpers {
             let _ = c.wait();
         }
         if let Some(r) = &self.rundir {
-            for f in stop_helpers(r, &self.exes) {
+            for f in stop_helpers(r, r, &self.exes) {
                 eprintln!("{}", visible(&format!("pot: {f}")));
             }
         }
@@ -1988,14 +1761,16 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
     let (vals, secret_files) = bound_values(&env).map_err(refuse)?;
     // the named pipe and the proxy, just before the engine; stopped and removed when the command ends (Helpers' drop)
     let mut helpers = Helpers::default();
-    helpers.exes = HelperExes::new(Some(cfg), &abs);
+    helpers.exes = HelperExes::new(cfg.python.as_deref(), cfg.socat.as_deref(), &abs);
     if env.fifo {
         helpers.files.push(abs.join("secrets.fifo"));
         make_fifo(&abs.join("secrets.fifo")).map_err(refuse)?;
     }
     if let Some(proxy) = &env.proxy {
         helpers.files.push(abs.join("proxy.sock"));
-        helpers.procs.push(start_proxy(&abs, proxy).map_err(refuse)?);
+        helpers
+            .procs
+            .push(start_proxy(&abs, &abs.join("proxy.log"), proxy).map_err(refuse)?);
     }
     start_bindings(&abs, &env, &mut helpers).map_err(refuse)?;
     if let Some(sib) = &env.siblings {
@@ -2014,7 +1789,7 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         &abs,
         env.fifo,
         env.proxy.is_some(),
-        &binding_socks(&env),
+        &binding_socks(env.broker.as_deref(), env.nix_relay.is_some()),
         secret_names.as_deref(),
         env.siblings.is_some(),
     )
@@ -2551,7 +2326,15 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path) -> Result<(), Refusal> 
         }
     };
     let rd = |n: &str| abs.join(n);
-    let mut failed = stop_helpers(&abs, &HelperExes::new(cfg.ok(), &abs));
+    let mut failed = stop_helpers(
+        &abs,
+        &abs,
+        &HelperExes::new(
+            cfg.ok().and_then(|c| c.python.as_deref()),
+            cfg.ok().and_then(|c| c.socat.as_deref()),
+            &abs,
+        ),
+    );
     failed.extend(cleanup_engine(cfg, &abs));
     // write access: the placeholders that still hold what prepare wrote (bwrap's cleanup), and the seals' bases
     failed.extend(remove_placeholders(&rd("placeholders.json")));
@@ -2706,95 +2489,6 @@ fn tree_slots(abs: &Path) -> Option<PathBuf> {
     Some(state.join("trees").join(abs.file_name()?))
 }
 
-/// A3 (QA 2026-11-22): the programs pot's helpers run, as their real files: the config's python (the proxy, the
-/// broker) and socat (the nix relay), and launch.json's `hostTools.nix` (a relay daemon). A helper is stopped only when
-/// its program is one of these.
-#[derive(Default)]
-struct HelperExes {
-    python: Option<PathBuf>,
-    socat: Option<PathBuf>,
-    nix: Option<PathBuf>,
-}
-
-impl HelperExes {
-    fn new(cfg: Option<&Config>, abs: &Path) -> Self {
-        let real = |p: Option<&str>| p.and_then(|p| fs::canonicalize(p).ok());
-        let nix = read_own(&abs.join("launch.json"))
-            .ok()
-            .and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok())
-            .and_then(|l| {
-                l.pointer("/hostTools/nix")
-                    .and_then(|n| n.as_str())
-                    .map(String::from)
-            });
-        HelperExes {
-            python: real(cfg.and_then(|c| c.python.as_deref())),
-            socat: real(cfg.and_then(|c| c.socat.as_deref())),
-            nix: real(nix.as_deref()),
-        }
-    }
-    fn of(&self, h: lifecycle::Helper) -> Option<&PathBuf> {
-        match h {
-            lifecycle::Helper::Python => self.python.as_ref(),
-            lifecycle::Helper::Socat => self.socat.as_ref(),
-            lifecycle::Helper::Nix => self.nix.as_ref(),
-        }
-    }
-}
-
-/// pot's helpers for this run still alive, each started in the run folder: the proxy and the broker (a `run` killed with
-/// SIGKILL a moment ago leaves them for up to a second), the nix relay and a daemon it started for a connection (which
-/// never stop by themselves): stopped, SIGTERM then SIGKILL after 2 s. Returns those that would not stop.
-fn stop_helpers(abs: &Path, exes: &HelperExes) -> Vec<String> {
-    let r = abs.to_string_lossy().into_owned();
-    let me = std::process::id().to_string();
-    let find = || -> Vec<rustix::process::Pid> {
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return vec![];
-        };
-        entries
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()) && *pid != me)
-            .filter(|pid| {
-                fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == abs)
-                    && fs::read(format!("/proc/{pid}/cmdline"))
-                        .ok()
-                        .and_then(|c| lifecycle::helper_program(&c, &r))
-                        .and_then(|h| exes.of(h))
-                        .is_some_and(|want| {
-                            fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|e| &e == want)
-                        })
-            })
-            .filter_map(|pid| pid.parse().ok().and_then(rustix::process::Pid::from_raw))
-            .collect()
-    };
-    // a zombie's cmdline is empty: a stopped proxy is no longer found
-    let gone_within = |d: std::time::Duration| {
-        let start = std::time::Instant::now();
-        while start.elapsed() < d {
-            if find().is_empty() {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        find().is_empty()
-    };
-    for sig in [rustix::process::Signal::TERM, rustix::process::Signal::KILL] {
-        let left = find();
-        if left.is_empty() {
-            return vec![];
-        }
-        for pid in &left {
-            let _ = rustix::process::kill_process(*pid, sig);
-        }
-        if gone_within(std::time::Duration::from_secs(2)) {
-            return vec![];
-        }
-    }
-    vec![format!("the helpers of {} would not stop", abs.display())]
-}
-
 /// probe's engine, in a temporary folder of its own (podman's home, its storage.conf and store), removed after:
 /// probe leaves nothing in the folder pot gives it, often pot's state (audit N3).
 fn probe_now(e: Engine, program: &str, net: bool) -> Result<Vec<&'static str>, String> {
@@ -2915,38 +2609,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A2 (QA 2026-11-22): git.fetch's key file's `~` is the caller's `HOME` at run, as bwrap's `expanduser` and the
-    /// credential bindings take it, never launch.json's `home`; nothing else in the broker's command changes.
-    #[test]
-    fn a_key_files_tilde_is_the_callers_home() {
-        let argv: Vec<String> = [
-            "py",
-            "broker.py",
-            "--key-file",
-            "~/.ssh/id_pot",
-            "--remote",
-            "~/x",
-            "--key-file",
-            "/k",
-        ]
-        .map(String::from)
-        .to_vec();
-        let home = |n: &str| (n == "HOME").then(|| std::ffi::OsString::from("/home/caller/"));
-        assert_eq!(
-            expand_key_files(&argv, &home),
-            [
-                "py",
-                "broker.py",
-                "--key-file",
-                "/home/caller/.ssh/id_pot",
-                "--remote",
-                "~/x",
-                "--key-file",
-                "/k"
-            ]
-        );
-    }
 
     #[test]
     fn visible_escapes_controls_and_bidi() {
