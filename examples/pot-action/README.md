@@ -26,7 +26,7 @@ jobs:
       - uses: danielnaab/pot-action@v0
         with:
           pot-version: 0.13.0
-          pot-sha256: 36634949ccd16d4e099c3eb06d7bdb6d555391d543c2e5604f2d36d017c95eef
+          pot-sha256: a40e4b846c51c1025c5febc52a777d55d44c5965e074c5441a90272298aa7ce3
           command: |
             triage
           variables: |
