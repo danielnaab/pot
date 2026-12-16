@@ -868,9 +868,42 @@ while True:
   refuse "pot: the scions directory is read-only" sb_ touch scions/new 2>/dev/null
 
   # S: git.fetch through the broker. The host's ssh is a fake that runs the remote command locally, so
-  # a bound URL reaches a bare repository here
-  # shellcheck disable=SC2016 # the run's shell expands them
-  printf '#!/bin/sh\nfor a; do last=$a; done\necho "ssh $*" >> %s/ssh.log\nexec sh -c "$last"\n' "$work" > "$fb/ssh" && chmod +x "$fb/ssh"
+  # a bound URL reaches a bare repository here. It answers the broker's `ssh -G` from its -F config and its arguments
+  # (user, hostname, port, the identities), as host ssh would, and logs a fetch's arguments and its config's
+  # batchmode, controlmaster and identities (msb network review 2, finding 1)
+  { echo '#!/bin/sh'; sed "s|@LOG@|$work/ssh.log|" <<'FAKE'
+all=$*
+conf=/dev/null port= dest= g=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -F) conf=$2; shift 2 ;;
+    -p) port=$2; shift 2 ;;
+    -G) g=1; shift ;;
+    --) dest=$2; shift 2; break ;;
+    *) shift ;;
+  esac
+done
+u= h= p= only=no ids= seen=
+while read -r k v; do
+  case $k in
+    user) u=${u:-$v} ;;
+    hostname) h=${h:-$v} ;;
+    port) p=${p:-$v} ;;
+    identitiesonly) only=$v ;;
+    identityfile) ids="$ids
+identityfile $v" ;;
+  esac
+  case $k in batchmode|controlmaster|identityfile|identitiesonly) seen="$seen $k $v" ;; esac
+done < "$conf"
+case $dest in *@*) u=${dest%@*} ;; esac
+if [ -n "$g" ]; then
+  printf 'user %s\nhostname %s\nport %s\ncontrolmaster false\nidentitiesonly %s%s\n' "${u:-git}" "${h:-${dest#*@}}" "${port:-${p:-22}}" "$only" "$ids"
+  exit 0
+fi
+printf '%s |%s\n' "$all" "$seen" >> @LOG@
+FAKE
+    # shellcheck disable=SC2016 # the fake's shell expands it
+    echo 'exec sh -c "$1"'; } > "$fb/ssh" && chmod +x "$fb/ssh"
   ran "pot: pot grant fetcher" tty_ $'y\n' "$work/sbr/bin/pot" grant fetcher
   # shellcheck disable=SC2016 # the run's shell expands them
   ran "pot: git.fetch" env PATH="$fb:$PATH" POT_QUIET=1 "$work/sbr/bin/pot" fetchtest -c '
@@ -885,6 +918,7 @@ while True:
   expect "another command is refused" holds "the run tried ssh git@fake.example ls /: only git-upload-pack (fetch) is brokered"
   expect "extra arguments are refused" holds "touch /tmp/x: only git-upload-pack (fetch) is brokered"
   expect "the broker ran upload-pack alone" test "$(grep -c . "$work/ssh.log")" = 1
+  expect "with a config of its own, connection sharing off" grep -q "^-F .* -- fake.example git-upload-pack .* | batchmode yes controlmaster no" "$work/ssh.log"
   expect "and logs each fetch" grep -q "fetch ssh://git@fake.example$work/sbk.git" "$work"/sbstate/runs/*/bindings.log
 
   # S: status.relay: control characters in a status text arrive cut

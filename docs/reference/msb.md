@@ -311,9 +311,14 @@ nix relay's `RUNDIR/bindings.log`; the nix relay as `setpriv
 --pidns P --dev-bind / / --proc /proc --chdir RUNDIR/msb/vsock --new-session -- ARGV` (U and P the holder's
 namespaces, open in `run`): a session of its own, no terminal's signals, bubblewrap's host process its parent. A `run`
 killed with SIGKILL takes the holder, and so every helper, with it ([The helpers' holder](#the-helpers-holder)). The
-broker's workers (host ssh for a fetch, host workmux for a status update) each lead a session of their own
-(`start_new_session`), keep the broker's working folder, and die with the broker (`PR_SET_PDEATHSIG`); the broker
-kills and reaps them when stopped (SIGTERM) or orphaned ([git.fetch](pot.md#capabilities)).
+broker's workers (host ssh for a fetch, its `ssh -G`, host workmux for a status update) each lead a session of their
+own (`start_new_session`), keep the broker's working folder, and die with the broker (`PR_SET_PDEATHSIG`); the broker
+kills each one's whole group before it reaps it, at its request's end and when stopped (SIGTERM) or orphaned. Host
+ssh runs as on every backend: what `ssh -F ~/.ssh/config -G` resolves is what a binding must allow, and ssh runs with
+a config of the fetch's own, written in this folder and removed with the fetch (the binding's key its one identity,
+no connection sharing; [git.fetch](pot.md#capabilities)). The explicit `-F` matters here too: in the holder a
+root-owned file shows as `nobody`, and ssh refuses its default `~/.ssh/config` (a home-manager link into the store)
+for that, but not a file it is given.
 
 ### The helpers' holder
 

@@ -208,6 +208,50 @@ class Readers(unittest.TestCase):
         self.assertEqual(pot.net_events(ev), [])
 
 
+class ProxyErrors(unittest.TestCase):
+    """msb network review 2, finding 6: whatever a request does, the proxy's log gets lines, never a traceback (which
+    would go past LOG_MAX), and the proxy goes on serving."""
+    setUp, tearDown, read = ProxyProcess.setUp, ProxyProcess.tearDown, ProxyProcess.read
+
+    def send(self, raw, close_early=False):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(5)
+        s.connect(os.path.join(self.dir, "proxy.sock"))
+        s.sendall(raw)
+        if close_early:
+            s.close()   # dropped mid-head
+            return b""
+        s.shutdown(socket.SHUT_WR)
+        out = b""
+        while c := s.recv(4096):
+            out += c
+        s.close()
+        return out
+
+    def test_no_request_line(self):
+        for raw in (b"\r\n\r\n", b"\r\n\r\n\r\n\r\n", b"CONNECT\r\n\r\n", b"\xff\xfe x y z\r\n\r\n"):
+            self.assertIn(b"400", self.send(raw), raw)
+        for raw in (b"CONNECT a.example:4", b"GET http://a"):
+            self.send(raw, close_early=True)
+            self.send(raw)
+        self.assertEqual(connect(os.path.join(self.dir, "proxy.sock"), "denied.example:443"),
+                         b"HTTP/1.1 403 Forbidden (pot: not in this run)\r\n")
+        time.sleep(0.2)
+        log = self.read("proxy.log")
+        self.assertNotIn("Traceback", log)
+        self.assertTrue(all(l.split()[0] in ("DENY", "ALLOW", "ERROR") for l in log.splitlines() if l), log)
+        self.assertIn("DENY denied.example:443", log)
+
+    def test_the_loops_errors_are_log_lines(self):
+        # an error past any request (a callback's) goes to the capped log too
+        proxy.LOG, proxy.LOGGED, proxy.FULL = io.StringIO(), 0, False
+        try:
+            proxy.loop_error(None, {"message": "boom", "exception": RuntimeError("x")})
+            self.assertEqual(proxy.LOG.getvalue(), "ERROR RuntimeError\n")
+        finally:
+            proxy.LOG = sys.stdout
+
+
 class Broker(unittest.TestCase):
     """The broker's denials: each refusal once, at most DENIED_MAX, then one line."""
 

@@ -254,17 +254,21 @@ def normalise_origin(url):
 
 def ssh_remote(url):
     """An ssh remote, or a git.fetch remote pattern, as git reaches it: (user, host, port, path), or None for anything
-    else. user is the ssh destination's (None: ssh's own default, the host's ssh config or the local name), host
-    lowercased, port a string (None: 22), and path what git sends to git-upload-pack: a URL's path from its "/" (but
-    "/~…" as "~…", git's rule), the scp form's as written. A key, host[:port]/path (pattern_key's), is a URL with no
-    user. Patterns (* and ?) pass through unexpanded."""
+    else (`*`, any remote, is fetch_allows' own). user is the ssh destination's (None: none written, ssh's own default
+    for the host), host lowercased, port a string (None: none written), and path what git sends to git-upload-pack: a
+    URL's path from its "/" (but "/~…" as "~…", git's rule), the scp form's as written, `user@host:path` or
+    `host:path` (msb network review 2, finding 7). A key, host[:port]/path (pattern_key's), is a URL with no user, so
+    `host:NNN/path`, a port of digits, is a key. Patterns (* and ?) pass through unexpanded."""
     u = url.strip()
     m = re.fullmatch(r"(?i:ssh|git\+ssh|ssh\+git)://(?:([^@/]+)@)?([^@/:]+)(?::([^/]*))?(/.*)?", u)
     if not m and "://" not in u:
         m = re.fullmatch(r"([^@/:]+)@([^@/:]+):(.+)", u)
         if m:
             return m.group(1), m.group(2).lower(), None, m.group(3)
-        m = re.fullmatch(r"()([^@/:]+)(?::([^/]*))?(/.*)", u)
+        m = re.fullmatch(r"()([^@/:]+)(?::([0-9]*))?(/.*)", u)
+        if not m:
+            m = re.fullmatch(r"([^@/:]+):(.+)", u)
+            return (None, m.group(1).lower(), None, m.group(2)) if m else None
     if not m:
         return None
     user, host, port, path = m.groups()
@@ -272,28 +276,62 @@ def ssh_remote(url):
     return user or None, host.lower(), port or None, path[1:] if path.startswith("/~") else path
 
 
-def fetch_allows(pattern, user, host, port, path):
-    """Whether the git.fetch remote PATTERN allows host ssh to USER@HOST (-p PORT) running git-upload-pack 'PATH'
-    (msb network review 1, finding 1): what the broker would run, never a folded identity key, so that no difference
-    which changes the account or the repository reached is lost.
+FETCH_ANY = "*"     # a git.fetch request with no remote (binding_entry's remotes): any remote, msb network review 2
 
-    - The user: a pattern's user exactly; a pattern with none allows none (ssh's own default), and on the
-      case-insensitive forges also `git`, their one ssh user.
-    - The host: a glob, case-insensitive (DNS). The port: a glob, 22 when either leaves it out.
-    - The path: no "." or ".." part (a glob never climbs out). Then a glob over the path as sent, exact but for a
-      trailing "/" (the same folder); on the case-insensitive forges, where the account is the key's whatever the
-      path, a leading "/", a ".git" and the case are ignored too (they name the same repository there)."""
+
+def fetch_could_allow(pattern, host):
+    """Whether the git.fetch remote PATTERN could allow a fetch from HOST as the run wrote it: what is checked before
+    ssh resolves anything (fetch_allows asks the same of the host)."""
+    if pattern.strip() == FETCH_ANY:
+        return True
     p = ssh_remote(pattern)
-    if p is None or not path or {".", ".."} & set(path.split("/")) or (port and not port.isdigit()):
+    return p is not None and fnmatch.fnmatchcase(host.lower(), p[1])
+
+
+def fetch_request(host, path, eff, default):
+    """A fetch as host ssh makes it, for fetch_allows: HOST and PATH as the run sent them, EFF the settings `ssh -G`
+    resolves for the request (ssh_settings: its user and port given or not), DEFAULT those it resolves for HOST alone
+    (what a remote that leaves out the user or the port allows)."""
+    return {"host": host.lower(), "path": path, "user": eff["user"], "hostname": eff["hostname"].lower(),
+            "port": eff["port"], "defaultUser": default["user"], "defaultPort": default["port"]}
+
+
+def fetch_allows(pattern, req):
+    """Whether the git.fetch remote PATTERN allows the fetch REQ (fetch_request): what host ssh will reach, the user,
+    host name and port that `ssh -G` resolves through the caller's ssh config, and the path git-upload-pack is given
+    (msb network review 1, finding 1; review 2, findings 1 and 7).
+
+    - `*` (a git.fetch request that names no remote): any remote; its path still has no "." or ".." part.
+    - The host: a glob, case-insensitive, over the host as the run wrote it (an alias of the ssh config included).
+      A pattern with * or ? must match the host name ssh resolves too, so an alias that leads elsewhere is not
+      covered by a glob; an exact host is that name as the run writes it, reaching what the config makes of it.
+    - The user: the one ssh will log in as. A pattern's user exactly; a pattern with none allows the user ssh resolves
+      for the host alone (the config's User, else the local name), and on the case-insensitive forges also `git`.
+    - The port: the one ssh will connect to. A pattern's port, a glob; a pattern with none allows the port ssh resolves
+      for the host alone (the config's Port, else 22).
+    - The path: no "." or ".." part (a glob never climbs out). Then a glob over the path as sent, exact but for a
+      trailing "/" (the same folder); on the case-insensitive forges (by the host name ssh resolves), where the
+      account is the key's whatever the path, a leading "/", a ".git" and the case are ignored too."""
+    path = req["path"]
+    if not path or {".", ".."} & set(path.split("/")):
+        return False
+    if pattern.strip() == FETCH_ANY:
+        return True
+    p = ssh_remote(pattern)
+    if p is None:
         return False
     pu, ph, pp, ppath = p
-    host = host.lower()
-    forge = host in CASE_INSENSITIVE_FORGES
+    host, hostname, user, port = req["host"], req["hostname"], req["user"], req["port"]
+    if not fnmatch.fnmatchcase(host, ph):
+        return False
+    if any(c in ph for c in "*?[") and not fnmatch.fnmatchcase(hostname, ph):
+        return False
+    forge = hostname in CASE_INSENSITIVE_FORGES
     if pu is not None and user != pu:
         return False
-    if pu is None and user is not None and not (forge and user == "git"):
+    if pu is None and user != req["defaultUser"] and not (forge and user == "git"):
         return False
-    if not fnmatch.fnmatchcase(host, ph) or not fnmatch.fnmatchcase(str(int(port)) if port else "22", pp or "22"):
+    if not (fnmatch.fnmatchcase(port, pp) if pp else port == req["defaultPort"]):
         return False
     if forge:
         def norm(s):
@@ -302,6 +340,133 @@ def fetch_allows(pattern, user, host, port, path):
         def norm(s):
             return s.rstrip("/") or s
     return fnmatch.fnmatchcase(norm(path), norm(ppath))
+
+
+def fetch_select(bindings, req):
+    """The git.fetch bindings that allow REQ, and their keys: (allowing, keys). BINDINGS: [{"remotes", "key"}], a key
+    a file or None (the ssh agent's). A fetch runs only when one key is left; several are a conflict (its account
+    would be a guess), none is a remote not bound. The broker and pot why both decide by it (review 2, finding 8)."""
+    allow = [b for b in bindings if any(fetch_allows(p, req) for p in b["remotes"])]
+    return allow, {b["key"] for b in allow}
+
+
+def ssh_user_config(home):
+    """The ssh config the broker gives host ssh explicitly (-F): HOME's .ssh/config, else /dev/null. Given
+    explicitly, ssh does not check its owner (a root-owned home-manager file shows as nobody's in the helpers'
+    user namespace), its Includes still work, and /etc/ssh/ssh_config is not read."""
+    p = os.path.join(home, ".ssh", "config") if home else None
+    return p if p and os.path.isfile(p) else "/dev/null"
+
+
+def ssh_g_argv(ssh, conf, dest, port=None):
+    """`ssh -G` for DEST (USER@HOST or HOST) and PORT through the ssh config CONF: what ssh would use."""
+    return [ssh, "-F", conf, "-G", *(["-p", port] if port else []), "--", dest]
+
+
+def ssh_g_parse(text):
+    """`ssh -G`'s output as {keyword, lowercased: [value, …]}, each in order."""
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.strip().partition(" ")
+        if k:
+            out.setdefault(k.lower(), []).append(v)
+    return out
+
+
+def ssh_settings(g):
+    """What a connection reaches, from `ssh -G` output G (ssh_g_parse's): {user, hostname, port}. ValueError when ssh
+    gave none of one."""
+    try:
+        return {"user": g["user"][0], "hostname": g["hostname"][0].lower(), "port": str(int(g["port"][0]))}
+    except (KeyError, IndexError, ValueError):
+        raise ValueError("ssh -G gave no user, hostname or port") from None
+
+
+def ssh_resolve(ssh, conf, dest, port=None, timeout=5):
+    """ssh_g_parse of `ssh -G` (ssh_g_argv), run here and now (pot why; the broker runs its own as a worker).
+    ValueError when ssh fails or takes longer than TIMEOUT seconds."""
+    import signal
+    import subprocess
+    p = subprocess.Popen(ssh_g_argv(ssh, conf, dest, port), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise ValueError("ssh -G took too long") from None
+    if p.returncode != 0:
+        raise ValueError(f"ssh -G exited {p.returncode}")
+    return ssh_g_parse(out.decode("utf-8", "replace"))
+
+
+# The request's own ssh config (ssh_pinned_config), msb network review 2, finding 1. First its pinned options (ssh
+# takes an option's first value): no connection sharing, nothing forwarded, no terminal, no local command, batch mode,
+# only GIT_PROTOCOL sent. Then the resolved ones, but for those, the ones a fetch must not have (forwardings, a
+# remote command: the broker gives git-upload-pack) and `host` (-G's own; in a config it opens a block).
+SSH_PINNED = ("batchmode yes", "controlmaster no", "controlpath none", "controlpersist no", "canonicalizehostname no",
+              "clearallforwardings yes", "forwardagent no", "forwardx11 no", "forwardx11trusted no",
+              "permitlocalcommand no", "requesttty no", "sessiontype default", "stdinnull no",
+              "forkafterauthentication no", "tunnel no", "sendenv GIT_PROTOCOL")
+SSH_DROPPED = {"host", "localforward", "remoteforward", "dynamicforward", "permitremoteopen", "remotecommand",
+               "localcommand", "proxyjump", "setenv"} | {o.split()[0] for o in SSH_PINNED}
+SSH_IDENTITY = {"identityfile", "identitiesonly", "certificatefile", "pkcs11provider"}  # replaced by a key file
+SSH_ONE_WORD = {"user", "hostname", "hostkeyalias", "identityfile", "certificatefile", "identityagent",
+                "pkcs11provider", "securitykeyprovider", "revokedhostkeys", "xauthlocation"}
+
+
+def _ssh_word(v, k):
+    """V as one word of an ssh config line, quoted when it holds a space; ValueError for what a line can't carry."""
+    if any(c in v for c in '"\\\n') or not v:
+        raise ValueError(f"the ssh config's {k} can't be carried")
+    return f'"{v}"' if re.search(r"\s", v) or v.startswith("#") else v
+
+
+def _ssh_jump(jump, ssh, conf):
+    """ProxyJump (-G's) as the ProxyCommand ssh would make of it, but reading CONF, the caller's config, never the
+    request's (which ssh passes to a jump's ssh, and whose host name is the target's): `SSH -F CONF … -W '[%h]:%p'
+    LAST`, the hops before it as -J."""
+    hops = jump.split(",")
+    m = re.fullmatch(r"(?:ssh://)?(?:([^@/]+)@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::([0-9]+))?/?", hops[-1])
+    if not m:
+        raise ValueError("the ssh config's proxyjump can't be carried")
+    user, host, port = m.groups()
+    argv = [ssh, "-F", conf, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"]
+    argv += (["-l", user] if user else []) + (["-p", port] if port else [])
+    argv += ["-J", ",".join(hops[:-1])] if len(hops) > 1 else []
+    return " ".join(shlex.quote(a).replace("%", "%%") for a in argv) + f" -W '[%h]:%p' {host.strip('[]')}"
+
+
+def ssh_pinned_config(g, key, ssh, conf):
+    """The request's own ssh config (msb network review 2, finding 1), from G, `ssh -G` of the request through the
+    caller's config CONF: SSH_PINNED, then what ssh resolved, but for SSH_DROPPED. With KEY (a binding's key file)
+    every identity is replaced by it, IdentitiesOnly, and no PKCS#11 token: no other identity is offered. With none
+    (the agent's keys), the identities stay as the caller's config gives them (its IdentityFile and IdentitiesOnly
+    choose among the agent's keys). A ProxyJump becomes its ProxyCommand (_ssh_jump). ValueError for a value that a
+    config line can't carry."""
+    lines = list(SSH_PINNED)
+    if key:
+        lines += [f"identityfile {_ssh_word(key.replace('%', '%%'), 'key')}", "identitiesonly yes", "pkcs11provider none"]
+    for k, vs in g.items():
+        if k in SSH_DROPPED or (key and k in SSH_IDENTITY):
+            continue
+        lines += [f"{k} {_ssh_word(v, k) if k in SSH_ONE_WORD else v}" for v in vs]
+    if g.get("proxyjump") and not g.get("proxycommand"):
+        lines.append("proxycommand " + _ssh_jump(g["proxyjump"][0], ssh, conf))
+    return "\n".join(lines) + "\n"
+
+
+def ssh_pinned_ok(g, pinned, key):
+    """Whether PINNED, `ssh -G` through the request's own config, is what G (through the caller's) was allowed as: the
+    same user, host name and port, no connection sharing, no ProxyJump left, and with KEY one identity, only."""
+    if ssh_settings(g) != ssh_settings(pinned):
+        return False
+    if pinned.get("controlmaster") != ["false"] or pinned.get("controlpath", ["none"]) != ["none"]:
+        return False
+    if pinned.get("proxyjump") or (g.get("proxyjump") and not pinned.get("proxycommand")):
+        return False
+    return not key or (pinned.get("identitiesonly") == ["yes"] and len(pinned.get("identityfile") or []) == 1)
 
 
 def repo_identity(origin, machine, common):

@@ -4,6 +4,7 @@ or `--max-status N`, a request that is read and allowed while N of its kind are 
 container)."""
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -14,16 +15,21 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 BROKER = next(p for p in (os.path.join(HERE, "broker.py"), os.path.join(HERE, "..", "core", "broker.py"))
               if os.path.exists(p))
+REAL_SSH = shutil.which("ssh")
 
 # a fake host workmux or ssh: it records that it started, then waits until the test lets it go
 FAKE = """import os, sys, time
 d = os.path.dirname(os.path.abspath(__file__))
+if "-G" in sys.argv:
+    real = open(os.path.join(d, "real-ssh")).read().strip()
+    os.execv(real, [real] + sys.argv[1:])
 open(os.path.join(d, "started"), "a").write("x\\n")
 while not os.path.exists(os.path.join(d, "release")):
     time.sleep(0.02)
 """
 
 
+@unittest.skipUnless(REAL_SSH, "no ssh on PATH: the broker asks ssh -G")
 class Broker(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -32,6 +38,8 @@ class Broker(unittest.TestCase):
         with open(self.fake, "w") as f:
             f.write(f"#!{sys.executable}\n{FAKE}")
         os.chmod(self.fake, 0o700)
+        with open(os.path.join(self.dir, "real-ssh"), "w") as f:
+            f.write(REAL_SSH)  # the fake's -G: what host ssh resolves (the broker asks it first)
         self.socks = []
         self.proc = None
 
@@ -51,7 +59,8 @@ class Broker(unittest.TestCase):
                 "--status", "relay.sock", "--workmux", self.fake, "--pane", "%1",
                 "--git", "git.sock", "--ssh", self.fake, "--binding", "--remote", "ssh://git@forge.example/u/*",
                 *extra]
-        self.proc = subprocess.Popen(argv, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen(argv, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     env={**os.environ, "HOME": self.dir})  # no ssh config of the caller's
         self.assertEqual(self.proc.stdout.readline(), b"LISTENING\n")
 
     def connect(self, sock, head):

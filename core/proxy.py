@@ -19,7 +19,8 @@ What a run can make it keep or write on the host is bounded (msb network review 
 DENIED_MAX refused destinations, and past them writes one line to FILE and one pane message saying the rest are not
 listed; the pane shows at most NOTIFY_MAX messages in NOTIFY_WINDOW seconds, and what it drops is said in one message
 when the window ends; its log stops at LOG_MAX bytes with one line, LOGFULL (the after event then says the log was
-full, and counts nothing after it).
+full, and counts nothing after it). An error at a request (one with no request line, say) or in the event loop is one
+line of that log, ERROR and its type, never a traceback (msb network review 2, finding 6).
 
 The host's loopback is never reached (v2.19.0): a name is resolved once, here, and refused when any address it
 has is loopback or unspecified (127/8, ::1, 0/8, ::, and their IPv4-mapped forms), so the host's own name,
@@ -221,13 +222,32 @@ async def refuse(w, status):
     w.close()
 
 
+def loop_error(loop, context):
+    """The event loop's errors (a callback's, a transport's): one line of the capped log, never a traceback."""
+    e = context.get("exception")
+    log(f"ERROR {type(e).__name__ if e else 'loop'}")
+
+
 async def handle(r, w):
+    """One request, with whatever it did not expect caught here, at its boundary: ERROR and its type in the log
+    (never the run's bytes), the connection closed."""
+    try:
+        await serve(r, w)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001 (the boundary)
+        log(f"ERROR {type(e).__name__}")
+    finally:
+        w.close()
+
+
+async def serve(r, w):
     try:
         head = (await r.readuntil(b"\r\n\r\n")).decode("latin-1")
     except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
         w.close()
         return
-    first, *headers = [h for h in head.split("\r\n") if h]
+    first, *headers = [h for h in head.split("\r\n") if h] or [""]
     if not authorized(headers):
         # not the run's (no token): nothing is looked up, nor written to the run's denials
         log("NOTOKEN")      # not a DENY: the after event counts only the run's own
@@ -299,6 +319,7 @@ async def orphaned(parent):
 
 async def main():
     parent = os.getppid()
+    asyncio.get_running_loop().set_exception_handler(loop_error)
     if LISTEN.startswith("tcp:"):
         address, _, port = LISTEN[4:].rpartition(":")
         server = await asyncio.start_server(handle, address, int(port))

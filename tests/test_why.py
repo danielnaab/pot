@@ -31,6 +31,17 @@ class Reach(unittest.TestCase):
         ]:
             self.assertEqual(pot.reach_of(POLICY, t), want, t)
 
+    def test_any_remote_and_conflicting_keys(self):
+        # the policy's `*` (a git.fetch request with no remote) is any remote; bindings with different keys that both
+        # allow a fetch refuse it, in pot why as in the broker (msb network review 2, findings 7 and 8)
+        pol = dict(POLICY, bindings=[{"capability": "git.fetch", "remotes": ["*"], "key": {"agent": True}},
+                                     {"capability": "git.fetch", "remotes": ["ssh://git@a.example/t/*"], "key": {"file": "/k"}}])
+        self.assertEqual(pot.reach_of(pol, "ssh://git@b.example/x"), ("git.fetch", "b.example/x", True))
+        self.assertEqual(pot.reach_of(pol, "ssh://git@a.example/t/x"), ("git.fetch", "a.example/t/x", False))
+        self.assertEqual(pot.answer_why(pol, "ssh://git@a.example/t/x", "/home/u", {}),
+                         "pot (work): a.example/t/x matches 2 git.fetch bindings with different keys, so a fetch from "
+                         "it is refused (its account would be a guess): narrow their remotes")
+
     def test_not_a_target(self):
         for t in ("bash", "HOME", "./x"):
             self.assertIsNone(pot.reach_of(POLICY, t))

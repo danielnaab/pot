@@ -1,12 +1,19 @@
-"""pot's broker (core/broker.py), git.fetch (msb network review 1, findings 1 and 2).
+"""pot's broker (core/broker.py), git.fetch (msb network review 1, findings 1 and 2; review 2, findings 1, 4, 6-8).
 
-Finding 1: a fetch is allowed by one binding, against the ssh destination and the path the broker will actually run
-(the user exact, the path exact but for a trailing "/", and on the case-insensitive forges their own equivalences), and
-it runs with that binding's key and only that key. Finding 2: each worker (host ssh, host workmux) runs in its own
-process group and dies with the broker; a worker is killed and reaped before its place is freed, on every way out, and
-the broker kills and reaps its workers when it is stopped (SIGTERM) or its parent is gone."""
+Finding 1: a fetch is allowed by one binding, against what host ssh will reach, the user, host name and port that
+`ssh -G` resolves through the caller's ssh config (review 2), and the path the broker will run (the user exact, the path
+exact but for a trailing "/", and on the case-insensitive forges their own equivalences), and it runs with that
+binding's key and only that key, from a config of the request's own (no other identity, no connection sharing).
+Finding 2: each worker (host ssh, host workmux) runs in its own process group and dies with the broker; a worker's
+group is killed and the worker reaped before its place is freed, on every way out, even after the worker exited (review
+2, finding 4), and the broker kills and reaps its workers when it is stopped (SIGTERM) or its parent is gone.
+
+The fake host ssh answers `-G` with the real ssh (the dev shell's or pot-unit's openssh), reading the test's own HOME,
+and records, for a fetch, its argv and the fields of its -F config that the tests assert (never a key's contents: the
+key files here are made-up paths)."""
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -14,19 +21,35 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BROKER = next(p for p in (os.path.join(HERE, "broker.py"), os.path.join(HERE, "..", "core", "broker.py"))
               if os.path.exists(p))
+REAL_SSH = shutil.which("ssh")
 
-# a fake host ssh (or workmux): records its pid and argv (one JSON line in calls), then acts as $FAKE_MODE in its
-# folder says: "once" writes "pack" and exits; "stream" reads stdin to its end, then sends 20 chunks, 20 ms apart,
-# and exits (a fetch that ssh is still sending after the guest's EOF); "forever" writes a chunk every 20 ms and never
-# reads; "sleep" waits without a word
-FAKE = """import json, os, sys, time
+# a fake host ssh (or workmux): `-G` is the real ssh's (its path in real-ssh beside it); otherwise it records its pid,
+# its argv and its -F config's asserted fields (one JSON line in calls), then acts as $FAKE_MODE in its folder says:
+# "once" writes "pack" and exits; "stream" reads stdin to its end, then sends 20 chunks, 20 ms apart, and exits (a
+# fetch that ssh is still sending after the guest's EOF); "forever" writes a chunk every 20 ms and never reads;
+# "sleep" waits without a word; "grandchild" starts a child in its group (an ssh ProxyCommand), records its pid in
+# grandchild, writes "pack" and exits; "close" writes "pack", closes its output and waits without end
+FAKE = """import json, os, subprocess, sys, time
 d = os.path.dirname(os.path.abspath(__file__))
+argv = sys.argv[1:]
+if "-G" in argv:
+    real = open(os.path.join(d, "real-ssh")).read().strip()
+    os.execv(real, [real] + argv)
+conf = {}
+if "-F" in argv:
+    with open(argv[argv.index("-F") + 1]) as f:
+        for line in f:
+            k, _, v = line.strip().partition(" ")
+            if k in ("user", "hostname", "port", "identityfile", "identitiesonly", "certificatefile", "controlmaster",
+                     "controlpath", "controlpersist", "proxycommand", "proxyjump", "batchmode", "localforward"):
+                conf.setdefault(k, []).append(v)
 with open(os.path.join(d, "calls"), "a") as f:
-    f.write(json.dumps({"pid": os.getpid(), "pgid": os.getpgid(0), "argv": sys.argv[1:]}) + "\\n")
+    f.write(json.dumps({"pid": os.getpid(), "pgid": os.getpgid(0), "argv": argv, "conf": conf}) + "\\n")
 mode = open(os.path.join(d, "mode")).read().strip()
 out = sys.stdout.buffer
 if mode == "once":
@@ -39,6 +62,17 @@ elif mode == "stream":
 elif mode == "forever":
     while True:
         out.write(b"x" * 1024); out.flush(); time.sleep(0.02)
+elif mode == "grandchild":
+    c = subprocess.Popen([sys.executable, "-c", "import time\\nwhile True: time.sleep(0.05)"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(os.path.join(d, "grandchild"), "w") as f:
+        f.write(str(c.pid))
+    out.write(b"pack"); out.flush()
+elif mode == "close":
+    out.write(b"pack"); out.flush()
+    os.close(1)
+    while True:
+        time.sleep(0.05)
 else:
     while True:
         time.sleep(0.05)
@@ -54,6 +88,7 @@ def alive(pid):
         return False
 
 
+@unittest.skipUnless(REAL_SSH, "no ssh on PATH: the broker asks ssh -G")
 class Fetch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -62,9 +97,20 @@ class Fetch(unittest.TestCase):
         with open(self.fake, "w") as f:
             f.write(f"#!{sys.executable}\n{FAKE}")
         os.chmod(self.fake, 0o700)
+        with open(os.path.join(self.dir, "real-ssh"), "w") as f:
+            f.write(REAL_SSH)
+        self.home = os.path.join(self.dir, "home")  # the broker's HOME: its .ssh/config is the caller's
+        os.makedirs(os.path.join(self.home, ".ssh"))
         self.mode("once")
         self.socks = []
         self.proc = None
+
+    def ssh_config(self, text):
+        """The caller's ~/.ssh/config (the broker's HOME's)."""
+        p = os.path.join(self.home, ".ssh", "config")
+        with open(p, "w") as f:
+            f.write(text)
+        os.chmod(p, 0o600)
 
     def tearDown(self):
         for s in self.socks:
@@ -77,6 +123,9 @@ class Fetch(unittest.TestCase):
         for c in self.calls():  # a fake the broker left behind (a failed test): only the pids it recorded
             if alive(c["pid"]):
                 os.kill(c["pid"], signal.SIGKILL)
+        g = self.grandchild()
+        if g and alive(g):
+            os.kill(g, signal.SIGKILL)
         self.tmp.cleanup()
 
     def mode(self, m):
@@ -94,7 +143,10 @@ class Fetch(unittest.TestCase):
                 argv += ["--remote", p]
             if key:
                 argv += ["--key-file", key]
-        self.proc = subprocess.Popen([*argv, *extra], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.log = open(os.path.join(self.dir, "bindings.log"), "w")
+        self.proc = subprocess.Popen([*argv, *extra], cwd=self.dir, stdout=subprocess.PIPE, stderr=self.log,
+                                     env={**os.environ, "HOME": self.home})
+        self.log.close()
         self.assertEqual(self.proc.stdout.readline(), b"LISTENING\n")
 
     def connect(self, sock, head):
@@ -138,6 +190,17 @@ class Fetch(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"{n} workers did not start")
 
+    def grandchild(self):
+        try:
+            with open(os.path.join(self.dir, "grandchild")) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            return None
+
+    def bindings_log(self):
+        with open(os.path.join(self.dir, "bindings.log")) as f:
+            return f.read()
+
     def denials(self):
         try:
             with open(os.path.join(self.dir, "denials")) as f:
@@ -166,7 +229,8 @@ class Fetch(unittest.TestCase):
     def test_scp_form_names_the_user_and_the_path_as_sent(self):
         self.start((["alice@host.example:repos/*"], None))
         self.assertEqual(self.ok("alice@host.example", "repos/x"), "OK\n")
-        self.assertEqual(self.calls()[-1]["argv"][-2:], ["alice@host.example", "git-upload-pack 'repos/x'"])
+        self.assertEqual(self.calls()[-1]["argv"][-2:], ["host.example", "git-upload-pack 'repos/x'"])
+        self.assertEqual(self.calls()[-1]["conf"]["user"], ["alice"])
         self.assertTrue(self.ok("alice@host.example", "/repos/x").startswith("ERR "))  # not the home's repos
         self.assertTrue(self.ok("bob@host.example", "repos/x").startswith("ERR "))
 
@@ -204,7 +268,7 @@ class Fetch(unittest.TestCase):
     def test_the_port(self):
         self.start((["ssh://forgejo@platform-vm:2222/*"], None))
         self.assertEqual(self.ok("forgejo@platform-vm", "/daniel/graft.git", port="2222"), "OK\n")
-        self.assertEqual(self.calls()[-1]["argv"][-4:-2], ["-p", "2222"])
+        self.assertEqual(self.calls()[-1]["conf"]["port"], ["2222"])
         self.assertTrue(self.ok("forgejo@platform-vm", "/daniel/graft.git").startswith("ERR "))
         self.assertTrue(self.ok("forgejo@platform-vm", "/daniel/graft.git", port="22").startswith("ERR "))
 
@@ -214,12 +278,12 @@ class Fetch(unittest.TestCase):
         self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")
         self.assertEqual(self.ok("git@b.example", "/x"), "OK\n")
         self.assertEqual(self.ok("git@c.example", "/x"), "OK\n")
-        a, b, c = (x["argv"] for x in self.calls())
-        self.assertEqual(a[a.index("-i") + 1], "/keys/a")
-        self.assertEqual(b[b.index("-i") + 1], "/keys/b")
-        self.assertNotIn("-i", c)  # the ssh agent's binding: no key file
-        self.assertNotIn("/keys/b", a)
-        self.assertNotIn("/keys/a", b)
+        a, b, c = (x["conf"] for x in self.calls())
+        self.assertEqual((a["identityfile"], a["identitiesonly"]), (["/keys/a"], ["yes"]))
+        self.assertEqual((b["identityfile"], b["identitiesonly"]), (["/keys/b"], ["yes"]))
+        # the ssh agent's binding: the identities ssh would use (here its defaults), none of a key file's
+        self.assertFalse({"/keys/a", "/keys/b"} & set(c["identityfile"]))
+        self.assertEqual(c["identitiesonly"], ["no"])
 
     def test_two_bindings_that_disagree_on_the_key_refuse(self):
         self.start((["ssh://git@a.example/*"], "/keys/a"), (["ssh://git@a.example/team/*"], "/keys/team"),
@@ -233,9 +297,7 @@ class Fetch(unittest.TestCase):
     def test_two_bindings_that_agree_on_the_key_run(self):
         self.start((["ssh://git@a.example/*"], "/keys/a"), (["ssh://git@a.example/team/*"], "/keys/a"))
         self.assertEqual(self.ok("git@a.example", "/team/x"), "OK\n")
-        argv = self.calls()[0]["argv"]
-        self.assertEqual(argv.count("-i"), 1)
-        self.assertEqual(argv[argv.index("-i") + 1], "/keys/a")
+        self.assertEqual(self.calls()[0]["conf"]["identityfile"], ["/keys/a"])
 
     def test_a_remote_outside_a_binding_is_a_usage_error(self):
         # the flat list of earlier launchers, one binding's key for another's remotes, is refused at start
@@ -249,6 +311,189 @@ class Fetch(unittest.TestCase):
         p = subprocess.run(argv, cwd=self.dir, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, 2)
         self.assertIn(b"one --key-file per binding", p.stderr)
+
+    # ------------------------------------------------------------ review 2, finding 1: what ssh would reach
+
+    def test_the_callers_identityfile_never_reaches_ssh(self):
+        self.ssh_config("Host a.example\n  IdentityFile /keys/other\n  CertificateFile /keys/other-cert.pub\n"
+                        "  IdentitiesOnly no\n")
+        self.start((["ssh://git@a.example/*"], "/keys/a"))
+        self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")
+        call = self.calls()[0]
+        self.assertEqual(call["argv"][:2], ["-F", call["argv"][1]])
+        conf = call["conf"]
+        self.assertEqual(conf["identityfile"], ["/keys/a"])     # the binding's key, alone
+        self.assertEqual(conf["identitiesonly"], ["yes"])
+        self.assertNotIn("certificatefile", conf)
+        for _ in range(100):                                     # the request's config, removed with it
+            if not os.path.exists(call["argv"][1]):
+                break
+            time.sleep(0.02)
+        self.assertFalse(os.path.exists(call["argv"][1]))
+
+    def test_the_agents_binding_keeps_the_callers_identities(self):
+        self.ssh_config("Host a.example\n  IdentityFile /keys/work.pub\n  IdentitiesOnly yes\n")
+        self.start((["ssh://git@a.example/*"], None))
+        self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")
+        conf = self.calls()[0]["conf"]
+        self.assertEqual((conf["identityfile"], conf["identitiesonly"]), (["/keys/work.pub"], ["yes"]))
+
+    def test_connection_sharing_is_off(self):
+        self.ssh_config("Host *\n  ControlMaster auto\n  ControlPath ~/.ssh/cm-%r@%h:%p\n  ControlPersist 10m\n"
+                        "  LocalForward 8080 localhost:80\n  BatchMode no\n")
+        self.start((["ssh://git@a.example/*"], "/keys/a"))
+        self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")
+        conf = self.calls()[0]["conf"]
+        self.assertEqual((conf["controlmaster"], conf["controlpath"], conf["controlpersist"]), (["no"], ["none"], ["no"]))
+        self.assertEqual(conf["batchmode"], ["yes"])
+        self.assertNotIn("localforward", conf)
+
+    def test_the_configs_port_is_the_one_matched(self):
+        # ssh would connect to the config's port: a binding for port 22 does not allow it
+        self.ssh_config("Host p.example\n  Port 2222\n")
+        self.start((["ssh://git@p.example:22/*"], None))
+        line = self.ok("git@p.example", "/x")
+        self.assertTrue(line.startswith("ERR the run tried git fetch ssh://git@p.example/x (not a bound"), line)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_remote_without_a_port_allows_the_configs(self):
+        self.ssh_config("Host p.example\n  Port 2222\n")
+        self.start((["ssh://git@p.example/*"], None))
+        self.assertEqual(self.ok("git@p.example", "/x"), "OK\n")
+        self.assertEqual(self.calls()[0]["conf"]["port"], ["2222"])
+        self.assertTrue(self.ok("git@p.example", "/x", port="22").startswith("ERR "))  # not what the remote allows
+
+    def test_an_alias_that_leads_elsewhere(self):
+        self.ssh_config("Host x.example\n  HostName internal.corp\nHost gh\n  HostName github.com\n")
+        self.start((["ssh://git@*.example/*", "ssh://git@github.com/*", "ssh://git@internal.corp/*"], None))
+        self.assertTrue(self.ok("git@x.example", "/r").startswith("ERR "))   # a glob covers the alias, not where it leads
+        self.assertTrue(self.ok("git@gh", "o/r").startswith("ERR "))         # github.com's pattern, not an alias for it
+        self.assertEqual(self.ok("git@y.example", "/r"), "OK\n")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_an_alias_named_exactly_reaches_what_it_leads_to(self):
+        self.ssh_config("Host gh-work\n  HostName github.com\n  User git\n  IdentityFile /keys/personal\n")
+        self.start((["gh-work:o/*"], "/keys/work"))
+        self.assertEqual(self.ok("gh-work", "o/r"), "OK\n")
+        conf = self.calls()[0]["conf"]
+        self.assertEqual((conf["hostname"], conf["user"], conf["identityfile"]), (["github.com"], ["git"], ["/keys/work"]))
+
+    def test_a_proxyjump_reads_the_callers_config(self):
+        self.ssh_config("Host j.example\n  ProxyJump hop@jump.example:2022\n")
+        self.start((["ssh://git@j.example/*"], "/keys/a"))
+        self.assertEqual(self.ok("git@j.example", "/x"), "OK\n")
+        conf = self.calls()[0]["conf"]
+        self.assertNotIn("proxyjump", conf)
+        cmd = conf["proxycommand"][0]
+        self.assertIn(f"-F {os.path.join(self.home, '.ssh', 'config')} ", cmd)
+        self.assertTrue(cmd.endswith("-l hop -p 2022 -W '[%h]:%p' jump.example"), cmd)
+
+    def test_a_config_ssh_cant_read_refuses(self):
+        self.ssh_config("Host a.example\n  NoSuchOption yes\n")
+        self.start((["ssh://git@a.example/*"], None))
+        line = self.ok("git@a.example", "/x")
+        self.assertTrue(line.startswith("ERR host ssh could not read your ssh config for git@a.example"), line)
+        self.assertEqual(self.calls(), [])
+
+    # ------------------------------------------------------------ review 2, finding 7: the forms kept
+
+    def test_any_remote(self):
+        # the policy's remote for a git.fetch request that names none: any remote, with the binding's key
+        self.start((["*"], "/keys/a"))
+        self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")
+        self.assertEqual(self.ok("other@b.example", "r", port="2200"), "OK\n")
+        self.assertTrue(self.ok("git@a.example", "/x/../y").startswith("ERR "))   # never climbs out
+        self.assertEqual([c["conf"]["identityfile"] for c in self.calls()], [["/keys/a"], ["/keys/a"]])
+
+    def test_a_userless_scp_remote(self):
+        # host:path, the user ssh resolves for the host (the config's)
+        self.ssh_config("Host h.example\n  User forgejo\n")
+        self.start((["h.example:repos/*"], None))
+        self.assertEqual(self.ok("h.example", "repos/x"), "OK\n")
+        self.assertEqual(self.ok("forgejo@h.example", "repos/x"), "OK\n")   # the same user
+        self.assertTrue(self.ok("git@h.example", "repos/x").startswith("ERR "))
+        self.assertTrue(self.ok("h.example", "/repos/x").startswith("ERR "))  # not the home's repos
+        self.assertEqual(self.calls()[0]["conf"]["user"], ["forgejo"])
+
+    # ------------------------------------------------------------ review 2, finding 4 and the post-EOF wait
+
+    def test_the_group_is_killed_after_ssh_exits(self):
+        # an ssh ProxyCommand: a child in ssh's group that outlives ssh
+        self.mode("grandchild")
+        self.start((["ssh://git@a.example/*"], None))
+        s = self.fetch("git@a.example", "/x")
+        self.assertEqual(self.answer(s), "OK\n")
+        self.assertEqual(self.rest(s), b"pack")
+        g = self.grandchild()
+        self.assertIsNotNone(g)
+        for _ in range(250):
+            if not alive(g):
+                break
+            time.sleep(0.02)
+        self.assertFalse(alive(g))
+
+    def test_ssh_alive_after_its_output_ended_is_stopped(self):
+        self.mode("close")
+        self.start((["ssh://git@a.example/*"], None), extra=("--max-fetches", "1"))
+        s = self.fetch("git@a.example", "/x")
+        self.assertEqual(self.answer(s), "OK\n")
+        self.assertEqual(self.rest(s), b"pack")
+        pid = self.wait_calls(1)[0]["pid"]
+        for _ in range(300):  # POST_EOF (3 s), then its group is killed
+            if not alive(pid):
+                break
+            time.sleep(0.02)
+        self.assertFalse(alive(pid))
+        self.assertIn("after its output ended; stopped", self.bindings_log())
+        self.mode("once")
+        self.assertEqual(self.ok("git@a.example", "/y"), "OK\n")  # its place is free
+
+    # ------------------------------------------------------------ review 2, finding 6: errors at the boundary
+
+    def test_malformed_requests_are_one_log_line(self):
+        self.start((["ssh://git@a.example/*"], None))
+        for sock, raw in (("relay.sock", b"{}\n"), ("relay.sock", b"\"x\"\n"), ("relay.sock", b"[{}]\n"),
+                          ("relay.sock", b"\xff\xfe\n"), ("git.sock", b"{\"argv\": 5}\n"), ("git.sock", b"[]\n"),
+                          ("git.sock", b"{\"argv\": [\"-p\"]}\n"), ("git.sock", b"{\"argv\": [\"git@a.example\""),
+                          ("relay.sock", b"[\"set-window")):
+            c = socket.socket(socket.AF_UNIX)
+            c.settimeout(5)
+            c.connect(os.path.join(self.dir, sock))
+            c.sendall(raw)
+            c.shutdown(socket.SHUT_WR)  # dropped mid-head, or after its line
+            self.rest(c)
+            c.close()
+        self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")  # still serving
+        log = self.bindings_log()
+        self.assertNotIn("Traceback", log)
+        self.assertTrue(all(len(l) <= 500 for l in log.splitlines()), log)
+
+    # ------------------------------------------------------------ review 2, finding 8: pot why decides alike
+
+    def test_pot_why_answers_as_the_broker(self):
+        sys.path.insert(0, os.path.dirname(BROKER))
+        import pot
+        self.ssh_config("Host p.example\n  Port 2222\nHost x.example\n  HostName internal.corp\n")
+        bindings = [(["ssh://git@a.example/*"], "/keys/a"), (["ssh://git@a.example/team/*"], "/keys/team"),
+                    (["*.example:r/*", "ssh://git@p.example:22/*"], None), (["ssh://git@a.example/team/x"], "/keys/a")]
+        self.start(*bindings)
+        policy = {"context": "work", "items": [], "bindings": [
+            {"capability": "git.fetch", "remotes": pats, "key": {"file": key} if key else {"agent": True}}
+            for pats, key in bindings]}
+        for url, dest, path in (("ssh://git@a.example/x", "git@a.example", "/x"),
+                                ("ssh://git@a.example/team/x", "git@a.example", "/team/x"),
+                                ("ssh://git@a.example/team/y", "git@a.example", "/team/y"),
+                                ("ssh://git@p.example/x", "git@p.example", "/x"),
+                                ("y.example:r/z", "y.example", "r/z"),
+                                ("x.example:r/z", "x.example", "r/z"),
+                                ("git@b.example:r/z", "git@b.example", "r/z")):
+            ans = self.ok(dest, path)
+            with mock.patch.dict(os.environ, {"PATH": os.path.dirname(REAL_SSH)}):
+                r = pot.reach_of(policy, url, self.home)
+            self.assertEqual(r[0], "git.fetch")
+            self.assertEqual(r[2], ans == "OK\n", (url, ans, r))
+            if "different keys" in ans:
+                self.assertIn("different keys", pot.answer_why(policy, url, self.home, {}))
 
     # ------------------------------------------------------------ finding 2: workers end with their request
 
@@ -340,7 +585,7 @@ class Fetch(unittest.TestCase):
             "assert p.stdout.readline() == b'LISTENING\\n'; print('up', flush=True); sys.stdin.read()"),
             sys.executable, "-I", BROKER, "--context", "work", "--denials", "denials", "--git", "git.sock",
             "--ssh", self.fake, "--binding", "--remote", "ssh://git@a.example/*"],
-            cwd=self.dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            cwd=self.dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, "HOME": self.home})
         broker = int(mid.stdout.readline())
         self.assertEqual(mid.stdout.readline(), b"up\n")
         f = self.fetch("git@a.example", "/x")
@@ -357,6 +602,68 @@ class Fetch(unittest.TestCase):
         self.assertFalse(alive(broker))
 
 
+@unittest.skipUnless(REAL_SSH, "no ssh on PATH")
+class Pinned(unittest.TestCase):
+    """The request's own ssh config (compose.ssh_pinned_config) as the ssh here reads it back: -G's output round-trips,
+    what a fetch must not have is gone, and the settings allowed are the ones ssh uses (msb network review 2,
+    finding 1)."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(BROKER))
+        import compose
+        self.C = compose
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name, text):
+        p = os.path.join(self.dir, name)
+        with open(p, "w") as f:
+            f.write(text)
+        os.chmod(p, 0o600)
+        return p
+
+    def pinned(self, config, host, key):
+        C = self.C
+        conf = self.write("config", config)
+        g = C.ssh_resolve(REAL_SSH, conf, host)
+        mine = self.write("pinned", C.ssh_pinned_config(g, key, REAL_SSH, conf))
+        p = C.ssh_resolve(REAL_SSH, mine, host)
+        self.assertTrue(C.ssh_pinned_ok(g, p, key))
+        return g, p
+
+    def test_a_rich_config_round_trips(self):
+        g, p = self.pinned(
+            "Host r\n  HostName real.example\n  User bob\n  Port 2200\n  IdentityFile \"/keys/a key\"\n"
+            "  CertificateFile /keys/c-cert.pub\n  ControlMaster auto\n  ControlPath /tmp/cm-%r@%h:%p\n"
+            "  ControlPersist 10m\n  LocalForward 8080 localhost:80\n  RemoteForward 9000 localhost:9000\n"
+            "  DynamicForward 1080\n  RemoteCommand echo hi\n  RequestTTY force\n  SetEnv A=\"b c\"\n"
+            "  SendEnv LANG\n  ForwardAgent yes\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile /k/known\n"
+            "  ProxyJump a@hop1:2201,hop2\n  RekeyLimit 1G 1h\n  IPQoS lowdelay throughput\n  Ciphers +aes128-cbc\n",
+            "r", "/keys/the key")
+        self.assertEqual(self.C.ssh_settings(p), {"user": "bob", "hostname": "real.example", "port": "2200"})
+        self.assertEqual((p["identityfile"], p["identitiesonly"]), (["/keys/the key"], ["yes"]))
+        for k in ("certificatefile", "localforward", "remoteforward", "dynamicforward", "remotecommand", "setenv",
+                  "proxyjump", "controlpath"):
+            self.assertNotIn(k, p, k)
+        self.assertEqual((p["controlmaster"], p["controlpersist"], p["batchmode"]), (["false"], ["no"], ["yes"]))
+        self.assertEqual((p["requesttty"], p["forwardagent"], p["sendenv"]), (["false"], ["no"], ["GIT_PROTOCOL"]))
+        self.assertEqual(p["stricthostkeychecking"], ["accept-new"])
+        self.assertEqual(p["userknownhostsfile"], ["/k/known"])
+        self.assertEqual(p["rekeylimit"], g["rekeylimit"])
+        self.assertTrue(p["proxycommand"][0].endswith("-J a@hop1:2201 -W '[%h]:%p' hop2"), p["proxycommand"])
+
+    def test_the_agents_identities_stay(self):
+        _, p = self.pinned("Host r\n  IdentityFile \"/keys/w x.pub\"\n  IdentityFile /keys/x\n  IdentitiesOnly yes\n", "r", None)
+        self.assertEqual((p["identityfile"], p["identitiesonly"]), (["/keys/w x.pub", "/keys/x"], ["yes"]))
+
+    def test_what_a_line_cant_carry(self):
+        with self.assertRaises(ValueError):
+            self.C.ssh_pinned_config({"user": ["u"], "hostname": ["h"], "port": ["22"]}, '/keys/a"b', "ssh", "/dev/null")
+
+
 class BwrapLauncher(Fetch):
     """bwrap.py's start_bindings starts the broker with one group per git.fetch binding: each binding's key is its
     own (the container and pot-msb's launcher, helpers.rs broker_argv, is tested in Rust)."""
@@ -368,7 +675,8 @@ class BwrapLauncher(Fetch):
             {"capability": "git.fetch", "remotes": ["ssh://git@a.example/*"], "key": {"file": "/keys/a"}},
             {"capability": "git.fetch", "remotes": ["ssh://git@b.example/*", "git@c.example:x/*"], "key": {"agent": True}}]}
         cfg = {"python": sys.executable, "broker": BROKER}
-        procs = bwrap.start_bindings(cfg, self.dir, policy, {"hostTools": {"ssh": self.fake}})
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            procs = bwrap.start_bindings(cfg, self.dir, policy, {"hostTools": {"ssh": self.fake}})
         try:
             for dest, path in (("git@a.example", "/r"), ("git@b.example", "/r"), ("git@c.example", "x/r")):
                 self.assertEqual(self.ok(dest, path), "OK\n", dest)
@@ -377,10 +685,9 @@ class BwrapLauncher(Fetch):
             for p in procs:
                 p.terminate()
                 p.wait(5)
-        a, b, c = (x["argv"] for x in self.calls())
-        self.assertEqual(a[a.index("-i") + 1], "/keys/a")
-        self.assertNotIn("-i", b)
-        self.assertNotIn("-i", c)
+        a, b, c = (x["conf"] for x in self.calls())
+        self.assertEqual(a["identityfile"], ["/keys/a"])
+        self.assertNotIn("/keys/a", b["identityfile"] + c["identityfile"])
 
 
 if __name__ == "__main__":

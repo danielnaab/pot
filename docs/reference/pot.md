@@ -741,25 +741,50 @@ does not know is an error.
   run's stderr and the denials file:
   `pot (work): the run tried ssh HOST git-receive-pack '…': only git-upload-pack (fetch) is brokered; push from the host`,
   and `pot (work): the run tried git fetch URL (not a bound git.fetch remote): pot why HOST`.
-  - **What a remote allows** is what host ssh will run: the ssh user, host and port, and the path sent to
-    `git-upload-pack`, never a folded identity key. A `remote` is an `ssh://` URL, the scp form `user@host:path`, or a
-    key `host[:port]/path`; `*` and `?` match. **The user** a remote names must be the fetch's exactly; a remote with
-    no user allows a fetch with none (ssh's own default: your ssh config's, or your name), and on github.com,
-    gitlab.com, codeberg.org and bitbucket.org also `git`, their one ssh user. Write the user: `ssh://git@host/…`.
-    **The host** matches case-insensitively; **the port** is 22 when either leaves it out. **The path** is the one git
+  - **What a remote allows** is what host ssh will reach: the user, host name and port that ssh resolves through
+    your ssh config, and the path sent to `git-upload-pack`, never a folded identity key. For each fetch the broker
+    asks host ssh, `ssh -F ~/.ssh/config -G [-p PORT] DEST` (your config given explicitly, `/dev/null` when you have
+    none; `/etc/ssh/ssh_config` is not read), what it would use. A `remote` is an `ssh://` URL, the scp form
+    `user@host:path` or `host:path`, a key `host[:port]/path` (`host:2222/x`, a port of digits, is a key), or `*`
+    alone; `*` and `?` match. **`*`** allows any remote: it is the remote a `git.fetch` request that names none was
+    granted. **The user** is the one ssh will log in as (the URL's, else your config's `User`, else your name): a
+    remote's user must be it exactly; a remote with no user allows the user ssh resolves for its host alone (your
+    config's, or your name), and on github.com, gitlab.com, codeberg.org and bitbucket.org also `git`, their one ssh
+    user. **The port** is the one ssh will connect to: a remote's port must be it; a remote with none allows the port
+    ssh resolves for the host alone (your config's `Port`, else 22), so `ssh://git@host:22/…` does not allow a host
+    your config puts on 2222. **The host** is matched, case-insensitively, against the host as the run wrote it (an
+    alias of your ssh config included); a remote whose host has `*` or `?` must also match the host name ssh resolves
+    for it, so a glob never covers an alias that leads elsewhere, and `github.com` never covers an alias `gh` for
+    it: name the alias (`gh-work:o/*`), which reaches what your config makes of it. **The path** is the one git
     sends: an `ssh://` URL's from its `/` (`/~…` as `~…`, git's rule), the scp form's as written, so
     `alice@host:repos/*` (under alice's home) is not `ssh://alice@host/repos/*`. It must match exactly, but for a
     trailing `/`; a path with a `.` or `..` part is refused, so `*` never climbs out of its folder. On those four
-    forges, where the key alone chooses the account, a leading `/`, a `.git` suffix and case are ignored as well:
-    `git@github.com:O/R.git` is `ssh://git@github.com/o/r`.
+    forges (the host name ssh resolves), where the key alone chooses the account, a leading `/`, a `.git` suffix and
+    case are ignored as well: `git@github.com:O/R.git` is `ssh://git@github.com/o/r`. A config ssh can't read refuses
+    the fetch: `pot (work): host ssh could not read your ssh config for DEST (ssh -G exited 255)`.
   - **Each binding's key is its own.** A fetch runs with the key (`key.file`, or the agent's keys) of the binding
     whose remote allows it, and only that key. When several bindings allow it and their keys differ, it is refused,
     `pot (work): the run tried git fetch URL: it matches N git.fetch bindings with different keys, so its account
-    would be a guess: narrow their remotes`; bindings that agree on the key are one.
+    would be a guess: narrow their remotes`; bindings that agree on the key are one. `pot why URL` decides the same
+    way, from the same code.
+  - **Host ssh runs with a config of the fetch's own** (msb network review 2): what `ssh -G` resolved, written to a
+    private file in the run's helpers folder and removed with the fetch, then read back by `ssh -G` (the user, host
+    name and port must be the ones allowed) before `ssh -F FILE HOST git-upload-pack 'PATH'` runs. With `key.file`,
+    every `IdentityFile`, `CertificateFile` and `PKCS11Provider` of your config is replaced by the key, with
+    `IdentitiesOnly yes`: no other identity is offered. With `key.agent`, the identities are your config's for that
+    host (its `IdentityFile` and `IdentitiesOnly` choose among the agent's keys), as ssh would offer them. Always:
+    `BatchMode yes`, no connection sharing (`ControlMaster no`, `ControlPath none`, `ControlPersist no`), no
+    forwarding (`ClearAllForwardings yes`, `ForwardAgent no`, `ForwardX11 no`, no `LocalForward`, `RemoteForward`,
+    `DynamicForward`), no terminal, `RemoteCommand`, `LocalCommand`, `SetEnv` or tunnel, and only `GIT_PROTOCOL`
+    sent. `ProxyCommand`, the known hosts files and the rest stay as resolved; a `ProxyJump` becomes the
+    `ProxyCommand` ssh would make of it (`ssh -F ~/.ssh/config … -W '[%h]:%p' HOP`), so a jump host is reached as
+    your config says. A value a config line can't carry (a `"` in a path) refuses the fetch.
   - **Host ssh lives only as long as its fetch.** It runs in a process group of its own; when the fetch ends, the
-    run's end of it is gone, or the broker stops (`run` gone, or SIGTERM), the broker kills the group and reaps ssh
-    before it takes another fetch in its place (pot-msb's `--max-fetches`), and on Linux ssh dies with the broker
-    even when the broker is killed (`PR_SET_PDEATHSIG`). The status relay's host `workmux` alike.
+    run's end of it is gone, or the broker stops (`run` gone, or SIGTERM), the broker kills the whole group, a
+    `ProxyCommand` ssh started there included, even once ssh has exited (ssh is reaped only after: its group's id
+    can't be reused meanwhile), and reaps ssh before it takes another fetch in its place (pot-msb's
+    `--max-fetches`); on Linux ssh dies with the broker even when the broker is killed (`PR_SET_PDEATHSIG`). Once ssh
+    has closed its output it has 3 seconds to exit. The status relay's host `workmux`, and each `ssh -G`, alike.
 - **`credential`:** `pot` reads the value on the host when the run starts. With `via = "env"` (the default) it
   sets the value as the request's `env` variables. With `via = "file"` (since 0.2.0) it writes the value to
   `/run/pot/secrets/NAME`, a file of the run's own (mode 400, your user's, read-only to the run and seen by no
@@ -1535,7 +1560,8 @@ every repository, and leaves that part out when the context includes none.
 `{ "version": 1, "target", "kind", "reach", "reached", "context", "text" }`. It exits 0 when the target is reached,
 1 when it is not. `kind` is `network` (a host, `HOST:PORT`, or an `https://`, `http://` or `git://` URL, reached
 when an effective network item matches), `git.fetch` (an `ssh://` URL or the scp form, reached when a `git.fetch`
-binding's remote allows it as the broker would: [the user, port and path](#capabilities)) or `file` (a `file://` URL or a path, reached when the run sees it: in a workspace,
+binding's remote allows it as the broker would: [what ssh would reach, and the path](#capabilities), through your
+ssh config on the host) or `file` (a `file://` URL or a path, reached when the run sees it: in a workspace,
 granted, generated, in the store or under `/run/pot`; not when hidden, not in the run, or requested but not
 granted). pot classifies the target once, for the text answer and for `--json`, so a git URL never gets a path's
 answer. A bare word that names an existing path (`flake.nix`, a folder `nix`) is answered as a path only, in text
@@ -1546,7 +1572,10 @@ then as the path when one of that name exists; `--json` refuses it (so `pot why 
 usage error (exit 2):
 `pot why --json answers a host, HOST:PORT, a git URL or a path; X is none (pot why X explains it)`. The git.fetch answers
 in `text`: `KEY is a bound git.fetch remote: a fetch goes through the ssh broker`, and
-`pot (work): KEY is not a bound git.fetch remote, so a fetch from it is refused`. This is the contract
+`pot (work): KEY is not a bound git.fetch remote, so a fetch from it is refused`, and, when bindings with different
+keys allow it, `pot (work): KEY matches N git.fetch bindings with different keys, so a fetch from it is refused (its
+account would be a guess): narrow their remotes`. Without ssh where pot why runs, the URL is taken as written, with
+ssh's own defaults. This is the contract
 [run-env/1](../../contracts/run-env-1.md#pot-why-target---json); `tuteur check` (graft's `graft check` before it) asks it inside a run.
 
 #### pot why answers
