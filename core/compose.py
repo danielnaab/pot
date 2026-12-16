@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import socket
 import posixpath
 import re
 import shlex
@@ -44,6 +45,26 @@ CONTEXT_DEFAULTS = {"mode": "in-place", "access": "write", "backend": "auto", "r
 GUARANTEES = ("closure-store", "own-netns", "own-pidns", "no-tiocsti", "protected-as-mounts", "local-listen",
               "resource-limits", "separate-kernel", "in-place", "same-path-clone", "nest", "private-proxy",
               "root-files")
+
+
+def listening(path):
+    """A Unix socket listening at PATH, put there only once it listens: bound and listening under a name of its own,
+    then renamed over PATH (a stale socket there included). The launchers wait for the path alone, so a socket bound
+    there before it listened refused a first connect (asyncio's start_unix_server binds, then listens). proxy.py's listening is the same."""
+    tmp = f"{path}.{os.getpid()}.new"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        s.bind(tmp)
+        s.listen(128)
+        os.replace(tmp, path)
+    except BaseException:
+        s.close()
+        raise
+    return s
 
 
 def cant_uphold(backend):

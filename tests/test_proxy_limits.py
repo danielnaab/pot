@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 import bwrap
+import compose
 import pot
 import proxy
 
@@ -280,6 +281,33 @@ class Broker(unittest.TestCase):
             self.assertEqual(text.count("not a bound git.fetch remote"), proxy.DENIED_MAX)
             self.assertEqual(text.count("more than"), 1)
 
+
+
+class Listening(unittest.TestCase):
+    """A helper's socket is at its path only once it listens: bwrap's wait_for, and the container's and pot-msb's
+    launchers, wait for the path alone, so a socket bound there and not yet listening refused the run's first connect
+    (seen on CI: git.sock, ECONNREFUSED)."""
+
+    def check(self, listening):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "git.sock")
+            old = socket.socket(socket.AF_UNIX)
+            old.bind(path)  # a stale socket of an earlier helper: replaced
+            old.close()
+            s = listening(path)
+            try:
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(path)  # no accept yet: the backlog takes it
+                c.close()
+                self.assertEqual(os.listdir(d), ["git.sock"])
+            finally:
+                s.close()
+
+    def test_the_broker(self):
+        self.check(compose.listening)
+
+    def test_the_proxy(self):
+        self.check(proxy.listening)
 
 if __name__ == "__main__":
     unittest.main()

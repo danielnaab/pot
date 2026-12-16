@@ -5,7 +5,7 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
-## Unreleased
+## v0.13.0 - 2026-12-16
 
 ### Added
 
@@ -39,6 +39,9 @@ v2.14.0's `sandbox` on).
 
 ### Fixed
 
+- **A helper's socket is there only once it listens** (every backend). The broker's and the proxy's sockets were
+  bound at their paths before they listened, and the launchers wait for the path alone, so a run's first connect
+  could be refused. Each is now bound and listening under a name of its own, then renamed into place.
 - **A nix under a folder with spaces runs as its relay.** The relay script (`nix-relay`, bubblewrap's and the
   shared one the container and msb write) put the nix path into shell source unquoted, so a nix the gate passed
   failed when the relay started; it is now one quoted word.
