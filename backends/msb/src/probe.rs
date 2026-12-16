@@ -214,9 +214,7 @@ pub fn kvm_gap(path: &str) -> Option<String> {
         Ok(m) => m,
         Err(e) => return Some(format!("{path}: {}: {need}", plain(&e))),
     };
-    let dev = m.rdev();
-    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
-    if !m.file_type().is_char_device() || (major, minor) != (10, 232) {
+    if !m.file_type().is_char_device() || !is_kvm(m.rdev()) {
         return Some(format!("{path} is not KVM's device (10:232): {need}"));
     }
     match std::fs::OpenOptions::new().read(true).write(true).open(path) {
@@ -226,6 +224,18 @@ pub fn kvm_gap(path: &str) -> Option<String> {
             plain(&e)
         )),
     }
+}
+
+/// Misc 10:232, KVM's device number.
+#[cfg(target_os = "linux")]
+fn is_kvm(dev: u64) -> bool {
+    (rustix::fs::major(dev), rustix::fs::minor(dev)) == (10, 232)
+}
+
+/// KVM is Linux's: no device elsewhere is its.
+#[cfg(not(target_os = "linux"))]
+fn is_kvm(_dev: u64) -> bool {
+    false
 }
 
 /// An io error's words without its code: "Permission denied".
@@ -322,6 +332,7 @@ mod tests {
     use super::*;
 
     /// A limit the config gets wrong is said by probe, before anything runs.
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_reads_the_limits() {
         let me = std::env::current_exe().unwrap().display().to_string();
@@ -339,6 +350,20 @@ mod tests {
             }
             .limits()
             .unwrap_err()
+        );
+    }
+
+    /// Off Linux, probe refuses before it reads the config: this release's msb backend is Linux's.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn probe_refuses_off_linux() {
+        let c = Config {
+            memory: Some("4Q".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            probe(&c).unwrap_err(),
+            "the msb backend runs on Linux only in this release"
         );
     }
 

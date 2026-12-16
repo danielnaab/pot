@@ -3,6 +3,9 @@
 //! The engine tests start real containers, so they run only when asked: `POT_TEST_PODMAN` names a podman program
 //! (rootless), `POT_TEST_DOCKER` a docker one (a daemon the caller may use). Elsewhere (the flake's sandbox) they
 //! pass without running. `cleanup`'s tests that need no engine always run.
+//!
+//! Linux only, as the backend is (mkRoot offers it nowhere else): these read `/proc`.
+#![cfg(target_os = "linux")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

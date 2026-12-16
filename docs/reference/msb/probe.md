@@ -12,7 +12,8 @@ their order.
 These transcripts run in `probe.in/`. `fake-msb` stands in for msb 0.8.5 and answers only `--version`; `fake-bwrap`
 is never reached. KVM is always a regular file or a missing path here, so every transcript ends at or before the
 KVM check: a host whose `/dev/kvm` opens, with the pinned msb and bubblewrap, is tested by `tests/vm.rs` and
-`tests/run.sh msb` instead.
+`tests/run.sh msb` instead. They run on Linux only: built for another OS, probe answers every config with
+`the msb backend runs on Linux only in this release` (`tests/transcripts.rs` checks that there).
 
 msb is always the config's, an absolute path to a file: pot's root names the pinned build (`nix/msb.nix`). The
 backend never runs an msb it finds on `PATH`, where a repository's `bin`, or a run, could put a program of its own:

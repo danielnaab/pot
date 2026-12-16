@@ -380,6 +380,8 @@ mod tests {
     }
 
     /// Without the image, clone mode is as before: the host's git, under a path of `gitClosure`, runs in the container.
+    // Linux's, as the backend is: macOS's temp folder is behind a link (/var), which the closure check resolves
+    #[cfg(target_os = "linux")]
     #[test]
     fn binding_the_store_the_clones_git_is_the_hosts_under_git_closure() {
         let d = look_dir("bind");

@@ -273,9 +273,11 @@ pub fn env_records(recs: &[(String, Option<std::ffi::OsString>)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::process::{Command, Stdio};
 
     /// NAME on PATH (the dev shell's, the check's), else none.
+    #[cfg(target_os = "linux")]
     fn on_path(name: &str) -> Option<std::path::PathBuf> {
         let path = std::env::var_os("PATH")?;
         std::env::split_paths(&path)
@@ -285,7 +287,10 @@ mod tests {
 
     /// A bash that is PID 1 of its own PID namespace. The scripts are the guest's, and some end with `kill -KILL -1`:
     /// on the host that is every process of the user's (it took down a whole login session once). None where there is
-    /// no bash or unshare, or no such namespace: the tests then pass without running, and say so.
+    /// no bash or unshare, or no such namespace: the tests then pass without running, and say so. Linux only, as is
+    /// every test that runs a script: elsewhere there is no PID namespace to hold one, so none is compiled there
+    /// (`no_script_runs_off_linux`).
+    #[cfg(target_os = "linux")]
     fn isolated() -> Option<Command> {
         let (unshare, bash) = (on_path("unshare")?, on_path("bash")?);
         let cmd = || {
@@ -314,6 +319,7 @@ mod tests {
 
     /// Run a guest's script, never in the host's PID namespace: the bash that would run it checks that it is PID 1
     /// first, so a change to the isolation refuses (99) instead of killing.
+    #[cfg(target_os = "linux")]
     fn run(script: &str, args: &[&str], stdin: &[u8]) -> Option<(i32, String, String)> {
         use std::io::Write as _;
         let Some(mut c) = isolated() else {
@@ -341,6 +347,7 @@ mod tests {
         ))
     }
 
+    #[cfg(target_os = "linux")]
     fn tmp(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("pot-msb-guest-{name}-{}", std::process::id()));
         let _ = pot_backend::files::remove_tree(&d);
@@ -352,6 +359,7 @@ mod tests {
     /// bash's special names are the records' values (BASHOPTS and SHELLOPTS, which bash won't unset or set, PWD, SHLVL
     /// and `_`, which it sets for what it runs), nothing msb or bash set is there, the records' file is emptied, and
     /// the command runs as bash's child, with its status.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_entry_takes_its_variables_from_the_records_only() {
         let d = tmp("entry");
@@ -442,11 +450,22 @@ mod tests {
     }
 
     /// policy.json, explain.txt and why.json reach the policy script as three NUL-terminated records, in that order
-    /// (why.json `{}` and explain.txt empty when the run folder has none), each read back whole.
+    /// (why.json `{}` and explain.txt empty when the run folder has none).
+    #[test]
+    fn the_policy_records() {
+        let recs = policy_records(b"{\"a\": 1}\n", Some(b"line 1\nline 2\n"), None);
+        assert_eq!(recs, b"{\"a\": 1}\n\0line 1\nline 2\n\0{}\0");
+        assert!(
+            POLICY.contains(r#"ro "/run/pot/$n""#),
+            "policy.json is bound read-only (inside_run)"
+        );
+    }
+
+    /// The policy script's loop reads each of those records back whole.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_policy_files_arrive_whole() {
         let recs = policy_records(b"{\"a\": 1}\n", Some(b"line 1\nline 2\n"), None);
-        assert_eq!(recs, b"{\"a\": 1}\n\0line 1\nline 2\n\0{}\0");
         // the script's loop, reading the same records into files (no mount)
         let d = tmp("policy");
         let script = r#"cd "$1"; for n in policy.json explain.txt why.json; do IFS= read -r -d '' t || exit 2; printf '%s' "$t" >"$n"; done"#;
@@ -456,14 +475,11 @@ mod tests {
         assert_eq!(std::fs::read(d.join("policy.json")).unwrap(), b"{\"a\": 1}\n");
         assert_eq!(std::fs::read(d.join("explain.txt")).unwrap(), b"line 1\nline 2\n");
         assert_eq!(std::fs::read(d.join("why.json")).unwrap(), b"{}");
-        assert!(
-            POLICY.contains(r#"ro "/run/pot/$n""#),
-            "policy.json is bound read-only (inside_run)"
-        );
         let _ = pot_backend::files::remove_tree(&d);
     }
 
     /// Every value is positional: a path with shell syntax round-trips through the pins' records as itself.
+    #[cfg(target_os = "linux")]
     #[test]
     fn pin_records_carry_any_path() {
         let d = tmp("pins");
@@ -552,6 +568,7 @@ mod tests {
     }
 
     /// The gits list: every `.git` under the workspace, relative, never through a link.
+    #[cfg(target_os = "linux")]
     #[test]
     fn gits_lists_each_git_dir_and_follows_no_link() {
         let d = tmp("gits");
@@ -567,5 +584,15 @@ mod tests {
         got.sort_unstable();
         assert_eq!(got, [".git", "sub/.git"]);
         let _ = pot_backend::files::remove_tree(&d);
+    }
+
+    /// Off Linux no test runs a guest's script: there is no PID namespace to hold its `kill -KILL -1`, which on the
+    /// host would end every process of the user's. The runner and every test that calls it are compiled on Linux
+    /// alone; this test stands in for them, so that a test run off Linux says so.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn no_script_runs_off_linux() {
+        eprintln!("the guest's scripts are run only on Linux, each in a PID namespace of its own");
+        assert!(ENTRY.contains("kill -KILL -1") && KILL.contains("kill -KILL -1"));
     }
 }

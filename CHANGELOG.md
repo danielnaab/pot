@@ -5,6 +5,19 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`
+  used calls only Linux has (pidfds, `mkfifoat`, its device numbers). Both build there now, and their tests pass. At
+  run time both stay Linux's: off Linux, pot-msb's `probe` still says `the msb backend runs on Linux only in this
+  release`, and the container backend, which mkRoot offers on Linux only, can't make its named pipe. The tests that
+  need Linux (`/proc`, pidfds, the holders' PID namespaces, the container's run folders, the msb `probe` transcripts)
+  are compiled there only, and so is every test that runs a guest's script: those end with `kill -KILL -1`, and off
+  Linux no PID namespace holds them. Nothing changes on Linux.
+  [Test](docs/development.md#test).
+
 ## v0.13.0 - 2026-12-16
 
 ### Added

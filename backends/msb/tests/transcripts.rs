@@ -237,4 +237,25 @@ fn transcripts() {
     cases.register_bin("pot-msb", Path::new(env!("CARGO_BIN_EXE_pot-msb")));
     // a run directory's absolute path shows as [CWD]/NAME (each page runs in its .in folder)
     cases.case(docs().join("*.md"));
+    // off Linux, probe refuses before any of probe.md's checks (`probe_refuses_off_linux`)
+    #[cfg(not(target_os = "linux"))]
+    cases.skip(docs().join("probe.md"));
+}
+
+/// This release's backend is Linux's: built for another OS, probe proves nothing, whatever the config says.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn probe_refuses_off_linux() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pot-msb"))
+        .arg("--config")
+        .arg(docs().join("probe.in/empty.json"))
+        .args(["probe", "."])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "{\"error\":\"the msb backend runs on Linux only in this release\",\"guarantees\":[]}\n"
+    );
 }
