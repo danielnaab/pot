@@ -1849,9 +1849,10 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
     if sys.platform == "darwin" and any(b["capability"] == "nix" for b in policy.get("bindings") or []):
         # §11: the nix capability's builds run in the host's daemon, which on macOS builds unsandboxed by default
         report["notes"].append("nix builds run unsandboxed (the host's daemon, on macOS)")
-    elif sys.platform != "darwin":
-        # msb network review 3, finding 3: every Linux backend's relay, gated on the host daemon's sandbox
-        report["nixGate"] = nix_gate(policy, host_tools().get("nix"), os.environ)
+    # msb network review 3, finding 3: every Linux backend's relay, gated on the host daemon's sandbox; review 5,
+    # finding 2: every relay, macOS's too, on the root's trust in that daemon
+    report["nixGate"] = nix_gate(policy, host_tools().get("nix"), os.environ, root.get("bindings"),
+                                 sandbox=sys.platform != "darwin")
     credential_notes(report)
     agent = command_agent(root, report)
     report["agentHooks"] = list(agent.get("hooks") or [])
@@ -3592,8 +3593,16 @@ NIX_SANDBOX_KEYS = ("sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-h
 # the settings whose empty value is a value (none), not one pot couldn't read
 NIX_EMPTY_KEYS = ("sandbox-paths", "pre-build-hook")
 # a sandbox-paths source pot accepts: in a store path (nix's default /bin/sh is busybox's), which every build may read
-# anyway. Anything else, a `?` optional host path or `..` included, is the host's.
-NIX_STORE_SOURCE = re.compile(r"/nix/store/[0-9a-df-np-sv-z]{32}-[^/]+(/[^/]+)*")
+# anyway. Anything else, a `?` optional host path or `..` included, is the host's. The production store; a test passes
+# its own (store=).
+NIX_STORE = "/nix/store"
+
+
+def nix_store_source(store):
+    """The spelling of a store path's source under STORE (/nix/store/HASH-NAME, then more components)."""
+    return re.compile(re.escape(store) + r"/[0-9a-df-np-sv-z]{32}-[^/]+(/[^/]+)*")
+
+
 # what only the caller's nix reads: the daemon reads the system's nix.conf (its compiled default) alone
 NIX_CALLER_CONF = ("NIX_CONFIG", "NIX_CONF_DIR")
 
@@ -3618,17 +3627,44 @@ def nix_daemon_env(env):
     return {**{k: v for k, v in env.items() if k not in NIX_CALLER_CONF}, "NIX_USER_CONF_FILES": ""}
 
 
-def nix_host_path(entry):
+def nix_bind_source(source):
+    """Where nix's bind of SOURCE (a store-shaped sandbox-paths source) lands: (path, None), or (None, why pot can't
+    follow it). nix 2.34.6 takes the source as written (src/libstore/globals.cc, BaseSetting<PathsInChroot>::parse)
+    and its Linux sandbox's doBind (src/libstore/unix/build/linux-derivation-builder.cc:210-243) lstat()s it, then
+    bind-mounts it, or copies it when it is a link (copyFile, copy_symlinks: the link itself, which resolves in the
+    sandbox): the kernel follows every link in its parent components, not the last. So the parents are resolved, as
+    the kernel does (realpath: `..` after a link is physical), and the last component is taken as it is. Missing
+    (even a `?` one, which nix skips), unreadable or a loop: pot can't say where it leads, and refuses."""
+    head, name = os.path.split(source)
+    try:
+        path = os.path.join(os.path.realpath(head, strict=True), name)
+        os.lstat(path)
+    except OSError as e:
+        return None, e.strerror or str(e)
+    return path, None
+
+
+def nix_host_path(entry, store=NIX_STORE):
     """ENTRY of sandbox-paths (`PATH`, `TARGET=SOURCE`, either with a trailing `?`) when its source is not in a store
-    path, else None."""
+    path, as spelled or where nix's bind lands (msb network review 5, finding 1), else None: (ENTRY, why), why None for
+    a source spelled outside the store, ("leads", PATH) for one whose links lead out to PATH, ("error", ERROR) for one
+    pot can't follow."""
     source = entry.removesuffix("?").partition("=")[2] or entry.removesuffix("?")
-    ok = NIX_STORE_SOURCE.fullmatch(source) and not {".", ".."} & set(source.split("/"))
-    return None if ok else entry
+    spelled = nix_store_source(store)
+    if not (spelled.fullmatch(source) and not {".", ".."} & set(source.split("/"))):
+        return entry, None
+    path, err = nix_bind_source(source)
+    if err:
+        return entry, ("error", err)
+    if not nix_store_source(os.path.realpath(store)).fullmatch(path):
+        return entry, ("leads", path)
+    return None
 
 
-def nix_sandbox_gap(views):
+def nix_sandbox_gap(views, store=NIX_STORE):
     """Why the nix binding is refused, or None: VIEWS is [(suffix, settings)], the daemon's view then the caller's
-    (a trusted caller's relay passes its own settings on). A setting that can't be read refuses (fail closed)."""
+    (a trusted caller's relay passes its own settings on). A setting that can't be read refuses (fail closed); so does
+    a sandbox-paths source pot can't follow. STORE is /nix/store, but in a test."""
     for suffix, s in views:
         for k in NIX_SANDBOX_KEYS:
             if s.get(k) is None:
@@ -3640,25 +3676,61 @@ def nix_sandbox_gap(views):
         if s["sandbox-fallback"] != "false":
             return ("the host's nix daemon builds without its sandbox where it can't make one: "
                     f"sandbox-fallback = {s['sandbox-fallback']}{suffix}")
-        host = next(filter(None, map(nix_host_path, s["sandbox-paths"].split())), None)
+        host = next(filter(None, (nix_host_path(e, store) for e in s["sandbox-paths"].split())), None)
         if host:
-            return f"the host's nix daemon binds host paths into every build's sandbox: sandbox-paths has {host}{suffix}"
+            entry, why = host
+            if why and why[0] == "error":
+                return f"pot can't check where the host nix's sandbox-paths entry {entry} leads ({why[1]}){suffix}"
+            return (f"the host's nix daemon binds host paths into every build's sandbox: sandbox-paths has {entry}"
+                    + (f", which leads to {why[1]}" if why else "") + suffix)
         if s["pre-build-hook"]:
             return ("the host's nix daemon runs a pre-build hook, which can bind host paths into a build's sandbox: "
                     f"pre-build-hook = {s['pre-build-hook']}{suffix}")
     return None
 
 
-def nix_gate(policy, nix, environ):
-    """The nix binding's gate, read once per start: None (no nix binding, no host nix, or a sandboxed daemon), else
-    why it is refused. NIX is launch.json's hostTools.nix; without it the relay's own message stops the run."""
+# the opt-in that turns the relay on (msb network review 5, finding 2; Daniel's decision): a run's builds are the host
+# daemon's, with its authority and its environment. A fixed-output build gets the daemon's own environment values
+# (impureEnvVars: nix 2.34.6 src/libstore/unix/build/derivation-builder.cc:1121-1143) and impure-env's, such as an
+# authenticated proxy, which pot can't read; remote `builders` hand it to another machine, a `post-build-hook` runs as
+# root on its outputs (signing, publishing them), a `diff-hook` (with run-diff-hook) outside the sandbox. pot reads
+# none of those: the root says, on each nix binding, that it trusts the daemon with all of it.
+NIX_TRUST_KEY = "trustDaemon"
+NIX_UNTRUSTED = "does not mark the host's nix daemon trusted"
+
+
+def nix_untrusted(policy, bindings):
+    """Why the run's nix bindings lack the opt-in (the first that does), or None. BINDINGS is the root's `bindings`,
+    as written: policy.json names the binding that matched by its selector and never carries the opt-in."""
+    for b in policy.get("bindings") or []:
+        if b["capability"] != "nix":
+            continue
+        cfg = ((bindings or {}).get("nix") or {}).get(b["selector"])
+        if not (isinstance(cfg, dict) and cfg.get(NIX_TRUST_KEY) is True):
+            return f'bindings.nix.{json.dumps(b["selector"])} {NIX_UNTRUSTED} ({NIX_TRUST_KEY} = true)'
+    return None
+
+
+def nix_gate(policy, nix, environ, bindings=None, store=NIX_STORE, sandbox=True):
+    """The nix binding's gate, read once per start: None (no nix binding, no host nix, or a sandboxed daemon the root
+    trusts), else why it is refused. NIX is launch.json's hostTools.nix; without it the relay's own message stops the
+    run. BINDINGS is the root's (the opt-in); STORE is /nix/store, but in a test. The sandbox goes first: it holds with
+    the opt-in or without it. SANDBOX false (macOS, whose daemon builds unsandboxed by default, said in a note of its
+    own) reads no setting: the opt-in alone."""
     if not nix or not any(b["capability"] == "nix" for b in policy.get("bindings") or []):
         return None
-    return nix_sandbox_gap([("", nix_settings(nix, nix_daemon_env(environ))),
-                            (", in your nix configuration", nix_settings(nix, dict(environ)))])
+    return ((sandbox and nix_sandbox_gap([("", nix_settings(nix, nix_daemon_env(environ))),
+                                          (", in your nix configuration", nix_settings(nix, dict(environ)))], store))
+            or nix_untrusted(policy, bindings))
 
 
 def nix_gate_text(ctxname, reason):
+    if NIX_UNTRUSTED in reason:
+        return (f"pot ({ctxname}): the nix binding is refused ({reason}): the run's builds run with that daemon's "
+                "authority and environment: a fixed-output build can read the daemon's environment (a proxy's "
+                "credentials, say) and its impure-env, remote builders build on other machines, and a post-build-hook "
+                "or diff-hook acts on the build's outputs. If you trust the daemon with that, set trustDaemon = true on "
+                'the nix binding (nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }) and start the run again')
     return (f"pot ({ctxname}): the nix binding is refused ({reason}): a build the run asks for could read the host's "
             "files. Set sandbox = true and sandbox-fallback = false, bind only store paths in sandbox-paths and set no "
             "pre-build-hook in the daemon's nix.conf (NixOS: nix.settings), restart the daemon (pot reads nix.conf, not "
@@ -5718,7 +5790,15 @@ def doctor(host, root, rootjson, as_json=False):
                 blines.append((False, f"{name}: {t}", bj))
             elif cap == "nix":
                 nx = shutil.which("nix")
-                blines.append((not nx, f"{name}: {cfg.get('via')} " + (f"(nix on PATH)" if nx else "(no nix on PATH: runs with nix fail)"), bj))
+                # msb network review 5, finding 2: the relay needs the root's opt-in (nix_untrusted)
+                trusted = cfg.get(NIX_TRUST_KEY) is True
+                if not trusted:
+                    bj["fix"] = ("trustDaemon = true on the binding, if you trust the daemon with the runs' builds "
+                                 "(pot.md: the nix capability)")
+                blines.append((not nx or not trusted, f"{name}: {cfg.get('via')}" + (", the daemon trusted" if trusted else "")
+                               + (" (nix on PATH)" if nx else " (no nix on PATH: runs with nix fail)")
+                               + ("" if trusted else "; the root doesn't trust the host's nix daemon (trustDaemon = true): "
+                                  "runs with nix are refused"), bj))
             elif cap == "status.relay":
                 wm = shutil.which("workmux")
                 pane = os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None
@@ -5911,6 +5991,8 @@ INIT_FLAKE = """{
           bindings = {
             "status.relay"."*" = { workmux = true; };
             credential."api.anthropic.com kit=claude-code@personal" = { via = "file"; from.file = "~/.config/pot/claude-token-personal"; refresh = "claude setup-token"; };
+            # add trustDaemon = true once you trust the host's nix daemon with the runs' builds: its environment, its
+            # remote builders and hooks (pot.md: the nix capability); until then a run with nix is refused
             nix."*" = { via = "daemon-untrusted"; };
           };
         };

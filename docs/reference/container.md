@@ -653,7 +653,10 @@ The `status.relay`, `git.fetch` and `nix` bindings are carried out as bwrap.py c
   waits up to 5 s for every socket, else refuses with `bindings.log`'s last line. A missing `hostTools.ssh` (git.fetch) or `hostTools.nix` stops `prepare` with bwrap's
   message (`git.fetch's broker needs ssh on the host's PATH`, `the nix capability's relay needs nix on the host's
   PATH`); a missing workmux does not. `prepare --print` stops so too (A5). A daemon that builds without its sandbox,
-  or binds host paths into it, never gets here: pot's core refuses the nix binding before `prepare`, for every backend ([the nix
+  or binds host paths into it, never gets here, nor one the root doesn't trust with the run's builds (`trustDaemon =
+  true` on the nix binding: the builds run with the daemon's authority and environment, a fixed-output build can read
+  that environment, a proxy's credentials say, and its `impure-env`, and its remote `builders` and hooks act on
+  them): pot's core refuses the nix binding before `prepare`, for every backend ([the nix
   capability](pot.md#capabilities)).
 - **The run-folder files, checked as the pins are** (A1, QA 2026-11-22). The engine binds `bin/` and each socket by
   path, so a process that can write the run folder (the caller's uid: a process of the caller's, never the run, which

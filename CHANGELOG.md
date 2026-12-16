@@ -48,7 +48,23 @@ v2.14.0's `sandbox` on).
   network review 3, finding 3). A sandbox that binds host paths into the build refuses too: `sandbox-paths` (with
   `extra-sandbox-paths`) holding anything but store paths (nix's default `/bin/sh` passes), or any `pre-build-hook`,
   which can bind more per build (review 4, finding 2). The gate reads nix's configuration files, not the running
-  daemon; the refusal and the reference say to restart the daemon after changing `nix.conf`.
+  daemon; the refusal and the reference say to restart the daemon after changing `nix.conf`. A store-shaped
+  `sandbox-paths` source is judged where nix's bind lands, not by its spelling: nix follows links in its parent
+  folders, so `/nix/store/HASH-a/link/passwd` with `link` pointing at `/etc` bound the host's file; pot resolves the
+  parents as the kernel does and refuses a source that leads out of the store (`…, which leads to /etc/passwd`) or
+  that it can't follow (missing, unreadable, a loop) (review 5, finding 1).
+  [The nix capability](docs/reference/pot.md#capabilities).
+- **The nix relay needs the root to trust the host's daemon: `trustDaemon = true` on the nix binding** (every
+  backend, macOS's too; review 5, finding 2). A sandbox keeps a build from the host's files, not from the daemon's
+  authority: a run's builds run with the daemon's environment and settings. A fixed-output build can read the
+  daemon's own environment values it names in `impureEnvVars` (a proxy with credentials, say) and `impure-env`'s;
+  remote `builders` build it elsewhere; a `post-build-hook` runs as root on its outputs and a `diff-hook` outside the
+  sandbox. pot can't read the daemon's environment, so a nix binding without `trustDaemon = true` is refused before
+  any backend's `prepare`: `the nix binding is refused (bindings.nix."*" does not mark the host's nix daemon trusted
+  (trustDaemon = true)): the run's builds run with that daemon's authority and environment: …`. With it, those four
+  settings are the daemon's to set; the sandbox's checks hold either way. pot's default root and `pot init`'s root
+  leave it out, and `pot doctor` marks a nix binding without it. **Upgrading:** a root whose runs use nix adds
+  `trustDaemon = true` to its nix binding, for a daemon it trusts with that.
   [The nix capability](docs/reference/pot.md#capabilities).
 - **git.fetch allows what host ssh reaches, with its own binding's key and only that** (every backend: bubblewrap,
   the container and msb, which start the same broker). The broker matched a fetch by its folded identity key, which

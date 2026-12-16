@@ -462,7 +462,7 @@ EOF
           "status.relay"."*" = { workmux = true; };
           credential."api.example" = { via = "file"; from.file = "$work/sbtok"; };
           mcp.s = { url = "https://mcp.example/mcp"; via = "env"; env = "MCPKEY"; from.file = "$work/sbmcp.env"; };
-          nix."*" = { via = "daemon-untrusted"; };
+          nix."*" = { via = "daemon-untrusted"; trustDaemon = true; };
           "git.fetch"."ssh://git@fake.example/*" = { broker = "git"; key.agent = true; };
         };
         # instances chosen by the caller's variables (agent.select.env): the most specific match wins
@@ -1727,7 +1727,7 @@ EOF
       kits.needs.commands.needtest = { program = bash; requests = { network = [ "x.example" ];
         capabilities = [ { name = "status.relay"; } ]; }; };
       bindings."status.relay"."*" = { workmux = true; };
-      bindings.nix."*" = { via = "daemon-untrusted"; };
+      bindings.nix."*" = { via = "daemon-untrusted"; trustDaemon = true; };
       # L2: a kit never granted that no run waits for (pot grant with no argument names it, prompts for nothing)
       kits.unused.commands.unusedtest = { program = bash; requests.network = [ "u.example" ]; };
       bindings.credential."api.example" = { via = "file"; from.file = "$work/dtoken"; };
@@ -3648,7 +3648,7 @@ sec_msb() {
     packages.$sys = {
       # vm offline; vmnet with the kits' network and the root's nix binding (a grove-like repo's)
       pot = pot.lib.mkRoot (common // { contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; };
-        contexts.vmnet = { extends = "dispatch"; backend = "msb"; }; bindings.nix."*" = { via = "daemon-untrusted"; }; });
+        contexts.vmnet = { extends = "dispatch"; backend = "msb"; }; bindings.nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }; });
       # a context under msb that is not a clone: refused when the root builds
       inplace = pot.lib.mkRoot (common // { contexts.vmw = { extends = "work"; backend = "msb"; }; });
     };

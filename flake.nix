@@ -41,6 +41,8 @@
         bindings = {
           "status.relay"."*" = { workmux = true; };
           credential."api.anthropic.com kit=claude-code@personal" = { via = "file"; from.file = "~/.config/pot/claude-token-personal"; refresh = "claude setup-token"; };
+          # no trustDaemon = true: a run with nix is refused until a root of your own trusts the host's nix daemon with
+          # the runs' builds (docs/reference/pot.md: the nix capability)
           nix."*" = { via = "daemon-untrusted"; };
         };
       };

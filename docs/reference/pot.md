@@ -87,7 +87,8 @@ and:
   start), and `defaultInstance.claude-code = "personal"`;
 - a `credential` binding for it, by file: `~/.config/pot/claude-token-personal`, which you make with
   `claude setup-token`;
-- `status.relay."*"`, and `nix."*"` bound to the relay.
+- `status.relay."*"`, and `nix."*"` bound to the relay, without `trustDaemon = true`: a run with nix is refused until
+  a root of yours trusts the host's daemon ([the nix capability](#capabilities)).
 
 `pot.lib.mkRoot` builds a root's `pot`:
 
@@ -878,6 +879,29 @@ does not know is an error.
   pre-build-hook = PATH` (each with `, in your nix configuration` when the caller's view is the one), or `pot can't
   read the host nix's sandbox setting` (a setting that can't be read refuses: the gate fails closed; an empty
   `sandbox-paths` or `pre-build-hook` is read as none).
+  A store path is judged where nix's bind lands, not by its spelling: nix follows the links in a source's parent
+  folders and copies a link at its last component (the link itself, which resolves inside the build's sandbox), so
+  pot resolves the parents the same way. One whose links lead out of the store refuses, `… sandbox-paths has
+  /x=/nix/store/HASH-a/link/passwd, which leads to /etc/passwd`, and so does one pot can't follow, missing (a `?` one
+  too), unreadable or a loop: `pot can't check where the host nix's sandbox-paths entry ENTRY leads (No such file or
+  directory)`.
+  **The daemon trusted (`trustDaemon = true`).** A sandbox keeps a build from the host's files, not from the daemon's
+  authority: a run's builds run with the host daemon's authority and environment. A fixed-output build (a fetcher)
+  gets the daemon's own environment variables that it names in `impureEnvVars`, such as a proxy with credentials in
+  it, and the values of the daemon's `impure-env`; remote `builders` build it on other machines; a `post-build-hook`
+  runs as root on its outputs (signing or publishing them, say), and a `diff-hook` (with `run-diff-hook`) outside
+  the sandbox. pot can't read the daemon's environment, so it doesn't judge these: the relay starts only when every
+  nix binding of the run says the root trusts the daemon with all of it, `trustDaemon = true` (the binding that
+  matched, by its selector, such as `nix."*"`). Only set it for a daemon you trust with that. With it, `builders`,
+  `post-build-hook`, `diff-hook` and `impure-env` are the daemon's to set; the sandbox's settings above are checked
+  with it or without it, first. Without it, the run is refused before it starts, `pot explain --backend-command`
+  too: `pot (work): the nix binding is refused (bindings.nix."*" does not mark the host's nix daemon trusted
+  (trustDaemon = true)): the run's builds run with that daemon's authority and environment: a fixed-output build
+  can read the daemon's environment (a proxy's credentials, say) and its impure-env, remote builders build on other
+  machines, and a post-build-hook or diff-hook acts on the build's outputs. If you trust the daemon with that, set
+  trustDaemon = true on the nix binding (nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }) and start
+  the run again`. The opt-in lives in the root, not in policy.json: pot's core checks it before any backend's
+  `prepare`, for bubblewrap, the container and msb alike, and on macOS too.
   `pot explain` adds `; refused, no run starts (REASON)` to the capability's row, and `pot why nix` says `nix is not
   in a run here: the nix binding is refused (REASON)`. The gate reads nix's configuration files, not the running
   daemon, which read them when it started: a daemon started before `nix.conf` last changed can still run under the
@@ -885,8 +909,9 @@ does not know is an error.
   restart nix-daemon`) before starting a run. What else the reading can't see: a daemon started with other
   settings than its `nix.conf` (its command line, its own `NIX_CONFIG` or `NIX_CONF_DIR`), one restarted with
   other settings after the start, a store other than the local daemon's (`NIX_REMOTE=ssh-ng://…`: the remote
-  machine's settings), and a policy handed to a backend's `prepare` by hand, not by pot. macOS keeps its note
-  instead (`nix builds run unsandboxed`): its daemon builds unsandboxed by default.
+  machine's settings), and a policy handed to a backend's `prepare` by hand, not by pot. macOS reads none of the
+  sandbox's settings and keeps its note instead (`nix builds run unsandboxed`): its daemon builds unsandboxed by
+  default. It needs `trustDaemon = true` all the same.
 
 ### Bindings
 
@@ -899,7 +924,7 @@ no binding is inert: the startup line notes `CAPABILITY: no binding`, and `pot e
 programs.pot.bindings = {
   "status.relay"."*" = { workmux = true; };
   "git.fetch"."ssh://forgejo@platform-vm:2222/*" = { broker = "git"; key.agent = true; };
-  nix."*" = { via = "daemon-untrusted"; };
+  nix."*" = { via = "daemon-untrusted"; trustDaemon = true; };
   credential."api.anthropic.com kit=claude-code@personal" = {
     via = "env"; from.file = "~/.config/pot/claude-token-personal"; };
   mcp.metamcp = { url = "https://mcp.example.com/mcp"; via = "env"; env = "METAMCP_API_KEY";
@@ -911,7 +936,7 @@ programs.pot.bindings = {
 |---|---|
 | `status.relay` | `workmux = true` |
 | `git.fetch` | `broker = "git"`; `key.agent = true` or `key.file = "~/…"` |
-| `nix` | `via = "daemon-untrusted"` |
+| `nix` | `via = "daemon-untrusted"`; `trustDaemon = true`, which the relay needs: the root trusts the host's nix daemon with the run's builds, its environment, remote builders and hooks ([the nix capability](#capabilities)) |
 | `credential` | `via = "env"` (the default: the variables hold the value) or `"file"` (each variable names a file that holds it, in `/run/pot/secrets`); `from.file = "~/…"` or `from.envFile = "~/…"` (a [key file](#key-files)), or `from.env = "NAME"` (the host's variable); `refresh`, the host command that the startup line names when the variables are unset or expired. `via = "proxy"` is refused: `… 1a carries env and file (proxy comes in a later release)` (the message's `1a` is this release). |
 | `mcp` | `url`; `via = "env"` or `"file"`, as for `credential`; `env`, the variable that holds the key; `from.file` (a [key file](#key-files)) and the other `from` forms; `header` (default `"Authorization"`) and `scheme` (default `"Bearer"`; `""` sends the bare key) |
 
@@ -2031,7 +2056,7 @@ bindings   credential api.anthropic.com kit=claude-code@flexion: file ~/.config/
            credential llm.cloud.flexion.us kit=claude-code@flexion-gateway: file ~/.config/flexion-gateway/key (present, 0600)
            git.fetch ssh://forgejo@platform-vm:2222/*: ssh agent (SSH_AUTH_SOCK unset in this shell: a run started here can't fetch; one from a shell with an ssh agent can)
            mcp sessions: env from file ~/.config/pot/metamcp.env (present, 0600)
-           nix *: daemon-untrusted (nix on PATH)
+           nix *: daemon-untrusted, the daemon trusted (nix on PATH)
            status.relay *: workmux on PATH; this shell is not in tmux
 instances  claude-code: flexion, flexion-bedrock, flexion-gateway, personal (default)
            this shell's variables select claude-code@personal (the default: no instance matches)
@@ -2072,6 +2097,9 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   variable of the shell doctor runs in, not of the host: unset there (an agent's shell often has no agent), its row is a
   note naming the binding, `… ssh agent (SSH_AUTH_SOCK unset in this shell: …)`, not a mark, so doctor stays ok.
   One whose key is a file says so, `… key file ~/.ssh/KEY (not the ssh agent)`, and makes no `SSH_AUTH_SOCK` claim.
+  A `nix` binding without `trustDaemon = true` is marked, since every run with nix is refused: `… daemon-untrusted
+  (nix on PATH); the root doesn't trust the host's nix daemon (trustDaemon = true): runs with nix are refused`, its
+  fix `trustDaemon = true on the binding, if you trust the daemon with the runs' builds (pot.md: the nix capability)`.
 - `instances`: each agent kit's instances, and which one this shell's variables select; `none (no kit of this root
   has instances)`.
 - `workspace` appears only inside a repository (it builds the repo kit, cached): its name and identity, its repo
@@ -2836,7 +2864,8 @@ Seatbelt has no mounts, so links and path rules stand in for them:
   is a host call.
 - **No resource limits:** `resources  none (Seatbelt has none)`, and a context that requires them exits 125.
 - **The nix capability** relays to the host's daemon, which on macOS builds unsandboxed by default; the startup
-  line says `nix builds run unsandboxed (the host's daemon, on macOS)`.
+  line says `nix builds run unsandboxed (the host's daemon, on macOS)`. The relay needs `trustDaemon = true`, as
+  on Linux ([the nix capability](#capabilities)).
 - **The claude-code kit** sets `CLAUDE_CODE_TMPDIR=~/.tmp` on macOS: Claude's own `/tmp/claude-UID` is the host's.
 - **A redirected output** (`pot CMD > out.txt`) is allowed by its path: some programs (GNU `cat`) write through a
   path check, not only the descriptor.
