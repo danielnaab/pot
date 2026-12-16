@@ -150,12 +150,12 @@ host fact but the config's closure files ([transcript](msb/prepare.md)).
 
 `run` installs its signal handlers first, takes `msb/run.lock` (flock) for its whole life, refuses unless `prepare`
 left its files and no VM was made yet, starts the run's holder (its PID namespace, recorded in `msb/holder`:
-[Confinement](#confinement)), then **the host helpers**, before any VM exists: pot's proxy, its broker and the nix
-relay, each the run's needs, in `RUNDIR/msb/vsock`, each the leader of a session of its own and recorded in
-`msb/helpers.json` as it is spawned ([The helpers' record](#the-helpers-record)), each socket waited for up to 5 s
-([The network and the relays](#the-network-and-the-relays)). A record already there (an earlier start whose helpers
-were not confirmed gone) is a refusal: `RUNDIR/msb/helpers.json names helpers of an earlier start, which may still
-run: run cleanup, then prepare again`. A helper that does not start is a refusal and no VM is
+[Confinement](#confinement)), then **the host helpers**, before any VM exists: the helpers' holder first, recorded in
+`msb/helpers-holder` ([The helpers' holder](#the-helpers-holder)), then in it pot's proxy, its broker and the nix
+relay, each the run's needs, in `RUNDIR/msb/vsock`, each socket waited for up to 5 s
+([The network and the relays](#the-network-and-the-relays)). A record already there (an earlier start's holder, not
+confirmed gone) is a refusal: `RUNDIR/msb/helpers-holder names the helpers' holder of an earlier start, which may
+still run: run cleanup, then prepare again`. A helper that does not start is a refusal and no VM is
 made: `the network proxy did not start: LAST LINE OF proxy.log`, `the run's bindings (relay.sock, nix.sock) did not
 start: LAST LINE OF bindings.log`, `can't start the network proxy (PROGRAM): …`, or a socket's path in the way
 (`…/msb/vsock/proxy.sock: a folder is in the way`). Then, each msb command confined in the holder with umask 077:
@@ -201,12 +201,11 @@ start: LAST LINE OF bindings.log`, `can't start the network proxy (PROGRAM): …
    stderr are the caller's. When the command ends, every other process of the user's in the guest goes too.
 9. Every process of the user's in the guest gets SIGTERM, then SIGKILL after 2 s (10 s after a signal or past
    `maxDuration`): nothing of the run's goes on before the collect. Then the host helpers stop (with status.relay,
-   the caller's pane is cleared first: host workmux's `set-window-status clear`): each gets SIGTERM, then SIGKILL
-   after 2 s, then whatever is left of their sessions (a broker's ssh, a nix daemon still serving a connection), from
-   the record; once that is confirmed gone, the record, their sockets and the nix relay's script go, never through a
-   link. Not confirmed: `pot: a helper of the run's still runs (pid N): …` (or `whether the run's helpers are gone
-   can't be told (…)`), and all of it is kept for `after` and `cleanup`. The collect needs no route. They stop on
-   every early return too.
+   the caller's pane is cleared first: host workmux's `set-window-status clear`): their holder is ended, and with it
+   every helper and whatever they started (a broker's ssh, a nix daemon still serving a connection); once that is
+   confirmed, the record, their sockets and the nix relay's script go, never through a link. Not confirmed: `pot: the
+   run's helpers may still run (WHY): …`, and all of it is kept for `after` and `cleanup`. The collect needs no
+   route. They stop on every early return too.
 10. The collect ([below](#the-clone-round-trip)); `msb stop`; `msb rm -f` once every item came back, else the VM is
     kept stopped with its disk ([Cleanup](#cleanup)); `RUNDIR/status`; the holder ends (unless a machine of the VM
     still runs in it: [Confinement](#confinement)); exit with the command's status. `status` is written even when an
@@ -308,46 +307,56 @@ RUNDIR/denials`, its log `RUNDIR/proxy.log`; the broker (`--status relay.sock --
 git.sock --ssh SSH --binding --remote … [--key-file F]`, one `--binding` group per git.fetch binding), its log and the
 nix relay's `RUNDIR/bindings.log`; the nix relay as `setpriv
 --pdeathsig TERM -- socat … UNIX-LISTEN:nix.sock,…,max-children=8 EXEC:./nix-relay`, its script written there
-(0500): `exec NIX daemon --stdio --force-untrusted …`. Each is started as `SETSID ARGV` (util-linux's `setsid`,
-beside the config's `setpriv`), which execs in place, so the process `run` spawned leads a session of its own. A
-`run` killed with SIGKILL leaves the proxy and the broker to stop themselves (orphaned) and the nix relay to its
-`--pdeathsig`; `after` and `cleanup` stop any left, from the record. The broker's workers (host ssh for a fetch, host workmux for a status update) each lead a session of their own
+(0500): `exec NIX daemon --stdio --force-untrusted …`. Each is started in the helpers' holder, as `BWRAP --userns U
+--pidns P --dev-bind / / --proc /proc --chdir RUNDIR/msb/vsock --new-session -- ARGV` (U and P the holder's
+namespaces, open in `run`): a session of its own, no terminal's signals, bubblewrap's host process its parent. A `run`
+killed with SIGKILL takes the holder, and so every helper, with it ([The helpers' holder](#the-helpers-holder)). The
+broker's workers (host ssh for a fetch, host workmux for a status update) each lead a session of their own
 (`start_new_session`), keep the broker's working folder, and die with the broker (`PR_SET_PDEATHSIG`); the broker
 kills and reaps them when stopped (SIGTERM) or orphaned ([git.fetch](pot.md#capabilities)).
 
-### The helpers' record
+### The helpers' holder
 
-`msb/helpers.json` (0600) names every host helper `run`
-started, so `run`'s teardown, `after` and `cleanup` stop them and confirm them gone without the config (a pot upgraded
-since, with other store paths) and wherever they or their workers run (another folder):
+The host helpers run in a holder of their own (msb network review 2), beside the VM's ([Confinement](#confinement)):
+`BWRAP --unshare-user --unshare-pid --dev-bind / / --proc /proc --die-with-parent -- SLEEP SECS`, PID 1 of a PID
+namespace in a user namespace of its own, with the host's network, IPC, UTS, cgroup and filesystem (a `/proc` of its
+namespace over the host's). `SLEEP` is coreutils' beside the config's `env`, `SECS` the VM holder's. The caller is
+uid and gid 1000 there as on the host, so the helpers reach the host's network, DNS, tmux, the nix daemon and the
+agent's sockets as before; any other id shows as `nobody` (65534), root's files included, so ssh refuses a
+`~/.ssh/config` that is a root-owned store file unless it is named with `-F`.
 
-```json
-{"version":1,"boot":"BOOT_ID","helpers":[{"pid":1234,"start":567890}]}
-```
+Why: a helper's work can leave its process, its session and its parent (a broker's ssh in a session of its own, a
+nix daemon, an orphan reparented away), and finding all of that again from the host means walking `/proc`, which
+races with what it looks for (a helper spawned before it was recorded, a session id taken again, an orphan, a
+`/proc` entry of another user's that can't be read). A PID namespace needs no walk: when its PID 1 dies, Linux kills
+every process in it, wherever it went, whatever session it made, orphans included (they are reparented to PID 1),
+and reports PID 1's exit only once all of them are gone (`exit_notify` → `zap_pid_ns_processes`, which waits until
+every other process of the namespace is released, zombies of a host parent included, before PID 1 is marked exited;
+probed on 6.6).
 
-`boot` is `/proc/sys/kernel/random/boot_id`; each helper is its pid and its start time (field 22 of
-`/proc/PID/stat`). `run` writes it, empty, before the first helper starts, then again as each is spawned (before
-its socket is waited for), each time to `helpers.json.tmp` renamed over it. A `run` killed between a spawn and its
-record leaves that one helper to its own end (above). Version 1 is read strictly, never a link; another version (a
-later pot's) or anything else is a record whose helpers' state can't be told.
+`msb/helpers-holder` (0600) records it, in `msb/holder`'s line ([Confinement](#confinement): PID 1's host pid, the
+sleep's, the user namespace twice, the PID namespace's inode). `run` writes it before any helper starts, and a helper
+can only join a holder that is recorded, so a `run` killed at any moment leaves no helper, or a recorded holder that
+holds every one. `--die-with-parent` ends that holder with `run` at once: the helpers serve nothing once `run` is
+gone, and `after`'s recovery starts none.
 
-What is the run's: a recorded helper that still runs with its recorded start time; then, until nothing more is
-found, every process in the session of a found one (field 6 of `/proc/PID/stat` its pid) or whose parent (field 4)
-is a found one, that started no earlier than it. So a nix relay's daemons (socat's children, in its session) and the
-broker's ssh and workmux (each in a session of its own, `start_new_session`, the broker its parent) are the run's,
-and their children, wherever they run. A teardown keeps what it found for its later looks: a worker whose parent it
-killed is still found by its own session. A worker whose parent exited before any look (the backend and the broker
-both killed) is found by neither: the broker's `PR_SET_PDEATHSIG` (SIGKILL) ends its workers with it. The working
-folder is never looked at (a process of the caller's that is not dumpable can't have it read). A session's id is its
-leader's pid, which Linux never gives another process while any process of the session lives, so the recorded pid
-running with another start time means its session ended; another boot ended everything. A zombie has exited. A `/proc` entry that can't be read
-(any error but `ENOENT` or `ESRCH`, which mean the process exited), the boot id or the listing unreadable, or a
-record that can't be read leaves it **unknown**, never absent.
+Ending it (`run`'s teardown, `after`, `cleanup`): SIGKILL to PID 1 through a pidfd, then its exit awaited on the pidfd,
+up to 10 s; that exit confirms every helper gone, and the record is removed. PID 1 is checked, the pidfd held, against
+the recorded PID namespace: a pid that exited, runs in another namespace (a process of the caller's that took it
+again), or is another user's (its namespace can't be read, and `/proc/PID` belongs to another uid: the caller's
+holder never does) is **confirmed gone** without a signal, and the record is removed. Else (still running 10 s after
+SIGKILL, a namespace of the caller's process that can't be read, a record that can't be read or is not a holder's)
+the record stays, `after` stays pending (`the run's helpers may still run (WHY): recovery waits until they are
+confirmed gone`) and `cleanup` exits 1 (`kept RUNDIR/msb/vsock: the run's helpers may still run (WHY)`); WHY says what
+to do (`run cleanup again once it has exited`, or for a record that is no holder's, `if no helper of the run's runs,
+remove it`).
 
-The teardown: SIGTERM to every process of the run's, then whatever is left after 2 s SIGKILL, then up to 2 s more,
-each signal sent through a pidfd only while the pid is still that process. Then it is **confirmed gone** (none is
-left, and nothing is unknown) and the record is removed; or something **still runs** (pid N …), or it is
-**unknown**: the record stays, `after` stays pending and `cleanup` exits 1.
+Limits: Linux only (macOS has no PID namespace: its backend needs its own supervisor). A `run` SIGKILLed between
+bubblewrap's start and its `--die-with-parent` taking effect (before the record is written) can leave a holder with
+only its sleep in it, unrecorded, until `SECS` end; it holds no helper. A process in the namespace that can't be
+killed (stuck in the kernel) or a zombie whose host parent never reaps it keeps PID 1 from exiting: the teardown
+then says so and keeps the record. The helpers are pot's own code and get no confinement from the holder: it is for
+their lifetime only.
 
 **The guest's relays** run as guest root, started by `RELAYS` after the pins: one `setsid -f socat` per route
 (`TCP-LISTEN:3128,bind=127.0.0.1,fork` or `UNIX-LISTEN:/run/pot/NAME.sock,fork,mode=600` owned by the run's user,
@@ -377,10 +386,10 @@ closure is this design's; `closure-store` under nix is not proved.
 `after` takes `msb/run.lock`, waiting up to 15 s; when `run` still holds it, it says `pot (<context>): the msb
 backend's run is still running (pid N)` and exits 75 with nothing on stdout, and pot asks again later.
 
-A killed `run`'s host helpers are stopped first, from the record ([The helpers' record](#the-helpers-record)): a nix
-relay, its daemons, a broker's ssh, wherever they run. Until they are confirmed gone, `after` exits 75 and recovers
-nothing (a VM started again would reach a helper that survived): `a helper of the run's still runs (pid N): recovery
-waits until it is gone`, or `whether the run's helpers are gone can't be told (WHY): recovery waits until it can`.
+A killed `run`'s host helpers are ended first, from their holder's record ([The helpers' holder](#the-helpers-holder)):
+a nix relay, its daemons, a broker's ssh, wherever they went. Until they are confirmed gone, `after` exits 75 and
+recovers nothing (a VM started again would reach a helper that survived): `the run's helpers may still run (WHY):
+recovery waits until they are confirmed gone`.
 Recovery starts none, so in a VM started again every route's connection is reset. It recovers the VM by the
 collect's state, never by `status`: when the command started, the VM's disk is still there,
 not every item came back (`msb/look/collected` is missing) and the last collect did not settle it. A collect settles
@@ -425,11 +434,10 @@ sockets, and msb run from a shell of the caller's does not see them (`MSB_HOME=R
 holds it, it touches nothing, says `pot (<context>): the msb backend's run is still running (pid N)` and exits 75.
 Then:
 
-0. The host helpers a killed run left are stopped, from the record, whatever the config and wherever they run
-   ([The helpers' record](#the-helpers-record)). Only once every one and every process of its session is confirmed
-   gone do the record, their sockets and the nix relay's script go, never through a link. Else the folder and the
-   record are kept: `kept RUNDIR/msb/vsock: a helper of the run's still runs (pid N)`, or `kept RUNDIR/msb/vsock:
-   whether the run's helpers are gone can't be told (WHY)`.
+0. The host helpers a killed run left are ended, from their holder's record, whatever the config
+   ([The helpers' holder](#the-helpers-holder)). Only once the holder, and with it every process in its namespace, is
+   confirmed gone do the record, their sockets and the nix relay's script go, never through a link. Else the folder
+   and the record are kept: `kept RUNDIR/msb/vsock: the run's helpers may still run (WHY)`.
 1. `msb stop` the VM (a name msb does not have, `sandbox not found`, is stopped). When the stop fails, the VM is
    left running: nothing below waits for it, kills it or removes it, and its holder stays.
 2. `msb rm -f` it, with its disk, only once every item was collected (`msb/look/collected`), when the command
@@ -516,7 +524,8 @@ machine of the VM runs in it (msb's stop failed, or `after` couldn't tell how th
 crash the VM. Nor is a machine waited for and killed after a stop msb said failed.
 A killed `run` (SIGKILL) leaves the holder and the VM running, and `after` joins them. A holder that
 died (killed, or its sleep ran out) takes the VM with it: once that is confirmed (PID 1 has exited, or its pid now
-runs in another PID namespace), `after` starts a new holder in place of the recorded one and `msb start`s the VM from
+runs in another PID namespace or is another user's process, whose namespace can't be read: msb network review 2),
+`after` starts a new holder in place of the recorded one and `msb start`s the VM from
 its disk there. **What the guest had not yet written to the VM's disk is lost in such a crash** (a commit seconds
 old may be among it: the guest's kernel writes back after a few seconds); everything on the disk comes back. In a
 new namespace pids start again from 1, so a crashed VM's recorded pid can name a live process there, and msb then
@@ -542,7 +551,7 @@ are part of this backend's attack surface, as the VMM and virtiofs are. So are, 
 VMM's vsock and the host helpers behind it: pot's proxy and broker (python), socat and `nix daemon`, on the host
 outside the VM's limits, reachable by any guest process, guest root included, up to 256 connections per route
 (their caps: [Limits](#the-network-and-the-relays)). They run as the caller, outside msb's bubblewrap, as the
-container backend's do. `private-proxy` holds: a run's routes are its VMM's alone. Another VM reaches none of them: an
+container backend's do; their holder keeps the host's network and filesystem and bounds their lifetime only. `private-proxy` holds: a run's routes are its VMM's alone. Another VM reaches none of them: an
 offline VM has no vsock device, and a networked one's connections go to its own run's helpers
 (`tests/vm.rs`, `a_vm_cannot_reach_another_runs_proxy`).
 
@@ -624,16 +633,15 @@ can't commit in the VM until siblings come.
 - [backends/msb/src/](../../backends/msb/src/): `main.rs` (the verbs, `print_plan`, `create_args`, the run's steps,
   `recover`, `cleanup`, the host helpers' start and stop), `probe.rs` (`probe`, `GUARANTEES`), `plan.rs` (the gaps, the environment, `scion_key`),
   `config.rs` (the keys, the limits and their defaults), `confine.rs` (the bubblewrap around msb, the holder's),
-  `holder.rs` (the run's PID namespace: starting, joining and ending it), `guest.rs` (the guest's scripts),
+  `holder.rs` (the run's PID namespaces, the VM's and the helpers': starting, joining and ending them; the kernel's
+  guarantee for a PID namespace's end, cited), `guest.rs` (the guest's scripts),
   `capped.rs` (the caps and deadlines of the way back), `lifecycle.rs` (the VM's name, `collect.json`, when `after`
-  recovers, what cleanup may remove, the helpers' record and `in_session`, the after event)
+  recovers, what cleanup may remove, the helpers' teardown messages, the after event)
 - [backends/msb/src/vsock.rs](../../backends/msb/src/vsock.rs): the ports, the routes, `--vsock`, the guest ends;
   [backends/msb/src/guest.rs](../../backends/msb/src/guest.rs) `RELAYS`
 - [backends/common/src/policy.rs](../../backends/common/src/policy.rs): the strict policy-1 reader, shared with the
   container backend; [backends/common/src/helpers.rs](../../backends/common/src/helpers.rs): the host helpers' argv,
-  start and stop, `proxy_refusals`, shared with it;
-  [backends/common/src/sessions.rs](../../backends/common/src/sessions.rs): the helpers' record and the teardown
-  confirmed from it (`stop_recorded`)
+  start and stop, `proxy_refusals`, shared with it
 - [core/proxy.py](../../core/proxy.py), [core/broker.py](../../core/broker.py) (`--max-fetches`, `--max-status`),
   [core/shim.py](../../core/shim.py): the helpers and the shims, bwrap's and the container's
 - [core/msblook.py](../../core/msblook.py): the bundles' validation and staging through bwrap's `clone_after`;
@@ -648,9 +656,15 @@ can't commit in the VM until siblings come.
   recovered by `pot runs`; under `vmnet`, a repo kit's example.com reached through the proxy, `nix eval` through the
   relay, example.org refused on the exit line and in `pot runs ID --json`, `--discard` removing `msb/`
 - [backends/msb/tests/vm.rs](../../backends/msb/tests/vm.rs) (with `POT_TEST_MSB`): the network through the proxy
-  only, another run's proxy unreachable, the relays, a helper that does not start, a killed networked run recovered,
-  after pending and cleanup kept while the helpers' record can't be read, cleanup with live recorded helpers (one whose
-  worker left the folder, one no python), a flood of the nix relay, the guest's relays root's
+  only, another run's proxy unreachable, the relays, a helper that does not start, a killed networked run recovered
+  (its helpers gone with it), after pending and cleanup kept while the helpers' holder's record can't be read,
+  cleanup ending a live recorded holder (a proxy, a helper that is no python, a descendant that left its session and
+  was orphaned), the same orphan ended with `run`, `run` killed as its helpers start, a flood of the nix relay, the
+  guest's relays root's
+- Probes of the helpers' holder (2026-12-15, bubblewrap 0.12.0, Linux 6.6): uid 1000 inside, DNS and the network,
+  the host's tmux and workmux's `set-window-status`, `nix store info --store daemon`; ssh refusing a root-owned
+  `~/.ssh/config` unless given `-F`; a setsid'd, orphaned, SIGTERM-ignoring descendant gone once PID 1 was killed;
+  PID 1's pidfd unreadable while a namespace process's zombie waited for a stopped host parent
 - msb 0.8.5's `--vsock` read at its source and probed (2026-12-15, the network slice's findings): guest to host per
   connection, 256 at once per route, saved across `msb start`; a `setsid -f` root relay outliving its exec; a vsock
   connect from msb in pot's bubblewrap with the folder bound read-only

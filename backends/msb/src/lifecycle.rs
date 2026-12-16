@@ -179,56 +179,25 @@ pub const HELPER_FILES: &[&str] = &[
     pot_backend::helpers::NIX_SCRIPT,
 ];
 
-/// The record of the host helpers `run` started (`msb/helpers.json`, [`pot_backend::sessions`]): written before the
-/// first starts, again as each is spawned; removed only once a teardown confirmed every one of them, and every process
-/// of its session, gone.
-pub const HELPERS_RECORD: &str = "helpers.json";
+/// The record of the helpers' holder `run` started (`msb/helpers-holder`, [`crate::holder::Helpers`]; the line
+/// `msb/holder` holds): written before any helper starts; removed only once a teardown confirmed the holder, and every
+/// process in its PID namespace, gone.
+pub const HELPERS_RECORD: &str = "helpers-holder";
 
-/// ARGV started as the leader of a session of its own: util-linux's `setsid`, beside the config's SETPRIV (nix/root.nix
-/// takes both from util-linux's `bin/`), which execs ARGV in place, so the pid `run` spawned is the leader's.
-pub fn in_session(setpriv: &str, argv: &[String]) -> Vec<String> {
-    let setsid = std::path::Path::new(setpriv).with_file_name("setsid");
-    std::iter::once(setsid.to_string_lossy().into_owned())
-        .chain(argv.iter().cloned())
-        .collect()
+/// `after`'s line when the helpers' teardown T is not confirmed (its error): it stays pending (75), and no recovery
+/// runs, so no recovered VM reaches a helper that survived. None: confirmed gone.
+pub fn helpers_left(t: &Result<(), String>) -> Option<String> {
+    t.as_ref().err().map(|e| {
+        format!("the run's helpers may still run ({e}): recovery waits until they are confirmed gone")
+    })
 }
 
-/// `after`'s line when the helpers' teardown is not confirmed (T): it stays pending (75), and no recovery runs, so no
-/// recovered VM reaches a helper that survived. None: confirmed gone.
-pub fn helpers_left(t: &pot_backend::sessions::Teardown) -> Option<String> {
-    use pot_backend::sessions::Teardown;
-    match t {
-        Teardown::Done => None,
-        Teardown::Left(p) => Some(format!(
-            "a helper of the run's still runs (pid {}): recovery waits until it is gone",
-            pids(p)
-        )),
-        Teardown::Unknown(e) => Some(format!(
-            "whether the run's helpers are gone can't be told ({e}): recovery waits until it can"
-        )),
-    }
-}
-
-/// `cleanup`'s line when the helpers' teardown is not confirmed (T): the sockets' folder VS is kept, and cleanup
-/// exits 1. None: confirmed gone.
-pub fn helpers_kept(t: &pot_backend::sessions::Teardown, vs: &std::path::Path) -> Option<String> {
-    use pot_backend::sessions::Teardown;
-    match t {
-        Teardown::Done => None,
-        Teardown::Left(p) => Some(format!(
-            "kept {}: a helper of the run's still runs (pid {})",
-            vs.display(),
-            pids(p)
-        )),
-        Teardown::Unknown(e) => Some(format!(
-            "kept {}: whether the run's helpers are gone can't be told ({e})",
-            vs.display()
-        )),
-    }
-}
-
-fn pids(p: &[i32]) -> String {
-    p.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+/// `cleanup`'s line when the helpers' teardown T is not confirmed: the sockets' folder VS is kept, and cleanup exits
+/// 1. None: confirmed gone.
+pub fn helpers_kept(t: &Result<(), String>, vs: &std::path::Path) -> Option<String> {
+    t.as_ref()
+        .err()
+        .map(|e| format!("kept {}: the run's helpers may still run ({e})", vs.display()))
 }
 
 /// What `cleanup` removes of `msb/` beside the VM's disk and the bundles, in order: `create.argv` always; the holder's
@@ -481,51 +450,36 @@ mod tests {
         assert!(HELPER_FILES.contains(&"nix-relay"));
     }
 
-    /// msb network review 1, finding 3: the helpers' teardown as `after` and `cleanup` take it. Confirmed gone: on.
-    /// Still running, or not told: `after` stays pending (its line says why, no recovery runs) and `cleanup` keeps
-    /// the folder, naming the pids or why it can't tell.
+    /// msb network review 1, finding 3, and review 2: the helpers' teardown as `after` and `cleanup` take it.
+    /// Confirmed gone: on. Not confirmed: `after` stays pending (its line says why, no recovery runs) and `cleanup`
+    /// keeps the folder, saying why.
     #[test]
     fn a_helper_not_confirmed_gone_keeps_after_pending_and_cleanup_nonzero() {
-        use pot_backend::sessions::Teardown;
         let vs = std::path::Path::new("/r/msb/vsock");
-        assert_eq!(helpers_left(&Teardown::Done), None);
-        assert_eq!(helpers_kept(&Teardown::Done, vs), None);
-        assert_eq!(
-            helpers_left(&Teardown::Left(vec![12, 13])).as_deref(),
-            Some("a helper of the run's still runs (pid 12 13): recovery waits until it is gone")
+        assert_eq!(helpers_left(&Ok(())), None);
+        assert_eq!(helpers_kept(&Ok(()), vs), None);
+        let left = Err(
+            "the helpers' holder: the holder (pid 12) still runs 10 s after SIGKILL; run cleanup again \
+                        once it has exited"
+                .to_string(),
         );
         assert_eq!(
-            helpers_kept(&Teardown::Left(vec![12, 13]), vs).as_deref(),
-            Some("kept /r/msb/vsock: a helper of the run's still runs (pid 12 13)")
-        );
-        let unknown = Teardown::Unknown("/proc/7/stat: Permission denied".into());
-        assert_eq!(
-            helpers_left(&unknown).as_deref(),
+            helpers_left(&left).as_deref(),
             Some(
-                "whether the run's helpers are gone can't be told (/proc/7/stat: Permission denied): recovery waits \
-                 until it can"
+                "the run's helpers may still run (the helpers' holder: the holder (pid 12) still runs 10 s after \
+                 SIGKILL; run cleanup again once it has exited): recovery waits until they are confirmed gone"
             )
         );
         assert_eq!(
-            helpers_kept(&unknown, vs).as_deref(),
+            helpers_kept(&left, vs).as_deref(),
             Some(
-                "kept /r/msb/vsock: whether the run's helpers are gone can't be told (/proc/7/stat: Permission denied)"
+                "kept /r/msb/vsock: the run's helpers may still run (the helpers' holder: the holder (pid 12) still \
+                 runs 10 s after SIGKILL; run cleanup again once it has exited)"
             )
         );
         // the record is never what cleanup's removals take: only a confirmed teardown removes it
         assert!(!cleanup_removals(true, true, true).contains(&HELPERS_RECORD));
         assert!(!HELPER_FILES.contains(&HELPERS_RECORD));
-    }
-
-    /// Each helper starts as the leader of a session of its own: util-linux's setsid (beside the config's setpriv)
-    /// before its argv.
-    #[test]
-    fn each_helper_starts_in_a_session_of_its_own() {
-        let argv: Vec<String> = ["/py", "-I", "proxy.py"].map(String::from).to_vec();
-        assert_eq!(
-            in_session("/nix/store/u-util-linux-bin/bin/setpriv", &argv),
-            ["/nix/store/u-util-linux-bin/bin/setsid", "/py", "-I", "proxy.py"]
-        );
     }
 
     #[test]

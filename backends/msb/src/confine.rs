@@ -234,6 +234,64 @@ impl Confine {
         s(&mut v, &["--", sleep, &secs.to_string()]);
         v
     }
+
+    /// The run's helpers' holder (msb network review 2, findings 2-5): PID 1 of a PID namespace of its own, in a user
+    /// namespace of its own, with the host's network, IPC, UTS and filesystem (`--dev-bind / /`, and a `/proc` of the
+    /// namespace's), and under it `sleep SECS`. pot's proxy, broker and nix relay start in it ([`Confine::in_helpers`]),
+    /// so when PID 1 dies the kernel ends every process they started, in whatever session, orphans included (they are
+    /// reparented to PID 1). The caller is uid and gid 1000 there as on the host; any other id (root's files) shows as
+    /// `nobody`, so ssh needs its config named (`-F`).
+    ///
+    /// `--die-with-parent`, unlike the VM's holder: a killed `run` takes the helpers with it at once (each of bubblewrap's
+    /// processes gets SIGKILL when its parent dies), since they serve nothing once `run` is gone and `after`'s recovery
+    /// starts none. `after` and `cleanup` still end the recorded holder and confirm it gone.
+    pub fn helpers_holder_argv(&self, sleep: &str, secs: u64) -> Vec<String> {
+        [
+            &self.bwrap,
+            "--unshare-user",
+            "--unshare-pid",
+            "--dev-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--die-with-parent",
+            "--",
+            sleep,
+        ]
+        .iter()
+        .map(|x| (*x).to_string())
+        .chain(std::iter::once(secs.to_string()))
+        .collect()
+    }
+
+    /// ARGV, a host helper, started in the helpers' holder NS (its user and PID namespaces; [`Ns::user2`] unused) with
+    /// the same view of the host, in CWD, in a session of its own (no terminal's signal reaches it). Bubblewrap's host
+    /// process stays its parent; ARGV and everything it starts is in the holder's PID namespace. No
+    /// `--die-with-parent`: the helper ends with the holder, whatever happens to that host process.
+    pub fn in_helpers(&self, ns: Ns, cwd: &Path, argv: &[String]) -> Vec<String> {
+        let cwd = cwd.to_string_lossy();
+        [
+            self.bwrap.as_str(),
+            "--userns",
+            &ns.user.to_string(),
+            "--pidns",
+            &ns.pid.to_string(),
+            "--dev-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--chdir",
+            &cwd,
+            "--new-session",
+            "--",
+        ]
+        .iter()
+        .map(|x| (*x).to_string())
+        .chain(argv.iter().cloned())
+        .collect()
+    }
 }
 
 /// A store path's top (`/nix/store/NAME`), the only thing the guest's store shares.
@@ -389,6 +447,49 @@ mod tests {
             "{j}"
         );
         assert!(!inner.contains("/nix/store /nix/store"), "{j}");
+    }
+
+    /// msb network review 2: the helpers' holder keeps the host's network, IPC and filesystem (no `--unshare-net`, no
+    /// tmpfs or store-only root), with user and PID namespaces of its own, and dies with `run`; a helper joins its two
+    /// namespaces, in its folder and a session of its own, and outlives its bubblewrap's host process.
+    #[test]
+    fn the_helpers_holder_keeps_the_hosts_network() {
+        let j = c()
+            .helpers_holder_argv("/nix/store/c-coreutils/bin/sleep", 48_600)
+            .join(" ");
+        assert_eq!(
+            j,
+            "/b/bwrap --unshare-user --unshare-pid --dev-bind / / --proc /proc --die-with-parent -- \
+             /nix/store/c-coreutils/bin/sleep 48600"
+        );
+        let ns = Ns {
+            user: 3,
+            user2: 4,
+            pid: 5,
+        };
+        let a = c().in_helpers(
+            ns,
+            Path::new("/r/msb/vsock"),
+            &["/py".into(), "-I".into(), "proxy.py".into()],
+        );
+        assert_eq!(
+            a.join(" "),
+            "/b/bwrap --userns 3 --pidns 5 --dev-bind / / --proc /proc --chdir /r/msb/vsock --new-session -- \
+             /py -I proxy.py"
+        );
+        for j in [j, a.join(" ")] {
+            for no in [
+                "--unshare-net",
+                "--unshare-ipc",
+                "--tmpfs",
+                "--clearenv",
+                "--userns2",
+                "--disable-userns",
+            ] {
+                assert!(!j.contains(no), "{no}: {j}");
+            }
+        }
+        assert!(!a.contains(&"--die-with-parent".to_string()));
     }
 
     #[test]

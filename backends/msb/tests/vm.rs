@@ -1618,49 +1618,159 @@ fn left_in_vsock(run: &Path) -> Vec<String> {
     )
 }
 
-/// A process's start time (`/proc/PID/stat`'s field 22) and session (field 6).
-fn stat_of(pid: u32) -> Option<(u64, i32)> {
-    let t = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let f: Vec<&str> = t[t.rfind(')')? + 1..].split_whitespace().collect();
-    Some((f.get(19)?.parse().ok()?, f.get(3)?.parse().ok()?))
+/// RUN's helpers' holder as its record names it (`msb/helpers-holder`, pot-msb's holder line: `PID1 SLEEP USER USER
+/// PIDNS`): PID 1's host pid and the PID namespace's inode.
+fn helpers_holder(run: &Path) -> Option<(i32, u64)> {
+    let t = fs::read_to_string(run.join("msb/helpers-holder")).ok()?;
+    let f: Vec<&str> = t.split_whitespace().collect();
+    Some((f.first()?.parse().ok()?, f.get(4)?.parse().ok()?))
 }
 
-/// The live processes of the session SID (a zombie has exited).
-fn in_session(sid: u32) -> Vec<u32> {
+fn ino(path: &str) -> Option<u64> {
+    Some(std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).ok()?))
+}
+
+/// The processes in the PID namespace PIDNS (its inode), each `PID CMDLINE` (a zombie's is empty).
+fn in_ns(pidns: u64) -> Vec<String> {
     fs::read_dir("/proc")
         .unwrap()
         .flatten()
         .filter_map(|e| {
-            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-            let t = fs::read_to_string(e.path().join("stat")).ok()?;
-            let f: Vec<&str> = t[t.rfind(')')? + 1..].split_whitespace().collect();
-            (f.first() != Some(&"Z") && f.get(3)? == &sid.to_string()).then_some(pid)
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            (ino(&format!("/proc/{pid}/ns/pid")) == Some(pidns)).then(|| {
+                let c = fs::read(e.path().join("cmdline")).unwrap_or_default();
+                format!("{pid} {}", String::from_utf8_lossy(&c).replace('\0', " "))
+            })
         })
         .collect()
 }
 
-/// RUN's helpers' record (`msb/helpers.json`, version 1, as pot-msb writes it: `pot_backend::sessions`) with each of
-/// PIDS added, so a helper this test started counts as the run's.
-fn record_helpers(run: &Path, pids: &[u32]) {
-    let path = run.join("msb/helpers.json");
-    let mut rec: serde_json::Value = fs::read_to_string(&path).map_or_else(
-        |_| {
-            serde_json::json!({
-                "version": 1,
-                "boot": fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
-                "helpers": [],
+fn children(pid: u32) -> Vec<u32> {
+    fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+/// A helpers' holder as pot-msb starts one (its `Confine::helpers_holder_argv`), recorded in RUN as pot-msb records
+/// it, its sleep the config's coreutils'. Returns its bubblewrap, PID 1's host pid and the PID namespace's inode.
+fn hold_helpers(s: &Setup, run: &Path) -> (Child, i32, u64) {
+    let sleep = Path::new(&cfg(s, "env")).with_file_name("sleep");
+    let child = Command::new(cfg(s, "bwrap"))
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--dev-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+        ])
+        .args(["--die-with-parent", "--"])
+        .arg(&sleep)
+        .arg("120")
+        .env_clear()
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let real = fs::canonicalize(&sleep).unwrap();
+    let mut found = None;
+    wait_until("the test's helpers' holder", Duration::from_secs(10), || {
+        let Some(pid1) = children(child.id()).first().copied() else {
+            return false;
+        };
+        let Some(sl) = children(pid1).first().copied() else {
+            return false;
+        };
+        if fs::read_link(format!("/proc/{sl}/exe")).ok() != Some(real.clone()) {
+            return false;
+        }
+        found = Some((pid1, sl));
+        true
+    });
+    let (pid1, sl) = found.unwrap();
+    let user = ino(&format!("/proc/{pid1}/ns/user")).unwrap();
+    let pidns = ino(&format!("/proc/{pid1}/ns/pid")).unwrap();
+    let record = run.join("msb/helpers-holder");
+    let _ = fs::remove_file(&record);
+    fs::write(&record, format!("{pid1} {sl} {user} {user} {pidns}\n")).unwrap();
+    (child, i32::try_from(pid1).unwrap(), pidns)
+}
+
+/// ARGV started in RUN's helpers' holder, in CWD, as pot-msb starts a helper (its `Confine::in_helpers`): bubblewrap
+/// joining the holder's user and PID namespaces (opened by a shell, which bubblewrap execs in place).
+fn join_helpers(s: &Setup, run: &Path, cwd: &Path, argv: &[String]) -> Child {
+    let (pid1, _) = helpers_holder(run).expect("a helpers' holder recorded");
+    Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"p=$1; shift; exec 3<"/proc/$p/ns/user" 4<"/proc/$p/ns/pid"; exec "$@""#,
+            "sh",
+            &pid1.to_string(),
+            &cfg(s, "bwrap"),
+            "--userns",
+            "3",
+            "--pidns",
+            "4",
+            "--dev-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--chdir",
+        ])
+        .arg(cwd)
+        .args(["--new-session", "--"])
+        .args(argv)
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// A helper's descendant that escapes: a shell, ignoring SIGTERM, that starts `sleep SECS` in a session of its own
+/// (setsid -f: it forks, so the sleep is orphaned at once and reparented to the holder's PID 1), from `/`, then exits
+/// (or, with STAY, sleeps on itself).
+fn escapee(s: &Setup, secs: u32, stay: bool) -> Vec<String> {
+    let sleep = Path::new(&cfg(s, "env")).with_file_name("sleep");
+    let then = if stay {
+        format!("exec {} 120", sleep.display())
+    } else {
+        "exit 0".into()
+    };
+    vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!(
+            "trap '' TERM; cd / && {} -f {} {secs} </dev/null >/dev/null 2>&1; {then}",
+            setsid(s).display(),
+            sleep.display()
+        ),
+    ]
+}
+
+/// The pid of the escaped `sleep SECS` in PIDNS, once its shell has orphaned it: its parent is the holder's PID 1
+/// (PID1) and it leads a session of its own.
+fn orphan(pidns: u64, pid1: i32, secs: u32) -> i32 {
+    let want = format!(" {secs} ");
+    let mut got = None;
+    wait_until("the escaped, orphaned sleep", Duration::from_secs(10), || {
+        got = in_ns(pidns).iter().find_map(|l| {
+            let (pid, cmd) = l.split_once(' ')?;
+            (cmd.contains("sleep") && format!("{cmd} ").contains(&want)).then(|| pid.parse::<i32>().ok())?
+        });
+        got.is_some_and(|p| {
+            fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|t| {
+                let f: Vec<&str> = t[t.rfind(')').unwrap() + 1..].split_whitespace().collect();
+                f.get(1) == Some(&pid1.to_string().as_str()) && f.get(3) == Some(&p.to_string().as_str())
             })
-        },
-        |t| serde_json::from_str(&t).unwrap(),
-    );
-    for pid in pids {
-        let (start, _) = stat_of(*pid).unwrap();
-        rec["helpers"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({ "pid": pid, "start": start }));
-    }
-    fs::write(&path, format!("{rec}\n")).unwrap();
+        })
+    });
+    got.unwrap()
 }
 
 /// util-linux's setsid, beside the config's setpriv: how pot-msb starts each helper.
@@ -2004,13 +2114,13 @@ o=$(nix build --no-link --print-out-paths --impure --expr 'derivation {{ name = 
     assert!(!w.run.join("msb/vsock").exists());
 }
 
-/// `after` recovers a killed networked run (design §9 (5)): `run` killed with SIGKILL while the command sleeps, its
-/// helpers end by themselves (the proxy orphaned, the nix relay by setpriv's --pdeathsig). A nix relay left over all
-/// the same (one this test starts again from the plan's argv, in a session of its own as `run` starts it, so its
-/// parent lives on, and adds to the run's record), with a daemon for a held connection, is stopped by `after` first,
-/// daemon and all. While whether it is gone can't be told (a record this pot can't read, a later pot's), `after`
-/// stays pending (75, saying why) and recovers nothing (msb network review 1, finding 3). Then `after` starts no
-/// helper, collects the commit, and cleanup exits 0 with the socket folder and the record gone.
+/// `after` recovers a killed networked run (design §9 (5)): `run` killed with SIGKILL while the command sleeps takes
+/// its helpers' holder with it (`--die-with-parent`), and every helper in it, at once; its record stays. A nix relay
+/// left over all the same (one this test starts again from the plan's argv, in a helpers' holder this test starts and
+/// records as pot-msb does), with a daemon for a held connection, is ended by `after` first, daemon and all. While
+/// whether it is gone can't be told (a record that is no holder's), `after` stays pending (75, saying why) and
+/// recovers nothing (msb network review 1, finding 3; review 2). Then `after` starts no helper, collects the commit,
+/// and cleanup exits 0 with the socket folder and the record gone.
 #[test]
 #[allow(clippy::too_many_lines)] // the kill, the planted relay, after pending, then after and cleanup
 fn after_recovers_a_killed_networked_run() {
@@ -2033,18 +2143,24 @@ fn after_recovers_a_killed_networked_run() {
         .spawn()
         .unwrap();
     wait_line(&mut child, "committed");
-    let helpers = in_vsock(&w.run);
+    let (pid1, pidns) = helpers_holder(&w.run).expect("run recorded its helpers' holder");
+    let inside = in_ns(pidns);
     assert!(
-        helpers.iter().any(|l| l.contains("proxy")) && helpers.iter().any(|l| l.contains("nix-relay")),
-        "the proxy and the nix relay run: {helpers:?}"
+        inside.iter().any(|l| l.contains("proxy")) && inside.iter().any(|l| l.contains("nix-relay")),
+        "the proxy and the nix relay run in the helpers' holder: {inside:?}"
     );
     signal(&child, "-KILL");
     let _ = child.wait();
-    wait_until("the helpers stop by themselves", Duration::from_secs(10), || {
-        in_vsock(&w.run).is_empty()
+    wait_until("the helpers end with run", Duration::from_secs(10), || {
+        in_ns(pidns).is_empty() && in_vsock(&w.run).is_empty()
     });
+    assert!(
+        !Path::new(&format!("/proc/{pid1}")).exists() || ino(&format!("/proc/{pid1}/ns/pid")) != Some(pidns)
+    );
     assert!(!machines(&w.name).is_empty(), "the VM went with pot-msb");
-    // a leftover nix relay: the plan's own argv, in the socket folder, its script where run wrote it
+    let record = w.run.join("msb/helpers-holder");
+    assert!(record.is_file(), "the killed run's record went");
+    // a leftover nix relay: the plan's own argv, in the socket folder, its script where run wrote it, in a holder
     let plan: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(w.run.join("msb/plan.json")).unwrap()).unwrap();
     let argv: Vec<String> = serde_json::from_value(plan["helpers"]["nix_relay"].clone()).unwrap();
@@ -2061,15 +2177,8 @@ fn after_recovers_a_killed_networked_run() {
         )
         .unwrap();
     }
-    let mut relay = Command::new(setsid(s))
-        .args(&argv)
-        .current_dir(&vs)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let (mut holder, _, pidns) = hold_helpers(s, &w.run);
+    let mut relay = join_helpers(s, &w.run, &vs, &argv);
     wait_until("the planted relay's socket", Duration::from_secs(5), || {
         std::os::unix::net::UnixStream::connect(vs.join("nix.sock")).is_ok()
     });
@@ -2079,18 +2188,15 @@ fn after_recovers_a_killed_networked_run() {
         Duration::from_secs(10),
         || daemons(&w.run) > 0,
     );
-    // the killed run's record holds the helpers it started (gone now); the planted relay is added
-    let record = w.run.join("msb/helpers.json");
-    assert!(record.is_file(), "run recorded no helper");
-    record_helpers(&w.run, &[relay.id()]);
     let theirs = fs::read_to_string(&record).unwrap();
-    fs::write(&record, theirs.replace("\"version\":1", "\"version\":2")).unwrap();
+    fs::write(&record, "a later pot's\n").unwrap();
     let o = w.output("after");
     assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
     assert!(o.stdout.is_empty(), "{}", lines(&o));
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("whether the run's helpers are gone can't be told")
-            && String::from_utf8_lossy(&o.stderr).contains("version 2"),
+        String::from_utf8_lossy(&o.stderr).contains("the run's helpers may still run")
+            && String::from_utf8_lossy(&o.stderr)
+                .contains("is not a holder's record: if no helper of the run's runs, remove it"),
         "{}",
         lines(&o)
     );
@@ -2103,16 +2209,19 @@ fn after_recovers_a_killed_networked_run() {
     let ev = w.after();
     assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
     assert_eq!(w.collect()["vm"], "collected");
+    // after returned once the holder's PID 1 exited: everything in its namespace was gone by then
+    assert_eq!(in_ns(pidns), Vec::<String>::new(), "after left the relay");
+    assert_eq!(daemons(&w.run), 0, "after left a nix daemon");
+    assert!(!record.exists());
     let start = Instant::now();
-    while relay.try_wait().unwrap().is_none() {
+    while relay.try_wait().unwrap().is_none() || holder.try_wait().unwrap().is_none() {
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "after left the nix relay running"
+            "a bubblewrap outlived its helper"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(held);
-    assert_eq!(daemons(&w.run), 0, "after left a nix daemon");
     assert_eq!(
         in_vsock(&w.run),
         Vec::<String>::new(),
@@ -2123,6 +2232,103 @@ fn after_recovers_a_killed_networked_run() {
     assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
     assert!(!w.run.join("msb/home").exists() && !w.run.join("msb/vsock").exists());
     assert!(!record.exists());
+}
+
+/// msb network review 2, findings 2 and 4: a helper's descendant that left its session and was orphaned (a shell
+/// joined to the run's helpers' holder, as a broker's worker would be, ignoring SIGTERM, `setsid -f` from `/`) ends
+/// with the run's helpers when `run` ends: the holder's PID 1 takes it, wherever it went. cleanup then exits 0.
+#[test]
+fn a_helpers_orphaned_descendant_ends_with_them() {
+    let Some(s) = setup() else { return };
+    let w = World::new(
+        s,
+        "orphan",
+        "echo started && sleep 8 && echo done",
+        &Opts {
+            net: vec!["example.com:443".into()],
+            ..Opts::default()
+        },
+    );
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "started");
+    let (pid1, pidns) = helpers_holder(&w.run).expect("run recorded its helpers' holder");
+    let mut planter = join_helpers(s, &w.run, &w.run.join("msb/vsock"), &escapee(s, 131, false));
+    let o = orphan(pidns, pid1, 131);
+    let _ = planter.wait();
+    assert!(Path::new(&format!("/proc/{o}")).exists());
+    let code = wait(&mut child, Duration::from_secs(120));
+    assert_eq!(code, 0);
+    assert!(
+        !Path::new(&format!("/proc/{o}")).exists(),
+        "the orphan outlived run"
+    );
+    assert_eq!(in_ns(pidns), Vec::<String>::new());
+    assert!(!w.run.join("msb/helpers-holder").exists());
+    let out = w.output("cleanup");
+    assert_eq!(out.status.code(), Some(0), "{}", lines(&out));
+    assert!(!Path::new(&format!("/proc/{o}")).exists());
+    w.gone(s);
+}
+
+/// msb network review 2, finding 2: `run` killed with SIGKILL the moment its helpers' holder is recorded, before or
+/// while its helpers start, leaves no helper (the holder dies with it, and every helper started in it); `after` then
+/// confirms the recorded holder gone and removes its record, and cleanup exits 0. No test hook: the record is watched
+/// for, and `run` killed as soon as it is there.
+#[test]
+fn a_run_killed_as_its_helpers_start_leaves_none() {
+    let Some(s) = setup() else { return };
+    let w = World::new(
+        s,
+        "killstart",
+        "echo ran",
+        &Opts {
+            net: vec!["example.com:443".into()],
+            caps: vec!["nix"],
+            ..Opts::default()
+        },
+    );
+    let record = w.run.join("msb/helpers-holder");
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !record.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "run ended before its helpers started"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "no helpers' holder recorded"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    signal(&child, "-KILL");
+    let _ = child.wait();
+    let mut got = None;
+    wait_until("the record's text", Duration::from_secs(5), || {
+        got = helpers_holder(&w.run);
+        got.is_some()
+    });
+    let (_, pidns) = got.unwrap();
+    wait_until("no helper left", Duration::from_secs(10), || {
+        in_ns(pidns).is_empty() && in_vsock(&w.run).is_empty()
+    });
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(0), "{ev}");
+    assert!(!record.exists(), "after kept the record of a holder that is gone");
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    assert_eq!(in_ns(pidns), Vec::<String>::new());
+    w.gone(s);
 }
 
 /// A flood of the nix relay (design §9 (6)): 60 connections at once from the guest to /run/pot/nix.sock, each held
@@ -2240,12 +2446,12 @@ fn a_helper_that_does_not_start_leaves_no_vm() {
     w.gone(s);
 }
 
-/// cleanup and live helpers, from the run's record (msb network review 1, finding 3): two this test starts as `run`
-/// does (a session of its own each) and records: the run's proxy (from the plan's argv, so not orphaned), and a
-/// helper that is no python at all, ignores SIGTERM, and whose worker left the folder (`cd /`). While the record is
-/// one this pot can't read (a later pot's), nothing is stopped or removed: exit 1, naming why, the folder, its socket
-/// and the record kept. With the record readable, cleanup stops both, worker and all (SIGKILL for what ignores
-/// SIGTERM), and exits 0; the folder and the record go; proxy.log and denials stay.
+/// cleanup and live helpers, from their holder's record (msb network review 1, finding 3; review 2, findings 3 and
+/// 4): a helpers' holder this test starts and records as pot-msb does, and in it the run's proxy (from the plan's
+/// argv) and a helper that is no python at all, ignores SIGTERM, and whose descendant left its session and the folder
+/// and was orphaned. While the record is no holder's (a later pot's), nothing is ended or removed: exit 1, naming why,
+/// the folder, its socket and the record kept. With the record readable, cleanup ends the holder and everything in it
+/// and exits 0; the folder and the record go; proxy.log and denials stay.
 #[test]
 fn cleanup_stops_the_helpers_and_keeps_their_folder_while_one_runs() {
     let Some(s) = setup() else { return };
@@ -2262,70 +2468,53 @@ fn cleanup_stops_the_helpers_and_keeps_their_folder_while_one_runs() {
     let plan: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(w.run.join("msb/plan.json")).unwrap()).unwrap();
     let argv: Vec<String> = serde_json::from_value(plan["helpers"]["proxy"].clone()).unwrap();
-    let mut proxy = Command::new(setsid(s))
-        .args(&argv)
-        .current_dir(&vs)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let (mut holder, pid1, pidns) = hold_helpers(s, &w.run);
+    let mut proxy = join_helpers(s, &w.run, &vs, &argv);
     wait_until("the proxy's socket", Duration::from_secs(5), || {
         vs.join("proxy.sock").exists()
     });
     fs::write(w.run.join("proxy.log"), "").unwrap();
     fs::write(w.run.join("denials"), "").unwrap();
-    let sleep = Path::new(&cfg(s, "env")).with_file_name("sleep");
-    let mut other = Command::new(setsid(s))
-        .args([
-            "/bin/sh",
-            "-c",
-            &format!("trap '' TERM; cd / && {{ {} 120 & }}; wait", sleep.display()),
-        ])
-        .current_dir(&vs)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let sid = other.id();
-    wait_until("the other helper's worker", Duration::from_secs(5), || {
-        in_session(sid).len() == 2
-    });
-    record_helpers(&w.run, &[proxy.id(), other.id()]);
-    let record = w.run.join("msb/helpers.json");
+    let mut other = join_helpers(s, &w.run, &vs, &escapee(s, 121, true));
+    let o = orphan(pidns, pid1, 121);
+    let record = w.run.join("msb/helpers-holder");
     let ours = fs::read_to_string(&record).unwrap();
-    fs::write(&record, ours.replace("\"version\":1", "\"version\":2")).unwrap();
-    let o = w.output("cleanup");
-    assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
+    fs::write(&record, "a later pot's\n").unwrap();
+    let out = w.output("cleanup");
+    assert_eq!(out.status.code(), Some(1), "{}", lines(&out));
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains(&format!(
-            "kept {}: whether the run's helpers are gone can't be told",
-            vs.display()
-        )),
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("kept {}: the run's helpers may still run", vs.display())),
         "{}",
-        lines(&o)
+        lines(&out)
     );
-    assert!(proxy.try_wait().unwrap().is_none() && in_session(sid).len() == 2);
+    assert!(proxy.try_wait().unwrap().is_none() && other.try_wait().unwrap().is_none());
+    assert!(Path::new(&format!("/proc/{o}")).exists());
     assert!(vs.join("proxy.sock").exists() && record.is_file());
     fs::write(&record, ours).unwrap();
-    let o = w.output("cleanup");
-    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let out = w.output("cleanup");
+    assert_eq!(out.status.code(), Some(0), "{}", lines(&out));
+    // cleanup returned once the holder's PID 1 exited: everything in its namespace was gone by then
+    assert_eq!(
+        in_ns(pidns),
+        Vec::<String>::new(),
+        "cleanup left a helper running"
+    );
+    assert!(
+        !Path::new(&format!("/proc/{o}")).exists(),
+        "cleanup left the orphan"
+    );
     let start = Instant::now();
-    while proxy.try_wait().unwrap().is_none() || other.try_wait().unwrap().is_none() {
+    while proxy.try_wait().unwrap().is_none()
+        || other.try_wait().unwrap().is_none()
+        || holder.try_wait().unwrap().is_none()
+    {
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "cleanup left a helper running"
+            "a bubblewrap outlived its helper"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(
-        in_session(sid),
-        Vec::<u32>::new(),
-        "cleanup left the worker running"
-    );
     assert!(!vs.exists() && !record.exists());
     assert!(w.run.join("proxy.log").is_file() && w.run.join("denials").is_file());
 }
