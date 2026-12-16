@@ -4076,10 +4076,54 @@ def no_such_path(x):
     return f"{x}: no such path here (pot why PATH answers paths{host})"
 
 
-def reach_of(policy, target):
+def fetch_answer(policy, target, home):
+    """Whether the broker would run a fetch from the ssh URL TARGET (git.fetch), decided as it decides
+    (compose.fetch_select over what `ssh -G` resolves through HOME's ssh config, msb network review 2, finding 8):
+    (reached, N), N the bindings that allow it with different keys (0 unless that refused it). Without host ssh here,
+    or a config it can't read, TARGET as written with ssh's own defaults (the local name, port 22)."""
+    import shutil
+    sent = C.ssh_remote(target)
+    if not sent:
+        return False, 0
+    user, host, port, path = sent
+    bindings = [{"remotes": b.get("remotes") or [], "key": (b.get("key") or {}).get("file")}
+                for b in policy.get("bindings") or [] if b.get("capability") == "git.fetch"]
+    if not any(C.fetch_could_allow(p, host) for b in bindings for p in b["remotes"]):
+        return False, 0
+    ssh, conf = shutil.which("ssh"), C.ssh_user_config(home)
+    try:
+        if not ssh:
+            raise ValueError("no ssh")
+        g = C.ssh_resolve(ssh, conf, f"{user}@{host}" if user else host, port)
+        eff = C.ssh_settings(g)
+        alone = eff if not user and not port else C.ssh_settings(C.ssh_resolve(ssh, conf, host))
+    except (ValueError, OSError):
+        try:
+            me = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            me = os.environ.get("USER", "")
+        eff = {"user": user or me, "hostname": host, "port": port or "22"}
+        alone = {"user": me, "hostname": host, "port": "22"}
+    allow, keys = C.fetch_select(bindings, C.fetch_request(host, path, eff, alone))
+    return len(keys) == 1, len(allow) if len(keys) > 1 else 0
+
+
+def fetch_text(policy, target, reach, home):
+    """pot why's answer for a git URL (text and --json's text), from fetch_answer."""
+    reached, n = fetch_answer(policy, target, home)
+    if reached:
+        return f"{reach} is a bound git.fetch remote: a fetch goes through the ssh broker"
+    if n:
+        return (f"pot ({policy['context']}): {reach} matches {n} git.fetch bindings with different keys, so a fetch "
+                "from it is refused (its account would be a guess): narrow their remotes")
+    return f"pot ({policy['context']}): {reach} is not a bound git.fetch remote, so a fetch from it is refused"
+
+
+def reach_of(policy, target, home=None):
     """What TARGET reaches (contract run-env/1, pot why --json): a host, host:port or git URL, as
     (kind, reach, reached); None for anything else. https/http: the network reach of the run;
-    ssh (and scp-style user@host:path): a git.fetch binding whose remote covers it; file: a path."""
+    ssh (and scp-style user@host:path): a git.fetch binding whose remote allows it, as the broker decides
+    (fetch_answer, through HOME's ssh config); file: a path."""
     import fnmatch
     t = target
 
@@ -4109,15 +4153,13 @@ def reach_of(policy, target):
         if hp is None:
             return None
         return "network", f"{hp[0]}:{hp[1]}", net(*hp)
-    if m or re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^/].*", t):
+    if m or re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+:(?![0-9]*$)[^/].*", t):
         key = C.normalise_origin(t)
         if not key:
             return None
-        # reached as the broker allows it (C.fetch_allows: the user, host, port and path git would send), never by
+        # reached as the broker allows it (fetch_answer: what ssh would reach, and the path git would send), never by
         # the folded key, which drops the user (msb network review 1, finding 1)
-        remotes = [r for b in policy.get("bindings") or [] if b.get("capability") == "git.fetch" for r in b.get("remotes") or []]
-        sent = C.ssh_remote(t)
-        return "git.fetch", key, bool(sent) and any(C.fetch_allows(r, *sent) for r in remotes)
+        return "git.fetch", key, fetch_answer(policy, t, home)[0]
     if "/" not in t and ("." in t or ":" in t):
         hp = hostport(t, 443)
         if hp is None:
@@ -4132,7 +4174,7 @@ def why_json(policy, target, text, home, facts=None):
     kind = classify(target, (facts or {}).get("commands") or {})
     r = None
     if kind in ("url", "host"):
-        r = reach_of(policy, target)
+        r = reach_of(policy, target, home)
     elif kind == "path":
         p = os.path.realpath(C.expand(target, home)) if target.startswith(("~", "/")) else os.path.realpath(target)
         r = ("file", p, None)
@@ -4151,8 +4193,7 @@ def why_json(policy, target, text, home, facts=None):
         reach = target
         msg = text(target)
     elif kind == "git.fetch":
-        msg = (f"{reach} is a bound git.fetch remote: a fetch goes through the ssh broker" if reached else
-               f"pot ({policy['context']}): {reach} is not a bound git.fetch remote, so a fetch from it is refused")
+        msg = fetch_text(policy, target, reach, home)
     else:
         msg = text(reach)
     print(json.dumps({"version": 1, "target": target, "kind": kind, "reach": reach, "reached": reached,
@@ -4194,12 +4235,11 @@ def answer_why(policy, x, home, facts, on_host=False):
     # one decision, shared with --json (why_json): url, command (a root kit's), var, path, host, else a program
     kind = classify(x, facts.get("commands") or {})
     if kind == "url":
-        r = reach_of(policy, x)
+        r = reach_of(policy, x, home)
         if r and r[0] == "network":
             return answer_why(policy, r[1], home, facts, on_host)
         if r and r[0] == "git.fetch":
-            return (f"{r[1]} is a bound git.fetch remote: a fetch goes through the ssh broker" if r[2] else
-                    f"{pre} {r[1]} is not a bound git.fetch remote, so a fetch from it is refused")
+            return fetch_text(policy, x, r[1], home)
         if r and r[0] == "file":
             p = os.path.realpath(r[1])
             return path_answer(policy, p, C.canon_path(p, home), pre, home, facts, srcs)[0]

@@ -311,9 +311,13 @@ nix relay's `RUNDIR/bindings.log`; the nix relay as `setpriv
 (0500): `exec NIX daemon --stdio --force-untrusted …`. Each is started as `SETSID ARGV` (util-linux's `setsid`,
 beside the config's `setpriv`), which execs in place, so the process `run` spawned leads a session of its own. A
 `run` killed with SIGKILL leaves the proxy and the broker to stop themselves (orphaned) and the nix relay to its
-`--pdeathsig`; `after` and `cleanup` stop any left, from the record. The broker's workers (host ssh for a fetch, host workmux for a status update) each lead a session of their own
-(`start_new_session`), keep the broker's working folder, and die with the broker (`PR_SET_PDEATHSIG`); the broker
-kills and reaps them when stopped (SIGTERM) or orphaned ([git.fetch](pot.md#capabilities)).
+`--pdeathsig`; `after` and `cleanup` stop any left, from the record. The broker's workers (host ssh for a fetch, its
+`ssh -G`, host workmux for a status update) each lead a session of their own (`start_new_session`), keep the broker's
+working folder, and die with the broker (`PR_SET_PDEATHSIG`); the broker kills each one's whole group before it reaps
+it, at its request's end and when stopped (SIGTERM) or orphaned. Host ssh runs as on every backend: what `ssh -F
+~/.ssh/config -G` resolves is what a binding must allow, and ssh runs with a config of the fetch's own, written in
+this folder and removed with the fetch (the binding's key its one identity, no connection sharing;
+[git.fetch](pot.md#capabilities)).
 
 ### The helpers' record
 

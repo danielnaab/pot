@@ -628,13 +628,15 @@ The `status.relay`, `git.fetch` and `nix` bindings are carried out as bwrap.py c
     file (`/bin/false` as workmux when the host has none; a key file's `~` is the caller's `HOME`, expanded by `run`,
     as bwrap's `expanduser` and the credential bindings take it: A2).
     It relays only `set-window-status` and `register-agent` to host workmux, on the pane that launched the run, and
-    brokers only `git-upload-pack` to a bound remote, through host ssh with `BatchMode` and the key of the binding
-    that allows it ([git.fetch](pot.md#capabilities)); a refused fetch is recorded in `denials`. Its environment is the proxy's list (`PATH HOME USER LOGNAME LANG TMUX TMUX_TMPDIR
+    brokers only `git-upload-pack` to a bound remote: what host ssh would reach (`ssh -F ~/.ssh/config -G`, the
+    caller's `HOME`'s config), run with a config of the fetch's own in the run folder (`BatchMode`, no connection
+    sharing, the key of the binding that allows it its only identity; [git.fetch](pot.md#capabilities)); a refused
+    fetch is recorded in `denials`. Its environment is the proxy's list (`PATH HOME USER LOGNAME LANG TMUX TMUX_TMPDIR
     XDG_RUNTIME_DIR`), `SSH_AUTH_SOCK` (for `key.agent`) and `KRB5CCNAME` (GSSAPI ssh), nothing else of the
     caller's (bwrap passes the whole environment; what is dropped fails narrower: ssh lacks that credential).
     It stops itself once `run` is gone (`broker.py`'s `orphaned`), and on SIGTERM; either way it first kills and
-    reaps its workers (host ssh, host workmux: each the leader of a process group of its own, in the run folder, and
-    dying with the broker through `PR_SET_PDEATHSIG`).
+    reaps its workers (host ssh, its `ssh -G`, host workmux: each the leader of a process group of its own, in the
+    run folder, dying with the broker through `PR_SET_PDEATHSIG`, its whole group killed before it is reaped).
   - **the nix relay** (`nix`): `SOCAT -lf /dev/null UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600 EXEC:./nix-relay`,
     bwrap's, where `nix-relay` (written by `run`, mode 0500, never through a link) is `exec NIX daemon --stdio
     --force-untrusted --process-ops --extra-experimental-features 'daemon-trust-override mounted-ssh-store'`: the run
@@ -867,10 +869,12 @@ write runs only.
   a pin the container does not see as recorded stops the entry (125) before the command, the command's environment
   gains nothing from the check, and the look's environment holds no caller variable but its own list
 - The relays slice's tests in `run.rs` (rootless podman 5.4.1 and docker 27.5.1 on platform-vm, nix 2.34.6,
-  2026-11-22), under both engines, with a fake host ssh (it runs `git-upload-pack` on the host for the path asked)
+  2026-11-22), under both engines, with a fake host ssh (it answers `ssh -G` from its arguments and `-F` config, and
+  runs `git-upload-pack` on the host for the path asked)
   and a fake workmux: the run's `workmux` reaches host workmux on the caller's pane through the broker, a verb not
   allowed is not relayed, and the pane is cleared when the command ends; `git clone` over ssh through the broker
-  fetches a local remote, with the binding's key file and `BatchMode`, and a remote not bound is refused and in
+  fetches a local remote, with a config of its own (`-F`: the binding's key file its one identity, `BatchMode`, no
+  connection sharing), and a remote not bound is refused and in
   `denials`; nix through the relay is untrusted (`Trusted: 0`), adds a file to the store and builds a derivation,
   each new path read in the run at once; no helper is left when `run` returns, after a SIGTERM (143), or after a
   SIGKILL then `cleanup` (the broker, the relay and a relay daemon serving a held connection); links planted after

@@ -1533,6 +1533,41 @@ fn host_nix() -> String {
         .to_string()
 }
 
+/// The fake host ssh's body (msb network review 2, finding 1): it answers the broker's `ssh -G` from its -F config and
+/// its arguments (user, hostname, port, the identities), as host ssh would, with shell builtins only; for a fetch it
+/// logs its arguments and its config's batchmode, controlmaster and identities to `@LOG@` (`ARGS | KEY VALUE …`),
+/// leaving the remote command in `$1`.
+const FAKE_SSH: &str = r#"all=$*
+conf=/dev/null port= dest= g=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -F) conf=$2; shift 2 ;;
+    -p) port=$2; shift 2 ;;
+    -G) g=1; shift ;;
+    --) dest=$2; shift 2; break ;;
+    *) shift ;;
+  esac
+done
+u= h= p= only=no ids= seen=
+while read -r k v; do
+  case $k in
+    user) u=${u:-$v} ;;
+    hostname) h=${h:-$v} ;;
+    port) p=${p:-$v} ;;
+    identitiesonly) only=$v ;;
+    identityfile) ids="$ids
+identityfile $v" ;;
+  esac
+  case $k in batchmode|controlmaster|identityfile|identitiesonly) seen="$seen $k $v" ;; esac
+done < "$conf"
+case $dest in *@*) u=${dest%@*} ;; esac
+if [ -n "$g" ]; then
+  printf 'user %s\nhostname %s\nport %s\ncontrolmaster false\nidentitiesonly %s%s\n' "${u:-git}" "${h:-${dest#*@}}" "${port:-${p:-22}}" "$only" "$ids"
+  exit 0
+fi
+printf '%s |%s\n' "$all" "$seen" >> @LOG@
+"#;
+
 /// launch.json's hostTools for CAPS, written into TOP: a fake ssh (it logs its arguments to TOP/ssh.log and runs
 /// git-upload-pack on this host for the path asked), a fake workmux (it logs its arguments and `TMUX_PANE` to
 /// TOP/workmux.log), the host's nix; with git.fetch, TOP/remote.git, one commit (`relay-commit`) on main. Both fakes
@@ -1545,8 +1580,8 @@ fn host_tools(s: &Setup, top: &Path, caps: &[&str]) -> serde_json::Value {
     fs::write(
         &ssh,
         format!(
-            "#!{shell}\nprintf '%s\\n' \"$*\" >> {}\nfor a; do last=$a; done\nPATH={gitbin}\neval \"exec $last\"\n",
-            top.join("ssh.log").display()
+            "#!{shell}\n{}PATH={gitbin}\neval \"exec $1\"\n",
+            FAKE_SSH.replace("@LOG@", &top.join("ssh.log").display().to_string())
         ),
     )
     .unwrap();
@@ -1975,13 +2010,14 @@ o=$(nix build --no-link --print-out-paths --impure --expr 'derivation {{ name = 
     );
     let ssh = fs::read_to_string(w.top.join("ssh.log")).unwrap();
     let first = ssh.lines().next().unwrap_or_default();
+    // the request's own config (msb network review 2, finding 1): the binding's key alone, batch mode, no sharing
     assert!(
-        first.starts_with("-o BatchMode=yes -o SendEnv=GIT_PROTOCOL"),
+        first.starts_with("-F ") && first.contains(" -- fake.example git-upload-pack "),
         "{ssh}"
     );
     assert!(
-        first.contains(&format!(
-            "-i {} -o IdentitiesOnly=yes git@fake.example",
+        first.ends_with(&format!(
+            "| batchmode yes controlmaster no identityfile {} identitiesonly yes",
             w.top.join("id_test").display()
         )),
         "{ssh}"
