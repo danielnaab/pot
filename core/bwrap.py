@@ -916,6 +916,14 @@ def wait_for(paths, procs, what):
         raise Stop(f"{what} did not start")
 
 
+def nix_relay_script(nix):
+    """The nix relay's script: host NIX's daemon on stdio, the run an untrusted client. NIX is one word however it is
+    spelled (msb network review 7: a nix under a folder with spaces); helpers.rs's nix_script writes the same."""
+    # verified on Nix 2.34.6: both features, every time (first checks, item 10)
+    return (f"#!/bin/sh\nexec {shlex.quote(nix)} daemon --stdio --force-untrusted --process-ops "
+            "--extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n")
+
+
 def start_bindings(cfg, rundir, policy, launch):
     """The host side of the run's bindings: the broker (status.relay, git.fetch) and the nix relay.
     Sockets are relative to the run directory (AF_UNIX allows 108 bytes; socat truncates silently)."""
@@ -963,9 +971,7 @@ def start_bindings(cfg, rundir, policy, launch):
             raise Stop("the nix capability's relay needs nix on the host's PATH")
         relay = os.path.join(rundir, "nix-relay")
         with open(relay, "w") as f:
-            # verified on Nix 2.34.6: both features, every time (first checks, item 10)
-            f.write(f"#!/bin/sh\nexec {nix} daemon --stdio --force-untrusted --process-ops "
-                    "--extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n")
+            f.write(nix_relay_script(nix))
         os.chmod(relay, 0o500)
         procs.append(subprocess.Popen([cfg["socat"], "-lf", "/dev/null", "UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600",
                                        "EXEC:./nix-relay"], cwd=rundir, stdout=subprocess.DEVNULL, stderr=log))

@@ -39,6 +39,9 @@ v2.14.0's `sandbox` on).
 
 ### Fixed
 
+- **A nix under a folder with spaces runs as its relay.** The relay script (`nix-relay`, bubblewrap's and the
+  shared one the container and msb write) put the nix path into shell source unquoted, so a nix the gate passed
+  failed when the relay started; it is now one quoted word.
 - **The nix binding needs a sandboxed daemon** (every Linux backend: bubblewrap, the container and msb, whose relays
   all hand the run's builds to the host's nix daemon). `--force-untrusted` governs the daemon protocol, not the
   build: a daemon with `sandbox` off or `relaxed`, or `sandbox-fallback = true`, let a build the run asked for read

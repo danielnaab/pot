@@ -261,13 +261,27 @@ pub fn nix_relay_argv(socat: &str, max_children: Option<u32>) -> Vec<String> {
     ]
 }
 
-/// The nix relay's script (`nix-relay`): host NIX's daemon on stdio, the run an untrusted client.
+/// The nix relay's script (`nix-relay`): host NIX's daemon on stdio, the run an untrusted client. NIX is one word
+/// however it is spelled (msb network review 7: a nix under a folder with spaces).
 #[must_use]
 pub fn nix_script(nix: &str) -> String {
+    let nix = sh_word(nix);
     // verified on Nix 2.34.6 (bwrap's): both features, every time
     format!(
         "#!/bin/sh\nexec {nix} daemon --stdio --force-untrusted --process-ops --extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n"
     )
+}
+
+/// S as one word a POSIX shell reads back as S.
+fn sh_word(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// The bytes of `proxy.log` an after event reads (the proxy stops its log at 4 MiB: proxy.py's `LOG_MAX`); bwrap's
@@ -826,6 +840,12 @@ mod tests {
         assert_eq!(
             nix_relay_argv("/socat", Some(8))[3],
             "UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600,max-children=8"
+        );
+        // a nix under a folder with spaces (msb network review 7): one word, as the shell reads it back
+        assert_eq!(
+            nix_script("/opt/my nix/bin/nix's"),
+            "#!/bin/sh\nexec '/opt/my nix/bin/nix'\\''s' daemon --stdio --force-untrusted --process-ops \
+             --extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n"
         );
         assert_eq!(
             nix_script("/nix"),

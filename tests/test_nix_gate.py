@@ -12,11 +12,13 @@ root's opt-in, `trustDaemon = true` on the nix binding, which says the host's da
 import json
 import os
 import stat
+import subprocess
 import tempfile
 import types
 import unittest
 from unittest import mock
 
+import bwrap
 import compose as C
 import pot
 import test_compose as T
@@ -399,6 +401,26 @@ class Explain(unittest.TestCase):
         self.assertIn("capability nix: untrusted daemon relay: exposes the whole store read-only, drops closure-store; "
                       "refused, no run starts (the host's nix daemon builds without its sandbox: sandbox = false)", flat())
 
+
+
+class RelayScript(unittest.TestCase):
+    """msb network review 7: the nix relay's script runs the gated nix as one word, a folder with spaces included."""
+
+    def test_a_nix_under_a_folder_with_spaces(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = os.path.join(d, "my nix's")
+            os.mkdir(folder)
+            nix = os.path.join(folder, "nix")
+            with open(nix, "w") as f:
+                f.write('#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n')
+            os.chmod(nix, 0o700)
+            relay = os.path.join(d, "nix-relay")
+            with open(relay, "w") as f:
+                f.write(bwrap.nix_relay_script(nix))
+            os.chmod(relay, 0o500)
+            out = subprocess.run([relay], capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertEqual(out[:3], [nix, "daemon", "--stdio"])
+        self.assertIn("daemon-trust-override mounted-ssh-store", out)
 
 if __name__ == "__main__":
     unittest.main()
