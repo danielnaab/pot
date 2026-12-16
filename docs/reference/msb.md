@@ -392,8 +392,10 @@ untrusted client (`--force-untrusted`). core drops `closure-store` for a nix run
 refused ([Refusals](#refusals)). That a nix run's guest sees the whole store and that the rest see only their
 closure is this design's; `closure-store` under nix is not proved. The guest's builds are the host daemon's, which
 `--force-untrusted` does not sandbox: pot's core refuses the nix binding, for every backend and before `prepare`,
-where the host daemon builds without its sandbox (`sandbox` not `true`, or `sandbox-fallback = true`) or pot can't
-read those settings ([the nix capability](pot.md#capabilities)). `prepare` does not read them again; a policy handed
+where the host daemon builds without its sandbox (`sandbox` not `true`, or `sandbox-fallback = true`), binds host
+paths into it (`sandbox-paths` beyond store paths, or a `pre-build-hook`) or pot can't read those settings. It reads
+them from nix's configuration files, not the running daemon: restart the daemon after changing `nix.conf` ([the nix
+capability](pot.md#capabilities)). `prepare` does not read them again; a policy handed
 to it by hand is not gated.
 
 **The seed's URLs** stay with `git.fetch` only ([The clone round trip](#the-clone-round-trip)).

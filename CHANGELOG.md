@@ -43,7 +43,11 @@ v2.14.0's `sandbox` on).
   host files the build user can. pot now reads `sandbox` and `sandbox-fallback` once per start, as the daemon reads
   them and as the caller's nix configuration sets them, and refuses the run before any backend's `prepare` unless
   both say `true` and `false`; a setting it can't read refuses too. `pot explain` and `pot why nix` say why (msb
-  network review 3, finding 3). [The nix capability](docs/reference/pot.md#capabilities).
+  network review 3, finding 3). A sandbox that binds host paths into the build refuses too: `sandbox-paths` (with
+  `extra-sandbox-paths`) holding anything but store paths (nix's default `/bin/sh` passes), or any `pre-build-hook`,
+  which can bind more per build (review 4, finding 2). The gate reads nix's configuration files, not the running
+  daemon; the refusal and the reference say to restart the daemon after changing `nix.conf`.
+  [The nix capability](docs/reference/pot.md#capabilities).
 - **git.fetch allows what host ssh reaches, with its own binding's key and only that** (every backend: bubblewrap,
   the container and msb, which start the same broker). The broker matched a fetch by its folded identity key, which
   drops the ssh user and folds a path's case and `.git`, then ran ssh with the user and path the run gave: a grant for

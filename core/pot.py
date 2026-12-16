@@ -3585,8 +3585,15 @@ def host_tools():
 
 # the nix binding's gate (msb network review 3, finding 3): the relay hands a run's builds to the host's daemon, which
 # `--force-untrusted` does not sandbox. A daemon with `sandbox` off or relaxed, or allowed to fall back to none, lets a
-# build the run asks for read what the build user can, so pot refuses the binding there, for every Linux backend.
-NIX_SANDBOX_KEYS = ("sandbox", "sandbox-fallback")
+# build the run asks for read what the build user can, so pot refuses the binding there, for every Linux backend. A
+# sandbox that binds host paths into every build (`sandbox-paths`, `extra-sandbox-paths` folded in) or runs a
+# pre-build hook (which can bind more, per build) lets a build read them too (msb network review 4, finding 2).
+NIX_SANDBOX_KEYS = ("sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-hook")
+# the settings whose empty value is a value (none), not one pot couldn't read
+NIX_EMPTY_KEYS = ("sandbox-paths", "pre-build-hook")
+# a sandbox-paths source pot accepts: in a store path (nix's default /bin/sh is busybox's), which every build may read
+# anyway. Anything else, a `?` optional host path or `..` included, is the host's.
+NIX_STORE_SOURCE = re.compile(r"/nix/store/[0-9a-df-np-sv-z]{32}-[^/]+(/[^/]+)*")
 # what only the caller's nix reads: the daemon reads the system's nix.conf (its compiled default) alone
 NIX_CALLER_CONF = ("NIX_CONFIG", "NIX_CONF_DIR")
 
@@ -3600,7 +3607,7 @@ def nix_settings(nix, env):
             r = subprocess.run([nix, "--extra-experimental-features", "nix-command", "config", "show", k], env=env,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             v = r.stdout.strip()
-            out[k] = v if r.returncode == 0 and v and "\n" not in v else None
+            out[k] = v if r.returncode == 0 and (v or k in NIX_EMPTY_KEYS) and "\n" not in v else None
         except (OSError, subprocess.SubprocessError):
             out[k] = None
     return out
@@ -3609,6 +3616,14 @@ def nix_settings(nix, env):
 def nix_daemon_env(env):
     """ENV as the host's daemon reads its configuration: the system's nix.conf, no user's file, no NIX_CONFIG."""
     return {**{k: v for k, v in env.items() if k not in NIX_CALLER_CONF}, "NIX_USER_CONF_FILES": ""}
+
+
+def nix_host_path(entry):
+    """ENTRY of sandbox-paths (`PATH`, `TARGET=SOURCE`, either with a trailing `?`) when its source is not in a store
+    path, else None."""
+    source = entry.removesuffix("?").partition("=")[2] or entry.removesuffix("?")
+    ok = NIX_STORE_SOURCE.fullmatch(source) and not {".", ".."} & set(source.split("/"))
+    return None if ok else entry
 
 
 def nix_sandbox_gap(views):
@@ -3625,6 +3640,12 @@ def nix_sandbox_gap(views):
         if s["sandbox-fallback"] != "false":
             return ("the host's nix daemon builds without its sandbox where it can't make one: "
                     f"sandbox-fallback = {s['sandbox-fallback']}{suffix}")
+        host = next(filter(None, map(nix_host_path, s["sandbox-paths"].split())), None)
+        if host:
+            return f"the host's nix daemon binds host paths into every build's sandbox: sandbox-paths has {host}{suffix}"
+        if s["pre-build-hook"]:
+            return ("the host's nix daemon runs a pre-build hook, which can bind host paths into a build's sandbox: "
+                    f"pre-build-hook = {s['pre-build-hook']}{suffix}")
     return None
 
 
@@ -3639,8 +3660,9 @@ def nix_gate(policy, nix, environ):
 
 def nix_gate_text(ctxname, reason):
     return (f"pot ({ctxname}): the nix binding is refused ({reason}): a build the run asks for could read the host's "
-            "files. Set sandbox = true and sandbox-fallback = false in the daemon's nix.conf (NixOS: nix.settings), "
-            "restart it, and start the run again")
+            "files. Set sandbox = true and sandbox-fallback = false, bind only store paths in sandbox-paths and set no "
+            "pre-build-hook in the daemon's nix.conf (NixOS: nix.settings), restart the daemon (pot reads nix.conf, not "
+            "the running daemon), and start the run again")
 
 
 def store_root(p):

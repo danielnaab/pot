@@ -837,20 +837,31 @@ does not know is an error.
   is also a command the run can start: `pot work nix flake check` runs the host's nix through the relay.
   The run's builds are the host daemon's, and `--force-untrusted` does not sandbox them: a daemon with `sandbox` off
   or `relaxed`, or allowed to fall back to none (`sandbox-fallback = true`), lets a build the run asks for read
-  whatever the build user can. So on Linux, on every backend (bubblewrap, the container, msb), pot reads both settings
-  once per start, before any backend's `prepare`, with the host nix it relays to (`nix config show sandbox`, then
-  `sandbox-fallback`, one key at a time, never the whole configuration): once as the daemon reads them (the
-  system's `nix.conf`, without `NIX_CONFIG`, `NIX_CONF_DIR` or a user's file) and once as the caller's nix sets
-  them (a trusted caller's relay passes its own settings on). Unless both say `sandbox = true` and
-  `sandbox-fallback = false`, the run is refused before it starts, `pot explain --backend-command` too: `pot (work):
+  whatever the build user can. A sandbox does the same with the host paths it binds into every build
+  (`sandbox-paths`, which `extra-sandbox-paths` adds to) or that a `pre-build-hook` binds into one. So on Linux, on
+  every backend (bubblewrap, the container, msb), pot reads four settings once per start, before any backend's
+  `prepare`, with the host nix it relays to (`nix config show sandbox`, then `sandbox-fallback`, `sandbox-paths` and
+  `pre-build-hook`, one key at a time, never the whole configuration): once as the daemon reads them (the system's
+  `nix.conf`, without `NIX_CONFIG`, `NIX_CONF_DIR` or a user's file) and once as the caller's nix sets them (a
+  trusted caller's relay passes its own settings on). Unless they say `sandbox = true` and `sandbox-fallback =
+  false`, `sandbox-paths` binds only store paths (`/nix/store/HASH-NAME…`, as nix's default `/bin/sh=` busybox
+  does; a host path, optional `?` ones such as `/dev/nvidiactl?` included, or a `..` refuses) and no
+  `pre-build-hook` is set, the run is refused before it starts, `pot explain --backend-command` too: `pot (work):
   the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false): a build the run asks
-  for could read the host's files. Set sandbox = true and sandbox-fallback = false in the daemon's nix.conf (NixOS:
-  nix.settings), restart it, and start the run again`. The reason is one of `… builds without its sandbox: sandbox =
-  false`, `… lets a build out of its sandbox: sandbox = relaxed`, `… builds without its sandbox where it can't make
-  one: sandbox-fallback = true` (each with `, in your nix configuration` when the caller's view is the one), or
-  `pot can't read the host nix's sandbox setting` (a setting that can't be read refuses: the gate fails closed).
+  for could read the host's files. Set sandbox = true and sandbox-fallback = false, bind only store paths in
+  sandbox-paths and set no pre-build-hook in the daemon's nix.conf (NixOS: nix.settings), restart the daemon (pot
+  reads nix.conf, not the running daemon), and start the run again`. The reason is one of `… builds without its
+  sandbox: sandbox = false`, `… lets a build out of its sandbox: sandbox = relaxed`, `… builds without its sandbox
+  where it can't make one: sandbox-fallback = true`, `… binds host paths into every build's sandbox: sandbox-paths
+  has /etc` (the first such entry), `… runs a pre-build hook, which can bind host paths into a build's sandbox:
+  pre-build-hook = PATH` (each with `, in your nix configuration` when the caller's view is the one), or `pot can't
+  read the host nix's sandbox setting` (a setting that can't be read refuses: the gate fails closed; an empty
+  `sandbox-paths` or `pre-build-hook` is read as none).
   `pot explain` adds `; refused, no run starts (REASON)` to the capability's row, and `pot why nix` says `nix is not
-  in a run here: the nix binding is refused (REASON)`. What the reading can't see: a daemon started with other
+  in a run here: the nix binding is refused (REASON)`. The gate reads nix's configuration files, not the running
+  daemon, which read them when it started: a daemon started before `nix.conf` last changed can still run under the
+  older settings the gate no longer sees, so after changing `nix.conf` restart the daemon (as root, `systemctl
+  restart nix-daemon`) before starting a run. What else the reading can't see: a daemon started with other
   settings than its `nix.conf` (its command line, its own `NIX_CONFIG` or `NIX_CONF_DIR`), one restarted with
   other settings after the start, a store other than the local daemon's (`NIX_REMOTE=ssh-ng://…`: the remote
   machine's settings), and a policy handed to a backend's `prepare` by hand, not by pot. macOS keeps its note
