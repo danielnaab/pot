@@ -200,12 +200,14 @@ start: LAST LINE OF bindings.log`, `can't start the network proxy (PROGRAM): …
    `/proc/PID/environ` (the run's user, guest root); msb's command line on the host holds none. Stdin, stdout and
    stderr are the caller's. When the command ends, every other process of the user's in the guest goes too.
 9. Every process of the user's in the guest gets SIGTERM, then SIGKILL after 2 s (10 s after a signal or past
-   `maxDuration`): nothing of the run's goes on before the collect. Then the host helpers stop (with status.relay,
-   the caller's pane is cleared first: host workmux's `set-window-status clear`): their holder is ended, and with it
-   every helper and whatever they started (a broker's ssh, a nix daemon still serving a connection); once that is
-   confirmed, the record, their sockets and the nix relay's script go, never through a link. Not confirmed: `pot: the
-   run's helpers may still run (WHY): …`, and all of it is kept for `after` and `cleanup`. The collect needs no
-   route. They stop on every early return too.
+   `maxDuration`): nothing of the run's goes on before the collect. Then the host helpers stop: their holder is
+   ended, and with it every helper and whatever they started (a broker's ssh or workmux, a nix daemon still serving a
+   connection); with status.relay, the caller's pane is cleared after that (host workmux's `set-window-status
+   clear`, in a process group of its own, killed with its group after 2 s: a workmux that stalls never keeps `run`
+   holding the lock, nor `after` at 75); once the holder's end is confirmed, the record, their sockets and the nix
+   relay's script go, never through a link. Not confirmed: `pot: the run's helpers may still run (WHY): …`, and all
+   of it is kept for `after` and `cleanup`. The collect needs no route, and nothing of it, nor of `after` or
+   `cleanup`, waits on workmux. They stop on every early return too.
 10. The collect ([below](#the-clone-round-trip)); `msb stop`; `msb rm -f` once every item came back, else the VM is
     kept stopped with its disk ([Cleanup](#cleanup)); `RUNDIR/status`; the holder ends (unless a machine of the VM
     still runs in it: [Confinement](#confinement)); exit with the command's status. `status` is written even when an
@@ -340,16 +342,22 @@ every other process of the namespace is released, zombies of a host parent inclu
 probed on 6.6).
 
 `msb/helpers-holder` (0600) records it, in `msb/holder`'s line ([Confinement](#confinement): PID 1's host pid, the
-sleep's, the user namespace twice, the PID namespace's inode). `run` writes it before any helper starts, and a helper
-can only join a holder that is recorded, so a `run` killed at any moment leaves no helper, or a recorded holder that
-holds every one. `--die-with-parent` ends that holder with `run` at once: the helpers serve nothing once `run` is
+sleep's, the user namespace twice, the PID namespace's inode, the boot id and PID 1's start time). `run` writes it
+whole before any helper starts, and a helper can only join a holder that is recorded, so a `run` killed at any
+moment leaves no helper, or a recorded holder that holds every one. Whole: written to `msb/helpers-holder.new`,
+synced, then renamed over `msb/helpers-holder` (`msb/holder` likewise), so a `run` killed while writing it leaves no
+record or a whole one, and at most a `.new`, which `cleanup` removes: no holder was joined through it. An empty
+record, which an earlier pot killed between creating its record and writing it could leave, is no holder: nothing
+joined it, so `after` and `cleanup` remove it and go on (before, each retry exited 75 or 1). Its holder may still run
+then (only its sleep, until `--die-with-parent` or `SECS` ends it): it holds no helper. `--die-with-parent` ends that holder with `run` at once: the helpers serve nothing once `run` is
 gone, and `after`'s recovery starts none.
 
 Ending it (`run`'s teardown, `after`, `cleanup`): SIGKILL to PID 1 through a pidfd, then its exit awaited on the pidfd,
 up to 10 s; that exit confirms every helper gone, and the record is removed. PID 1 is checked, the pidfd held, against
-the recorded PID namespace: a pid that exited, runs in another namespace (a process of the caller's that took it
-again), or is another user's (its namespace can't be read, and `/proc/PID` belongs to another uid: the caller's
-holder never does) is **confirmed gone** without a signal, and the record is removed. Else (still running 10 s after
+the record ([Confinement](#confinement)): a record of another boot, a pid that exited, runs in another namespace (a
+process of the caller's that took it again), is another user's (its namespace can't be read, and `/proc/PID` belongs
+to another uid: the caller's holder never does), or started at another time than the recorded one, is **confirmed
+gone** without a signal, and the record is removed. Else (still running 10 s after
 SIGKILL, a namespace of the caller's process that can't be read, a record that can't be read or is not a holder's)
 the record stays, `after` stays pending (`the run's helpers may still run (WHY): recovery waits until they are
 confirmed gone`) and `cleanup` exits 1 (`kept RUNDIR/msb/vsock: the run's helpers may still run (WHY)`); WHY says what
@@ -457,18 +465,23 @@ Then:
    (`pot review --fetch` reads the staging only: it never stages a bundle).
 4. The holder (any left: a killed `run`'s, or one whose VM could not be named because `msb/name` is missing or
    invalid) and its record `holder`, only once its PID namespace provably holds nothing but the holder's own three
-   processes. Anything else there, a machine whatever its name or an msb client, keeps both: `kept the run's holder
+   processes; a record of another boot, or whose PID 1 started at another time, is a holder already gone
+   ([Confinement](#confinement)), and an empty record none. Anything else there, a machine whatever its name or an msb client, keeps both: `kept the run's holder
    (pid N): its VM still runs, which cleanup could not establish stopped (pid M in its namespace)`; so does a
    namespace that can't be fully inspected (`… what runs in it can't be told: …`: any error listing `/proc` or
    reading a status or namespace of a process of the caller's but its exit; a process of another uid, or with a
    single `NSpid`, is not in it), and a record that can't be read. Another user's process is told by its owner
    before anything in its `/proc` directory is read: the directory's owner (which `hidepid=1` still shows), and for
-   one that is not the caller's uid a signal 0, which sends nothing (`EPERM`: another user's; else one of the
-   caller's that is not dumpable, whose directory shows as root's). So on a host mounting `/proc` with `hidepid=1`
-   or `hidepid=2`, other users' processes never keep the holder. The holder is ended with SIGKILL through a pidfd and its exit
+   one that is not the caller's uid a signal 0, which sends nothing (reached: the caller's). `EPERM` is another
+   user's only once that is established, for under SELinux or AppArmor it can be a policy refusing a signal to one
+   of the caller's own (msb network review 3): its status is read then, and names no uid of the caller's (another
+   user's) or the caller's (the caller's, read on as such); a status that can't be read is another user's where
+   `/proc` is mounted with `hidepid` (which explains it), and else **can't be told**, which keeps the holder (`…
+   what runs in it can't be told: pid N: signal 0 refused (EPERM) and …`). So on a host mounting `/proc` with
+   `hidepid=1` or `hidepid=2`, other users' processes never keep the holder. The holder is ended with SIGKILL through a pidfd and its exit
    awaited on the pidfd; only then does its record go (`… still runs 10 s after SIGKILL` keeps both). This is done
    before step 3. Then
-   `create.argv`, and, once the VM is gone for certain, `plan.json`, `started`, `created`, `name` and `msb/home`, and
+   `create.argv` and any `holder.new` or `helpers-holder.new`, and, once the VM is gone for certain, `plan.json`, `started`, `created`, `name` and `msb/home`, and
    `msb/vsock` too once its helpers are confirmed gone. A kept disk keeps `started`, so a second cleanup keeps it too, and
    `plan.json`, so `after` can still recover from it. `collect.json`, `status`, `proxy.log`, `bindings.log` and
    `denials` stay.
@@ -520,6 +533,24 @@ Its PID 1 is in the user namespace that owns the PID namespace (no `/dev`: with 
 root and makes a second user namespace); its `sleep` in an inner user namespace where no user namespace can be made.
 Each msb joins all three (`--userns`, `--userns2`, `--pidns`, from `/proc/PID/ns/…` of PID 1 and the sleep, each
 checked against the inode `msb/holder` records), and `--assert-userns-disabled` holds as `--disable-userns` did.
+
+`msb/holder` (0600, written whole: [The helpers' holder](#the-helpers-holder)) is one line, `PID1 SLEEP USERNS
+USERNS2 PIDNS BOOT START`: PID 1's host pid, the sleep's, the inode of each namespace, the boot id
+(`/proc/sys/kernel/random/boot_id`) and PID 1's start time (field 22 of `/proc/PID1/stat`, clock ticks since boot,
+read through a pidfd opened first and kept only while PID 1 still runs in its namespace after the read). Linux reuses
+pids and namespace inodes: after a reboot, or once pids wrap, a new namespace of the caller's can have the recorded
+PID 1's pid and inode (msb network review 3). So before a holder is joined or signalled, with a pidfd of its pid
+open: a record of another boot is a holder that is gone, with no signal; in its namespace, a PID 1 that started at
+another time is a process that took the pid again, and the holder is gone, with no signal. A matching start time
+read after the pidfd was opened is the process the pidfd holds, so the signal reaches the holder or nothing.
+**Records of pot v0.12.0** (five fields, no boot id or start time) are still read: such a holder is taken as running
+only when its PID 1 started no later than the record was written (its mtime, with 2 s of slack for `/proc/stat`'s
+whole-second `btime`), as the holder's PID 1 did; a process that took the pid again, and every process after a reboot,
+started later. The holder is then gone, with no signal. A wall clock set back between that boot and now can make
+the check pass for a later process, which leaves the v0.12.0 match on pid and inode. **An older pot** (a downgrade)
+reads a seven-field record as no holder's record: it signals nothing, keeps the record and says so (`… is not a
+holder's record`), and `after` and `cleanup` wait for a newer pot, or for the record to be removed by hand once the
+holder is known to be gone.
 Seen from inside, `/proc` holds the holder (PID 1, the inner bubblewrap, the sleep), the machine and the run's msb
 clients, nothing else ([backends/msb/tests/vm.rs](../../backends/msb/tests/vm.rs),
 `the_runs_msb_processes_see_no_host_process`); the roots of PID 1 and the inner bubblewrap (the store, read-only)

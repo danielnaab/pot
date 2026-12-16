@@ -1290,6 +1290,79 @@ fn cleanup_never_kills_a_vm_it_could_not_stop() {
     w.gone(s);
 }
 
+/// msb network review 3, finding 2: a holder record whose PID 1 started at another time than the live process at its
+/// pid (a pid and a namespace inode taken again, here forged) is a holder that is gone: cleanup never signals that
+/// process. The run is killed and its VMM crashed, so the holder holds nothing else: matched by pid and inode alone,
+/// as before, cleanup ended it. Once the real holder is gone, `after` recovers the commit from the disk.
+#[test]
+fn cleanup_never_signals_a_holder_that_started_at_another_time() {
+    let Some(s) = setup() else { return };
+    let script = format!("{COMMIT} commit -q --allow-empty -m stamp && sync && echo committed && sleep 300");
+    let w = World::new(s, "stamp", &script, &Opts::default());
+    let mut child = w
+        .pot("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_line(&mut child, "committed");
+    signal(&child, "-KILL");
+    let _ = child.wait();
+    for pid in vmm(&w.name) {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    let t = Instant::now();
+    while !vmm(&w.name).is_empty() {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the VMM outlived its SIGKILL"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let path = w.run.join("msb/holder");
+    let rec = fs::read_to_string(&path).unwrap();
+    let fields: Vec<&str> = rec.trim_end().split(' ').collect();
+    assert_eq!(
+        fields.len(),
+        7,
+        "the record has no boot id and start time: {rec:?}"
+    );
+    let pid1 = fields[0].to_string();
+    let start: u64 = fields[6].parse().unwrap();
+    let proc_stat = || fs::read_to_string(format!("/proc/{pid1}/stat")).unwrap_or_default();
+    let field22 = |st: &str| -> Option<u64> {
+        let rest = st.rsplit(')').next()?;
+        (!rest.trim_start().starts_with('Z')).then_some(())?;
+        rest.split_whitespace().nth(19)?.parse().ok()
+    };
+    assert_eq!(
+        field22(&proc_stat()),
+        Some(start),
+        "the recorded start is not PID 1's"
+    );
+    fs::write(&path, format!("{} {}\n", fields[..6].join(" "), start + 1)).unwrap();
+    let o = w.output("cleanup");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        field22(&proc_stat()),
+        Some(start),
+        "cleanup signalled the live holder: {}",
+        lines(&o)
+    );
+    assert!(w.run.join("msb/home").is_dir(), "{}", lines(&o));
+    // the real holder, ended by the test (its own run's); after recovers from the disk
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid1])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ev = w.after();
+    assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
+    w.gone(s);
+}
+
 /// The seed's git configs hold no URL (review round 2, finding 6): an origin with a signed query string never reaches
 /// the guest, in any file of the clone; git in the guest works as before, the scion's change counted.
 #[test]

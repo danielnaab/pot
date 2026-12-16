@@ -200,12 +200,14 @@ pub fn helpers_kept(t: &Result<(), String>, vs: &std::path::Path) -> Option<Stri
         .map(|e| format!("kept {}: the run's helpers may still run ({e})", vs.display()))
 }
 
-/// What `cleanup` removes of `msb/` beside the VM's disk and the bundles, in order: `create.argv` always; the holder's
+/// What `cleanup` removes of `msb/` beside the VM's disk and the bundles, in order: `create.argv` always, and a
+/// record's `.new` a writer killed before its rename left (msb network review 3, finding 4: nothing joins a holder
+/// before its record is renamed into place, so none is a holder's record); the holder's
 /// record once the holder ended (`holder_ended`); the plan, the marks, the name and the sockets' folder only once the VM
 /// is gone for certain (`vm_gone`) and no helper of the run's is left (`helpers_gone`): `after` recovers from the plan, and
 /// a recovered VM's routes still name the folder. `proxy.log`, `bindings.log` and `denials` (in the run folder) stay.
 pub fn cleanup_removals(holder_ended: bool, vm_gone: bool, helpers_gone: bool) -> Vec<&'static str> {
-    let mut v = vec!["create.argv"];
+    let mut v = vec!["create.argv", "holder.new", "helpers-holder.new"];
     if holder_ended {
         v.push("holder");
     }
@@ -420,12 +422,21 @@ mod tests {
     /// helper left; the helpers' logs and denials are never in it.
     #[test]
     fn cleanups_removals() {
-        assert_eq!(cleanup_removals(false, false, true), ["create.argv"]);
-        assert_eq!(cleanup_removals(true, false, true), ["create.argv", "holder"]);
+        let new = ["holder.new", "helpers-holder.new"];
+        assert_eq!(
+            cleanup_removals(false, false, true),
+            ["create.argv", new[0], new[1]]
+        );
+        assert_eq!(
+            cleanup_removals(true, false, true),
+            ["create.argv", new[0], new[1], "holder"]
+        );
         assert_eq!(
             cleanup_removals(true, true, true),
             [
                 "create.argv",
+                new[0],
+                new[1],
                 "holder",
                 "plan.json",
                 "started",
@@ -436,7 +447,15 @@ mod tests {
         );
         assert_eq!(
             cleanup_removals(false, true, false),
-            ["create.argv", "plan.json", "started", "created", "name"]
+            [
+                "create.argv",
+                new[0],
+                new[1],
+                "plan.json",
+                "started",
+                "created",
+                "name"
+            ]
         );
         for v in [cleanup_removals(true, true, true), HELPER_FILES.to_vec()] {
             for kept in ["proxy.log", "bindings.log", "denials", "home", "look"] {

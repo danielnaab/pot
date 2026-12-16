@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use pot_backend::files::{dir_new, is_own_file, is_real_dir, read_own, remove_tree, write_new};
+use pot_backend::files::{dir_new, is_own_file, is_real_dir, read_own, remove_tree, write_new, write_whole};
 use pot_backend::launch::{Kind, Launch, WsPins};
 use pot_backend::policy::{self, Policy, Refusal};
 use pot_backend::visible;
@@ -170,18 +170,15 @@ impl Files {
         serde_json::from_slice(&read_own(&self.look("collect.json")).ok()?).ok()
     }
     /// The run's holder, as `msb/holder` records it.
-    /// `msb/holder`, strictly: none recorded (`Ok(None)`), or a record that can't be read or is not one pot-msb wrote
-    /// (`Err`: a holder may be running, and nothing may replace it).
+    /// `msb/holder`, strictly: none recorded (`Ok(None)`: an empty record, which an earlier pot killed while writing it
+    /// left, is none, for no msb process joins a holder before its record is whole), or a record that can't be read
+    /// or is not one pot-msb wrote (`Err`: a holder may be running, and nothing may replace it).
     fn holder_record(&self) -> Result<Option<holder::Holder>, String> {
         let path = self.at("holder");
-        match read_own(&path) {
-            Ok(b) => String::from_utf8(b)
-                .ok()
-                .and_then(|t| holder::Holder::parse(&t))
-                .map(Some)
-                .ok_or_else(|| format!("{} is not a holder's record", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
+        match holder::read_record(&path)? {
+            holder::Record::None | holder::Record::Empty => Ok(None),
+            holder::Record::Holder(h) => Ok(Some(h)),
+            holder::Record::Other => Err(format!("{} is not a holder's record", path.display())),
         }
     }
 }
@@ -1254,7 +1251,7 @@ fn vm_for(cfg: &Config, f: &Files, plan: Plan, fresh: bool) -> Result<Vm, String
         let argv = confine.holder_argv(&name, &base, &sleep_of(cfg), holder_secs(&plan));
         let (h, mut child) = holder::start(&argv, holder::Nest::Vm)?;
         let placed = remove_tree(&record)
-            .and_then(|()| write_new(&record, h.line().as_bytes(), 0o600))
+            .and_then(|()| write_whole(&record, h.line().as_bytes(), 0o600))
             .map_err(|e| format!("{}: {e}", record.display()));
         match placed.and_then(|()| holder::join(&h)) {
             Ok(j) => (h, j, Some(child)),
@@ -1730,9 +1727,9 @@ fn command(cfg: &Config, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> R
 /// The host helpers `run` starts before the VM boots (design §5), each in `RUNDIR/msb/vsock`, all in the helpers'
 /// holder (msb network review 2: [`holder::Helpers`], recorded in `msb/helpers-holder` before any starts): pot's
 /// proxy, its broker, the nix relay. Dropped after the command and its user's processes ended (and on every early
-/// return), it clears the caller's pane first (status.relay, once the command started), then ends the holder, and
-/// with it every helper and whatever they started, wherever it moved (the kernel ends a PID namespace's processes
-/// with its PID 1); once that is confirmed, the record goes and their sockets and the nix relay's script are removed,
+/// return), it ends the holder, and with it every helper and whatever they started, wherever it moved (the kernel ends
+/// a PID namespace's processes with its PID 1), then clears the caller's pane (status.relay, once the command
+/// started; [`clear_pane`], 2 s at most); once the holder's end is confirmed, its record goes and their sockets and the nix relay's script are removed,
 /// never through a link. Not confirmed: all are kept, and said, for `after` and `cleanup`. A `run` killed with
 /// SIGKILL takes the holder with it (`--die-with-parent`); `after` and `cleanup` confirm it from the record.
 struct HostHelpers {
@@ -1747,27 +1744,15 @@ struct HostHelpers {
 
 impl Drop for HostHelpers {
     fn drop(&mut self) {
-        if let Some(c) = self.clear.as_ref().filter(|c| c.len() == 4) {
-            let mut cmd = Command::new(&c[0]);
-            cmd.args(&c[1..3]).env_clear();
-            for k in pot_backend::helpers::PROXY_KEEP {
-                if let Some(v) = std::env::var_os(k) {
-                    cmd.env(k, v);
-                }
-            }
-            let _ = cmd
-                .env("TMUX_PANE", &c[3])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+        // the holder first (msb network review 3, finding 7): no helper is left to set the pane after it is cleared,
+        // and nothing of the teardown waits on workmux
+        let left = self.holder.take().and_then(|h| lifecycle::helpers_left(&h.end()));
+        if let Some(c) = self.clear.as_ref() {
+            clear_pane(c, PANE_WAIT);
         }
-        if let Some(h) = self.holder.take() {
-            let ended = h.end();
-            if let Some(m) = lifecycle::helpers_left(&ended) {
-                eprintln!("{}", visible(&format!("pot: {m}")));
-                return;
-            }
+        if let Some(m) = left {
+            eprintln!("{}", visible(&format!("pot: {m}")));
+            return;
         }
         // each exits once its helper has (the holder's end waited for that)
         for c in &mut self.procs {
@@ -1779,6 +1764,50 @@ impl Drop for HostHelpers {
                 let _ = fs::remove_file(f);
             }
         }
+    }
+}
+
+/// How long the pane's clear may take: then workmux, and whatever it started in its process group, is killed.
+const PANE_WAIT: Duration = Duration::from_secs(2);
+
+/// workmux's `set-window-status clear` and the pane (C: the command, its two words, the pane), in a process group of
+/// its own, for WAIT at most: then the group is killed (msb network review 3, finding 7: a stalled workmux kept `run`
+/// holding the lock, and `after` at 75). Whether it cleared is not said: a pane left set is cosmetic.
+fn clear_pane(c: &[String], wait: Duration) {
+    use std::os::unix::process::CommandExt as _;
+    let [cmd, a, b, pane] = c else { return };
+    let mut command = Command::new(cmd);
+    command.args([a, b]).env_clear();
+    for k in pot_backend::helpers::PROXY_KEEP {
+        if let Some(v) = std::env::var_os(k) {
+            command.env(k, v);
+        }
+    }
+    let Ok(mut child) = command
+        .env("TMUX_PANE", pane)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + wait;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            // its group: the child's pid, not yet reaped, so the group's id is still its own
+            if let Some(g) = i32::try_from(child.id())
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(g, rustix::process::Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -2210,7 +2239,11 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     // not, or a namespace that can't be read, keeps it and its record, for `after` (round 4, finding 1)
     let mut holder_ended = false;
     let holder_free = match f.holder_record() {
-        Ok(None) => true,
+        // none, or an empty record (removed: msb/holder is in the removals once the holder ended)
+        Ok(None) => {
+            holder_ended = true;
+            true
+        }
         Err(e) => {
             kept.push(format!("kept the run's holder: {e}"));
             false
@@ -2420,6 +2453,54 @@ mod tests {
             .map(|d| d.join(name))
             .find(|p| p.is_file())
             .map(|p| p.display().to_string())
+    }
+
+    /// msb network review 3, finding 7: the pane's clear is bounded: a workmux that stalls is killed at the deadline,
+    /// with what it started in its group, so the teardown and the collect go on.
+    #[test]
+    fn a_stalled_pane_clear_is_killed() {
+        let (Some(sh), Some(_)) = (on_path("sh"), on_path("sleep")) else {
+            eprintln!("skipped: no sh or sleep on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-pane-test-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        fs::create_dir(&d).unwrap();
+        let pidf = d.join("pid");
+        let stall = format!(
+            "sleep 30 & echo $! > {}; wait",
+            quote(&pidf.display().to_string())
+        );
+        let c = [sh.clone(), "-c".into(), stall, "%7".into()];
+        let t = Instant::now();
+        clear_pane(&c, Duration::from_millis(500));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        let pid = fs::read_to_string(&pidf).unwrap().trim().to_string();
+        let gone = || {
+            fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |st| {
+                st.rsplit(')')
+                    .next()
+                    .is_some_and(|r| r.trim_start().starts_with('Z'))
+            })
+        };
+        let t = Instant::now();
+        while !gone() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the stalled workmux's child {pid} outlived it"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // one that ends is waited for; the pane reaches it
+        let c = [
+            sh,
+            "-c".into(),
+            format!("echo \"$TMUX_PANE\" > {}", quote(&pidf.display().to_string())),
+            "%7".into(),
+        ];
+        clear_pane(&c, Duration::from_secs(5));
+        assert_eq!(fs::read_to_string(&pidf).unwrap(), "%7\n");
+        remove_tree(&d).unwrap();
     }
 
     /// The seed's stream carries the clone and its git configs with no URL (round 2, finding 6): a remote's with a
