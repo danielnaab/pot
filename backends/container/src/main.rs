@@ -1338,7 +1338,6 @@ fn start_bindings(abs: &Path, env: &EngineEnv, helpers: &mut Helpers) -> Result<
         nix,
         &mut helpers.procs,
         &mut helpers.files,
-        &mut |_| Ok(()),
     )
 }
 
@@ -1771,7 +1770,7 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         helpers.files.push(abs.join("proxy.sock"));
         helpers
             .procs
-            .push(start_proxy(&abs, &abs.join("proxy.log"), proxy, &mut |_| Ok(())).map_err(refuse)?);
+            .push(start_proxy(&abs, &abs.join("proxy.log"), proxy).map_err(refuse)?);
     }
     start_bindings(&abs, &env, &mut helpers).map_err(refuse)?;
     if let Some(sib) = &env.siblings {

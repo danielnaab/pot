@@ -5,8 +5,8 @@
 //! Each helper starts in a working folder, `cwd`, where its sockets are relative names (a run folder's path may be
 //! longer than `sun_path`'s 108 bytes); its log is a path of its own. The run's denials file is always
 //! `RUNDIR/denials`, which is how a helper is known as this run's ([`helper_program`], [`stop_helpers`]: the
-//! container's). pot-msb records each helper as it starts and stops them from that record instead, whatever the
-//! config and wherever they run ([`crate::sessions`]).
+//! container's). pot-msb starts each in a PID namespace of the run's own instead (each argv behind a bubblewrap that
+//! joins it), and ends them all with it.
 //!
 //! Public API (frozen for pot-msb's network slice):
 //!
@@ -38,12 +38,11 @@
 //! pub fn make_room(path: &Path) -> Result<(), String>;
 //! pub fn fresh_log(path: &Path) -> Result<fs::File, String>;
 //! pub fn stop_process(child: &mut Child);
-//! pub type Started<'a> = &'a mut dyn FnMut(u32) -> Result<(), String>;
-//! pub fn start_proxy(cwd: &Path, log_path: &Path, argv: &[String], started: Started) -> Result<Child, String>;
+//! pub fn start_proxy(cwd: &Path, log_path: &Path, argv: &[String]) -> Result<Child, String>;
 //! pub fn binding_socks(broker: Option<&[String]>, nix_relay: bool) -> Vec<&'static str>;
 //! pub fn start_bindings(cwd: &Path, log_path: &Path, broker: Option<&[String]>,
-//!                       nix: Option<(&[String], &str)>, procs: &mut Vec<Child>, files: &mut Vec<PathBuf>,
-//!                       started: Started) -> Result<(), String>;
+//!                       nix: Option<(&[String], &str)>, procs: &mut Vec<Child>, files: &mut Vec<PathBuf>)
+//!                       -> Result<(), String>;
 //! #[derive(Debug, Default)]
 //! pub struct HelperExes { pub python: Option<PathBuf>, pub socat: Option<PathBuf>, pub nix: Option<PathBuf> }
 //! impl HelperExes {
@@ -492,19 +491,14 @@ pub fn stop_process(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Called with each helper's pid as soon as it is spawned, before anything waits for it (pot-msb records it:
-/// [`crate::sessions`]); an error stops the start.
-pub type Started<'a> = &'a mut dyn FnMut(u32) -> Result<(), String>;
-
 /// Start pot's proxy (ARGV, which `prepare` wrote) in CWD, as bwrap's `run` does: its log `LOG_PATH` (written afresh,
 /// never through a link), its socket `proxy.sock` in CWD (whatever is there removed first, never a folder), the
-/// caller's [`PROXY_KEEP`] variables only. STARTED is told its pid at once. It waits up to 5 s for the socket. It is
-/// this process's child: when the backend is gone (even killed with SIGKILL), the proxy stops itself (`proxy.py`'s
-/// `orphaned`).
+/// caller's [`PROXY_KEEP`] variables only. It waits up to 5 s for the socket. It is this process's child: when the
+/// backend is gone (even killed with SIGKILL), the proxy stops itself (`proxy.py`'s `orphaned`).
 ///
 /// # Errors
-/// The socket's or log's path, a failed start, STARTED's error, or `the network proxy did not start: LAST LOG LINE`.
-pub fn start_proxy(cwd: &Path, log_path: &Path, argv: &[String], started: Started) -> Result<Child, String> {
+/// The socket's or log's path, a failed start, or `the network proxy did not start: LAST LOG LINE`.
+pub fn start_proxy(cwd: &Path, log_path: &Path, argv: &[String]) -> Result<Child, String> {
     use std::os::unix::fs::FileTypeExt as _;
     let sock = cwd.join("proxy.sock");
     make_room(&sock)?;
@@ -525,10 +519,6 @@ pub fn start_proxy(cwd: &Path, log_path: &Path, argv: &[String], started: Starte
         .stderr(err)
         .spawn()
         .map_err(|e| format!("can't start the network proxy ({}): {e}", argv[0]))?;
-    if let Err(e) = started(child.id()) {
-        stop_process(&mut child);
-        return Err(e);
-    }
     let start = std::time::Instant::now();
     let listening = || sock.symlink_metadata().is_ok_and(|m| m.file_type().is_socket());
     while !listening() && start.elapsed() < std::time::Duration::from_secs(5) {
@@ -571,9 +561,8 @@ pub fn binding_socks(broker: Option<&[String]>, nix_relay: bool) -> Vec<&'static
 /// `~` expanded with the caller's HOME, [`BROKER_KEEP`]) and the nix relay (NIX: socat's argv and the script, written
 /// to `nix-relay` in CWD 0500, [`RELAY_KEEP`]), each in CWD with an environment of its own, their stderr in `LOG_PATH`
 /// (made afresh). Whatever is at a socket's or the script's name is removed first (a link is removed, never followed).
-/// Each child started is pushed to PROCS, then STARTED is told its pid, and each file made (sockets, the script) is
-/// pushed to FILES as it goes, so the caller stops and removes them whatever this returns. It waits up to 5 s for every
-/// socket. Nothing to start: nothing done.
+/// Each child started is pushed to PROCS and each file made (sockets, the script) to FILES as it goes, so the caller
+/// stops and removes them whatever this returns. It waits up to 5 s for every socket. Nothing to start: nothing done.
 /// The broker stops itself when the backend is gone (`orphaned`); the relay does not, and [`stop_helpers`] stops it.
 ///
 /// # Errors
@@ -585,7 +574,6 @@ pub fn start_bindings(
     nix: Option<(&[String], &str)>,
     procs: &mut Vec<Child>,
     files: &mut Vec<PathBuf>,
-    started: Started,
 ) -> Result<(), String> {
     use std::os::unix::fs::FileTypeExt as _;
     let socks = binding_socks(broker, nix.is_some());
@@ -615,19 +603,16 @@ pub fn start_bindings(
             .map_err(|e| format!("can't start the run's bindings ({}): {e}", argv[0]))
     };
     if let Some(b) = broker {
-        let c = spawn(&expand_key_files(b, &|n| std::env::var_os(n)), BROKER_KEEP)?;
-        let pid = c.id();
-        procs.push(c);
-        started(pid)?;
+        procs.push(spawn(
+            &expand_key_files(b, &|n| std::env::var_os(n)),
+            BROKER_KEEP,
+        )?);
     }
     if let Some((relay, script)) = nix {
         let path = cwd.join(NIX_SCRIPT);
         files.push(path.clone());
         write_new(&path, script.as_bytes(), 0o500).map_err(|e| e.to_string())?;
-        let c = spawn(relay, RELAY_KEEP)?;
-        let pid = c.id();
-        procs.push(c);
-        started(pid)?;
+        procs.push(spawn(relay, RELAY_KEEP)?);
     }
     let start = std::time::Instant::now();
     let up = || {

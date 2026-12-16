@@ -19,11 +19,13 @@ v2.14.0's `sandbox` on).
   `/run/pot/*.sock`, and the run's command can't end them. A nix run's VM shares the host's whole store read-only.
   With `git.fetch`, the seed keeps the clone's `remote.*.url` and `submodule.*.url` (without one, it holds no URL, as
   before). mkRoot's msb config gains `proxy`, `broker`, `shim`, `socat`, `setpriv`, `netClosure` and `shimClosure`.
-  Each helper leads a session of its own and is recorded in `msb/helpers.json` (pid, start time, boot; versioned) as
-  it starts, so `run`'s teardown, `after` and `cleanup` stop it and its workers (a broker's ssh, a relay's daemons)
-  whatever the config, after an upgrade too, and wherever they run, and confirm them gone: until then `after` stays
-  pending (75) and recovers nothing, and `cleanup` exits 1 keeping the folder; a `/proc` entry that can't be read
-  counts as unknown, never absent (msb network review 1, finding 3). Credentials, MCP, secret variables and siblings
+  The helpers run in a holder of their own: a user and PID namespace that keeps the host's network and filesystem,
+  recorded in `msb/helpers-holder` before any helper starts and ended with `run` (`--die-with-parent`). Ending its
+  PID 1 ends every helper and whatever they started, a broker's ssh or a relay's daemons, in whatever session,
+  orphans included, and its exit, awaited on a pidfd, confirms them all gone without a look at `/proc`. Until then
+  `after` stays pending (75) and recovers nothing, and `cleanup` exits 1 keeping the folder; a recorded holder whose
+  pid exited, runs in another namespace or is another user's is confirmed gone (msb network review 1, finding 3;
+  review 2, findings 2 to 5). Credentials, MCP, secret variables and siblings
   are still refused, and the guest has no `/run/pot/denials` yet.
   [The network and the relays](docs/reference/msb.md#the-network-and-the-relays).
 - **The broker's opt-in limits:** `broker.py --max-fetches N` and `--max-status N` answer a request read and allowed
@@ -64,6 +66,11 @@ v2.14.0's `sandbox` on).
   origin's, for every backend. With `git.fetch`, the msb seed also drops a kept URL that still carries one. The
   tracked `.gitmodules` itself is the run's content and is not changed.
   [The clone round trip](docs/reference/msb.md#the-clone-round-trip).
+- **The msb backend's holder is no longer kept for ever by other users' processes.** `cleanup` read every
+  process's `/proc` status to tell what runs in the run's PID namespace, so on a host mounting `/proc` with
+  `hidepid=1` another user's unreadable status kept the holder until its sleep ended. Another user's process is now
+  told by its `/proc/PID` owner (and a signal 0, which sends nothing) before anything of it is read; a recorded holder
+  whose pid another user's process took is confirmed gone. [Cleanup](docs/reference/msb.md#cleanup).
 
 ## v0.12.0 - 2026-12-15
 
