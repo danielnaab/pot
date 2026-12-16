@@ -342,10 +342,9 @@ pub fn occupants(h: &Holder) -> Result<Vec<i32>, String> {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
             continue;
         };
-        let status = read(&format!("/proc/{pid}/status"));
-        if occupant(h, uid, inner, pid, status, || {
-            probe(&format!("/proc/{pid}/ns/pid"))
-        })? {
+        let status = || read(&format!("/proc/{pid}/status"));
+        let ns = || probe(&format!("/proc/{pid}/ns/pid"));
+        if occupant(h, uid, inner, pid, || owner(pid, uid), status, ns)? {
             out.push(pid);
         }
     }
@@ -362,23 +361,60 @@ fn field<'a>(status: &'a [u8], name: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-/// Whether PID, its /proc status STATUS, is in the holder's namespace and not the holder's own (PID 1, the sleep, its
-/// parent INNER; without INNER that parent counts). A process of another uid is not (the namespace's user namespace
-/// maps only the caller's, and no process in it gains privileges), nor one with a single `NSpid` (the host's
-/// namespace); else its namespace (NS, read only then: a process of the caller's that is not dumpable can't be read)
-/// says. A process that exited is not; any status or namespace that can't be read is an error.
+/// Whose a process is, as far as `occupants` needs: the caller's, another user's, gone, or not told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    Caller,
+    Other,
+    Gone,
+    Unknown(String),
+}
+
+/// Whose PID is, without reading anything in its `/proc` directory (msb network review 2, the lead's follow-up:
+/// `hidepid=1` lets another user's `/proc/PID` be listed and its owner seen, never its `status`). A directory of UID's
+/// is the caller's. Any other is another user's process, or one of the caller's that is not dumpable (its directory
+/// shows as root's): a signal 0, which sends nothing, tells them apart (`EPERM`: no uid of the caller's).
+fn owner(pid: i32, uid: u32) -> Owner {
+    match fs::metadata(format!("/proc/{pid}")) {
+        Ok(m) if m.uid() == uid => return Owner::Caller,
+        Err(e) if exited(&e) => return Owner::Gone,
+        _ => {}
+    }
+    let Some(p) = rustix::process::Pid::from_raw(pid) else {
+        return Owner::Gone;
+    };
+    match rustix::process::test_kill_process(p) {
+        Ok(()) => Owner::Caller,
+        Err(rustix::io::Errno::SRCH) => Owner::Gone,
+        Err(rustix::io::Errno::PERM) => Owner::Other,
+        Err(e) => Owner::Unknown(format!("pid {pid}: {e}")),
+    }
+}
+
+/// Whether PID is in the holder's namespace and not the holder's own (PID 1, the sleep, its parent INNER; without
+/// INNER that parent counts). A process of another user's (OWNER says, before anything of it is read) is not: the
+/// namespace's user namespace maps only the caller's, and no process in it gains privileges. Else its /proc status
+/// (STATUS) says: another uid is not, nor one with a single `NSpid` (the host's namespace); else its namespace (NS,
+/// read only then: a process of the caller's that is not dumpable can't be read) says. A process that exited is not;
+/// any owner, status or namespace of the caller's process that can't be read is an error.
 pub fn occupant(
     h: &Holder,
     uid: u32,
     inner: Option<i32>,
     pid: i32,
-    status: Read,
+    owner: impl FnOnce() -> Owner,
+    status: impl FnOnce() -> Read,
     ns: impl FnOnce() -> Probe,
 ) -> Result<bool, String> {
     if pid == h.pid1 || pid == h.sleep || Some(pid) == inner {
         return Ok(false);
     }
-    let t = match status {
+    match owner() {
+        Owner::Caller => {}
+        Owner::Other | Owner::Gone => return Ok(false),
+        Owner::Unknown(e) => return Err(e),
+    }
+    let t = match status() {
         Read::Text(t) => t,
         Read::Gone => return Ok(false),
         Read::Unknown(e) => return Err(e),
@@ -563,6 +599,72 @@ fn end(h: &Holder, record: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// [`occupant`] for a process of the caller's, its STATUS as given.
+    fn occ(
+        h: &Holder,
+        uid: u32,
+        inner: Option<i32>,
+        pid: i32,
+        status: Read,
+        ns: impl FnOnce() -> Probe,
+    ) -> Result<bool, String> {
+        occupant(h, uid, inner, pid, || Owner::Caller, move || status, ns)
+    }
+
+    /// msb network review 2, the lead's follow-up (`hidepid=1`): another user's process is settled by its owner
+    /// before anything of it is read, so its unreadable status never keeps the holder; the caller's own (a directory
+    /// of its uid, or a non-dumpable one a signal 0 reaches) is read as before, and its unreadable status is still an
+    /// inspection failure. An owner that can't be told is one too.
+    #[test]
+    fn another_users_process_is_never_read() {
+        let h = Holder {
+            pid1: 100,
+            sleep: 102,
+            user: 1,
+            user2: 2,
+            pidns: 9,
+        };
+        let unreadable = || Read::Unknown("/proc/160/status: Permission denied".into());
+        let no_status = || -> Read { panic!("another user's status read") };
+        let no_ns = || -> Probe { panic!("another user's namespace read") };
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 160, || Owner::Other, no_status, no_ns),
+            Ok(false)
+        );
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 160, || Owner::Gone, no_status, no_ns),
+            Ok(false)
+        );
+        assert_eq!(
+            occupant(&h, 1000, Some(101), 160, || Owner::Caller, unreadable, no_ns),
+            Err("/proc/160/status: Permission denied".into())
+        );
+        assert!(
+            occupant(
+                &h,
+                1000,
+                Some(101),
+                160,
+                || Owner::Unknown("pid 160: EIO".into()),
+                no_status,
+                no_ns
+            )
+            .is_err()
+        );
+        // the real thing: this test's own process is the caller's; one that exited is gone
+        let me = i32::try_from(std::process::id()).unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        assert_eq!(owner(me, uid), Owner::Caller);
+        let mut done = Command::new("true").spawn().unwrap();
+        let gone = i32::try_from(done.id()).unwrap();
+        done.wait().unwrap();
+        assert_eq!(owner(gone, uid), Owner::Gone);
+        // kthreadd, root's, where this test sees it (not in a PID namespace of its own): another user's
+        if uid != 0 && fs::metadata("/proc/2").is_ok_and(|m| m.uid() != uid) {
+            assert_eq!(owner(2, uid), Owner::Other);
+        }
+    }
+
     /// Whatever else is in the holder's namespace counts, named or not; the holder's own three never do; a process of
     /// another uid or of the host's namespace is not in it; one that exited is absent; anything that can't be read is
     /// an inspection failure, never absence (review round 5, finding 1).
@@ -582,43 +684,28 @@ mod tests {
         let never = || -> Probe { panic!("the namespace read when the status settled it") };
         // the holder's own
         for pid in [100, 101, 102] {
-            assert_eq!(
-                occupant(&h, 1000, Some(101), pid, st(1000, "5 2"), is(9)),
-                Ok(false)
-            );
+            assert_eq!(occ(&h, 1000, Some(101), pid, st(1000, "5 2"), is(9)), Ok(false));
         }
         // the inner bubblewrap unknown: it counts, so the holder stays
-        assert_eq!(occupant(&h, 1000, None, 101, st(1000, "101 2"), is(9)), Ok(true));
+        assert_eq!(occ(&h, 1000, None, 101, st(1000, "101 2"), is(9)), Ok(true));
         // a machine, whatever its name, in the namespace
-        assert_eq!(
-            occupant(&h, 1000, Some(101), 140, st(1000, "140 7"), is(9)),
-            Ok(true)
-        );
+        assert_eq!(occ(&h, 1000, Some(101), 140, st(1000, "140 7"), is(9)), Ok(true));
         // another namespace; another uid; the host's namespace; exited
+        assert_eq!(occ(&h, 1000, Some(101), 141, st(1000, "141 7"), is(8)), Ok(false));
+        assert_eq!(occ(&h, 1000, Some(101), 142, st(0, "142 7"), never), Ok(false));
+        assert_eq!(occ(&h, 1000, Some(101), 143, st(1000, "143"), never), Ok(false));
+        assert_eq!(occ(&h, 1000, Some(101), 144, Read::Gone, never), Ok(false));
         assert_eq!(
-            occupant(&h, 1000, Some(101), 141, st(1000, "141 7"), is(8)),
-            Ok(false)
-        );
-        assert_eq!(
-            occupant(&h, 1000, Some(101), 142, st(0, "142 7"), never),
-            Ok(false)
-        );
-        assert_eq!(
-            occupant(&h, 1000, Some(101), 143, st(1000, "143"), never),
-            Ok(false)
-        );
-        assert_eq!(occupant(&h, 1000, Some(101), 144, Read::Gone, never), Ok(false));
-        assert_eq!(
-            occupant(&h, 1000, Some(101), 145, st(1000, "145 3"), || Probe::Gone),
+            occ(&h, 1000, Some(101), 145, st(1000, "145 3"), || Probe::Gone),
             Ok(false)
         );
         // not told: errors, never absence
-        let e = occupant(&h, 1000, Some(101), 146, st(1000, "146 3"), || {
+        let e = occ(&h, 1000, Some(101), 146, st(1000, "146 3"), || {
             Probe::Unknown("/proc/146/ns/pid: Permission denied".into())
         });
         assert_eq!(e, Err("/proc/146/ns/pid: Permission denied".into()));
         assert!(
-            occupant(
+            occ(
                 &h,
                 1000,
                 Some(101),
@@ -628,12 +715,12 @@ mod tests {
             )
             .is_err()
         );
-        assert!(occupant(&h, 1000, Some(101), 148, Read::Text("Name:\tx\n".into()), never).is_err());
+        assert!(occ(&h, 1000, Some(101), 148, Read::Text("Name:\tx\n".into()), never).is_err());
         // a Name that is not UTF-8 (any process may name itself so): the ASCII fields are read all the same
         let mut odd = b"Name:\t\xff\xfeodd\n".to_vec();
         odd.extend_from_slice(b"Uid:\t1000\t1000\t1000\t1000\nNSpid:\t150 7\nPPid:\t1\n");
         assert_eq!(
-            occupant(&h, 1000, Some(101), 150, Read::Text(odd.clone()), is(9)),
+            occ(&h, 1000, Some(101), 150, Read::Text(odd.clone()), is(9)),
             Ok(true)
         );
         let host = [
@@ -641,13 +728,10 @@ mod tests {
             b"Uid:\t1000\t1000\t1000\t1000\nNSpid:\t151\n",
         ]
         .concat();
-        assert_eq!(
-            occupant(&h, 1000, Some(101), 151, Read::Text(host), never),
-            Ok(false)
-        );
+        assert_eq!(occ(&h, 1000, Some(101), 151, Read::Text(host), never), Ok(false));
         // a missing field is still an error
         let no_nspid = [b"Name:\t\xff\n".as_slice(), b"Uid:\t1000\t1000\t1000\t1000\n"].concat();
-        assert!(occupant(&h, 1000, Some(101), 152, Read::Text(no_nspid), never).is_err());
+        assert!(occ(&h, 1000, Some(101), 152, Read::Text(no_nspid), never).is_err());
         assert_eq!(field(&odd, "PPid:"), Some("1"));
         assert_eq!(field(&odd, "Gid:"), None);
         // which errors are an exit

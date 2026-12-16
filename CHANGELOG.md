@@ -66,6 +66,11 @@ v2.14.0's `sandbox` on).
   origin's, for every backend. With `git.fetch`, the msb seed also drops a kept URL that still carries one. The
   tracked `.gitmodules` itself is the run's content and is not changed.
   [The clone round trip](docs/reference/msb.md#the-clone-round-trip).
+- **The msb backend's holder is no longer kept for ever by other users' processes.** `cleanup` read every
+  process's `/proc` status to tell what runs in the run's PID namespace, so on a host mounting `/proc` with
+  `hidepid=1` another user's unreadable status kept the holder until its sleep ended. Another user's process is now
+  told by its `/proc/PID` owner (and a signal 0, which sends nothing) before anything of it is read; a recorded holder
+  whose pid another user's process took is confirmed gone. [Cleanup](docs/reference/msb.md#cleanup).
 
 ## v0.12.0 - 2026-12-15
 

@@ -50,8 +50,10 @@ in
     pot-msb = msbPackage;
     pot-container-test = craneLib.cargoTest (commonArgs // {
       inherit cargoArtifacts;
-      # unshare: the guest's scripts are tested in a PID namespace of their own (backends/msb/src/guest.rs)
-      nativeBuildInputs = lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linux;
+      # unshare: the guest's scripts are tested in a PID namespace of their own (backends/msb/src/guest.rs);
+      # bubblewrap: the helpers' holder is started for real (backends/msb/src/holder.rs), util-linux's setsid in it
+      nativeBuildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.util-linux pkgs.bubblewrap ];
+      POT_TEST_BWRAP = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.bubblewrap}/bin/bwrap";
     });
     pot-container-clippy = craneLib.cargoClippy (commonArgs // {
       inherit cargoArtifacts;

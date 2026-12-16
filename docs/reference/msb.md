@@ -455,8 +455,12 @@ Then:
    processes. Anything else there, a machine whatever its name or an msb client, keeps both: `kept the run's holder
    (pid N): its VM still runs, which cleanup could not establish stopped (pid M in its namespace)`; so does a
    namespace that can't be fully inspected (`… what runs in it can't be told: …`: any error listing `/proc` or
-   reading a process's status or namespace but its exit; a process of another uid, or with a single `NSpid`, is
-   not in it), and a record that can't be read. The holder is ended with SIGKILL through a pidfd and its exit
+   reading a status or namespace of a process of the caller's but its exit; a process of another uid, or with a
+   single `NSpid`, is not in it), and a record that can't be read. Another user's process is told by its owner
+   before anything in its `/proc` directory is read: the directory's owner (which `hidepid=1` still shows), and for
+   one that is not the caller's uid a signal 0, which sends nothing (`EPERM`: another user's; else one of the
+   caller's that is not dumpable, whose directory shows as root's). So on a host mounting `/proc` with `hidepid=1`
+   or `hidepid=2`, other users' processes never keep the holder. The holder is ended with SIGKILL through a pidfd and its exit
    awaited on the pidfd; only then does its record go (`… still runs 10 s after SIGKILL` keeps both). This is done
    before step 3. Then
    `create.argv`, and, once the VM is gone for certain, `plan.json`, `started`, `created`, `name` and `msb/home`, and
