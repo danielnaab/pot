@@ -740,6 +740,25 @@ does not know is an error.
   run's stderr and the denials file:
   `pot (work): the run tried ssh HOST git-receive-pack '…': only git-upload-pack (fetch) is brokered; push from the host`,
   and `pot (work): the run tried git fetch URL (not a bound git.fetch remote): pot why HOST`.
+  - **What a remote allows** is what host ssh will run: the ssh user, host and port, and the path sent to
+    `git-upload-pack`, never a folded identity key. A `remote` is an `ssh://` URL, the scp form `user@host:path`, or a
+    key `host[:port]/path`; `*` and `?` match. **The user** a remote names must be the fetch's exactly; a remote with
+    no user allows a fetch with none (ssh's own default: your ssh config's, or your name), and on github.com,
+    gitlab.com, codeberg.org and bitbucket.org also `git`, their one ssh user. Write the user: `ssh://git@host/…`.
+    **The host** matches case-insensitively; **the port** is 22 when either leaves it out. **The path** is the one git
+    sends: an `ssh://` URL's from its `/` (`/~…` as `~…`, git's rule), the scp form's as written, so
+    `alice@host:repos/*` (under alice's home) is not `ssh://alice@host/repos/*`. It must match exactly, but for a
+    trailing `/`; a path with a `.` or `..` part is refused, so `*` never climbs out of its folder. On those four
+    forges, where the key alone chooses the account, a leading `/`, a `.git` suffix and case are ignored as well:
+    `git@github.com:O/R.git` is `ssh://git@github.com/o/r`.
+  - **Each binding's key is its own.** A fetch runs with the key (`key.file`, or the agent's keys) of the binding
+    whose remote allows it, and only that key. When several bindings allow it and their keys differ, it is refused,
+    `pot (work): the run tried git fetch URL: it matches N git.fetch bindings with different keys, so its account
+    would be a guess: narrow their remotes`; bindings that agree on the key are one.
+  - **Host ssh lives only as long as its fetch.** It runs in a process group of its own; when the fetch ends, the
+    run's end of it is gone, or the broker stops (`run` gone, or SIGTERM), the broker kills the group and reaps ssh
+    before it takes another fetch in its place (pot-msb's `--max-fetches`), and on Linux ssh dies with the broker
+    even when the broker is killed (`PR_SET_PDEATHSIG`). The status relay's host `workmux` alike.
 - **`credential`:** `pot` reads the value on the host when the run starts. With `via = "env"` (the default) it
   sets the value as the request's `env` variables. With `via = "file"` (since 0.2.0) it writes the value to
   `/run/pot/secrets/NAME`, a file of the run's own (mode 400, your user's, read-only to the run and seen by no
@@ -1515,7 +1534,7 @@ every repository, and leaves that part out when the context includes none.
 `{ "version": 1, "target", "kind", "reach", "reached", "context", "text" }`. It exits 0 when the target is reached,
 1 when it is not. `kind` is `network` (a host, `HOST:PORT`, or an `https://`, `http://` or `git://` URL, reached
 when an effective network item matches), `git.fetch` (an `ssh://` URL or the scp form, reached when a `git.fetch`
-binding covers its remote) or `file` (a `file://` URL or a path, reached when the run sees it: in a workspace,
+binding's remote allows it as the broker would: [the user, port and path](#capabilities)) or `file` (a `file://` URL or a path, reached when the run sees it: in a workspace,
 granted, generated, in the store or under `/run/pot`; not when hidden, not in the run, or requested but not
 granted). pot classifies the target once, for the text answer and for `--json`, so a git URL never gets a path's
 answer. A bare word that names an existing path (`flake.nix`, a folder `nix`) is answered as a path only, in text

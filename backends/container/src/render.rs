@@ -3816,6 +3816,7 @@ mod tests {
                     "git.sock",
                     "--ssh",
                     "/run/current-system/sw/bin/ssh",
+                    "--binding",
                     "--remote",
                     "ssh://git@fake.example/*",
                     "--remote",

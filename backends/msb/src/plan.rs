@@ -963,7 +963,8 @@ mod tests {
             p.helpers.broker.as_ref().unwrap().join(" "),
             "/nix/store/y-python/bin/python3 -I -S /nix/store/q-pot/broker.py --context dispatch --denials /r/denials \
              --status relay.sock --workmux /nix/store/m-workmux/bin/workmux --pane %7 --max-status 4 \
-             --git git.sock --ssh /nix/store/s-ssh/bin/ssh --remote ssh://git@fake.example/* --max-fetches 8"
+             --git git.sock --ssh /nix/store/s-ssh/bin/ssh --binding --remote ssh://git@fake.example/* \
+             --max-fetches 8"
         );
         assert_eq!(
             p.helpers.nix_relay.as_ref().unwrap().join(" "),

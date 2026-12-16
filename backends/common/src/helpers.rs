@@ -169,7 +169,8 @@ pub struct BrokerLimits {
 
 /// pot's broker as bwrap's `start_bindings` starts it, in the helpers' folder (its sockets relative there):
 /// status.relay's socket and host workmux (`/bin/false` when the host has none) aimed at the caller's pane; git.fetch's
-/// socket, host ssh, each binding's remotes and key file (as written: [`expand_key_files`] expands its `~` at run).
+/// socket, host ssh, and for each binding `--binding`, its remotes and its key file (as written: [`expand_key_files`]
+/// expands its `~` at run).
 /// Each limit in LIMITS follows its binding's arguments, only with that binding.
 #[must_use]
 #[allow(clippy::many_single_char_names)] // p, l, v, w: the policy, launch, argv, workmux (bwrap.py's names)
@@ -213,6 +214,9 @@ pub fn broker_argv(
         v.extend(["--git".to_string(), "git.sock".into(), "--ssh".into()]);
         v.push(l.host_tools.ssh.clone().unwrap_or_default());
         for b in caps("git.fetch") {
+            // one group per binding, its remotes and its own key file: the broker runs a fetch with the key of the
+            // binding that allows it, never another's (msb network review 1, finding 1)
+            v.push("--binding".into());
             for r in b.remotes.iter().flatten() {
                 v.extend(["--remote".to_string(), r.clone()]);
             }
@@ -706,7 +710,37 @@ mod tests {
             v.join(" "),
             "/py -I -S /b.py --context review --denials /r/denials --status relay.sock --workmux \
              /nix/store/4w3kq0c3l2v2m1xz8ls6n5p0qk7d9r1a-workmux-0.1.0/bin/workmux --pane %3 --git git.sock --ssh \
-             /run/current-system/sw/bin/ssh --remote ssh://git@github.com/u/*"
+             /run/current-system/sw/bin/ssh --binding --remote ssh://git@github.com/u/*"
+        );
+    }
+
+    /// msb network review 1, finding 1: each git.fetch binding is a group of its own, `--binding`, its remotes and its
+    /// key file, so the broker runs a fetch with the key of the binding that allows it (once a flat list, where the
+    /// broker kept the last key file for every remote).
+    #[test]
+    fn each_git_fetch_binding_is_a_group_with_its_own_key() {
+        let (_, l) = relays();
+        let mut policy: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/reference/container/prepare.in/relays/policy.json"
+        ))
+        .unwrap();
+        let all = policy["bindings"].as_array_mut().unwrap();
+        let at = all.iter().position(|x| x["capability"] == "git.fetch").unwrap();
+        let mut one = all.remove(at);
+        let mut two = one.clone();
+        one["remotes"] = serde_json::json!(["ssh://git@a.example/*", "git@c.example:x/*"]);
+        one["key"] = serde_json::json!({ "file": "~/.ssh/id_a" });
+        two["remotes"] = serde_json::json!(["ssh://git@b.example/*"]);
+        two["key"] = serde_json::json!({ "agent": true });
+        all.extend([one, two]);
+        let p = crate::policy::decode(policy).unwrap();
+        let v = broker_argv("/py", "/b.py", &p, &l, "/r/denials", BrokerLimits::default()).join(" ");
+        assert!(
+            v.ends_with(
+                "--git git.sock --ssh /run/current-system/sw/bin/ssh --binding --remote ssh://git@a.example/* \
+                 --remote git@c.example:x/* --key-file ~/.ssh/id_a --binding --remote ssh://git@b.example/*"
+            ),
+            "{v}"
         );
     }
 

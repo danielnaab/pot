@@ -26,6 +26,28 @@ v2.14.0's `sandbox` on).
   while N of its kind run `ERR busy: N fetches at once` (`… status updates at once`) and close it, before ssh or
   workmux starts. pot-msb will pass them; bubblewrap and the container don't, and are unchanged.
 
+### Fixed
+
+- **git.fetch allows what host ssh runs, with its own binding's key** (every backend: bubblewrap, the container and
+  msb, which start the same broker). The broker matched a fetch by its folded identity key, which drops the ssh user
+  and folds a path's case and `.git`, then ran ssh with the user and path the run gave: a grant for
+  `alice@host:/srv/x` let the run fetch `bob@host:/srv/x` with your credentials. Now the ssh user must be the one the
+  remote names (a remote with none allows none, or `git` on github.com, gitlab.com, codeberg.org and bitbucket.org),
+  the port must match, and the path git sends must match exactly but for a trailing `/` (scp paths stay relative, no
+  `.` or `..` part); only on those four forges are a leading `/`, `.git` and case ignored. The launchers passed every
+  git.fetch binding's remotes and key files as one list, and the broker used the last key for all: now each binding
+  is a group (`--binding --remote … [--key-file F]`), a fetch runs with the key of the binding that allows it, and one
+  that bindings with different keys allow is refused (`… matches N git.fetch bindings with different keys …`). A
+  remote that relied on a userless pattern for `git@` URLs off those forges, or on case or `.git` folding there, is
+  now refused: write the remote as the URLs are written. `pot why` answers git URLs the same way.
+  [git.fetch](docs/reference/pot.md#capabilities).
+- **The broker's workers end with their request and with the broker** (every backend). Host ssh (a fetch) and host
+  workmux (a status update) each run in a process group of their own; when the request ends, the run's end of it is
+  gone mid-fetch or mid-handshake, or anything fails, the broker kills the group and reaps the worker before its place
+  is free, so `--max-fetches` and `--max-status` bound live processes. On SIGTERM, or when its parent is gone, the
+  broker kills and reaps every worker first, and on Linux a worker dies with the broker even when the broker is killed
+  (`PR_SET_PDEATHSIG`). A guest's EOF while ssh is still sending still ends nothing early.
+
 ## v0.12.0 - 2026-12-15
 
 ### Added

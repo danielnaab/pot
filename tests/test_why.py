@@ -23,6 +23,10 @@ class Reach(unittest.TestCase):
             ("http://github.com/o/r", ("network", "github.com:80", False)),
             ("ssh://forgejo@platform-vm:2222/daniel/graft.git", ("git.fetch", "platform-vm:2222/daniel/graft", True)),
             ("git@github.com:o/r.git", ("git.fetch", "github.com/o/r", False)),
+            # as the broker allows it: the user and the port are the binding's (msb network review 1, finding 1)
+            ("ssh://bob@platform-vm:2222/daniel/graft.git", ("git.fetch", "platform-vm:2222/daniel/graft", False)),
+            ("ssh://platform-vm:2222/daniel/graft.git", ("git.fetch", "platform-vm:2222/daniel/graft", False)),
+            ("forgejo@platform-vm:daniel/graft.git", ("git.fetch", "platform-vm/daniel/graft", False)),
             ("file:///", ("file", "/", None)),     # a path: why_json answers it from the policy
         ]:
             self.assertEqual(pot.reach_of(POLICY, t), want, t)

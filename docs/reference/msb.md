@@ -297,10 +297,14 @@ Only the routes the policy carries out are given; any other port is reset.
 is short whatever the run folder's length; `after`'s `msb start` binds it again, made again (empty) when it went.
 The helpers run there, the container backend's own (`pot_backend::helpers`): the proxy with `--denials
 RUNDIR/denials`, its log `RUNDIR/proxy.log`; the broker (`--status relay.sock --workmux W --pane PANE`, `--git
-git.sock --ssh SSH --remote …`), its log and the nix relay's `RUNDIR/bindings.log`; the nix relay as `setpriv
+git.sock --ssh SSH --binding --remote … [--key-file F]`, one `--binding` group per git.fetch binding), its log and the
+nix relay's `RUNDIR/bindings.log`; the nix relay as `setpriv
 --pdeathsig TERM -- socat … UNIX-LISTEN:nix.sock,…,max-children=8 EXEC:./nix-relay`, its script written there
 (0500): `exec NIX daemon --stdio --force-untrusted …`. A `run` killed with SIGKILL leaves the proxy and the broker
-to stop themselves (orphaned) and the nix relay to its `--pdeathsig`; `after` and `cleanup` stop any left.
+to stop themselves (orphaned) and the nix relay to its `--pdeathsig`; `after` and `cleanup` stop any left. The
+broker's workers (host ssh for a fetch, host workmux for a status update) each lead a process group of their own, keep
+the broker's working folder (`RUNDIR/msb/vsock`), and die with the broker (`PR_SET_PDEATHSIG`); the broker kills and
+reaps them when stopped (SIGTERM) or orphaned ([git.fetch](pot.md#capabilities)).
 
 **The guest's relays** run as guest root, started by `RELAYS` after the pins: one `setsid -f socat` per route
 (`TCP-LISTEN:3128,bind=127.0.0.1,fork` or `UNIX-LISTEN:/run/pot/NAME.sock,fork,mode=600` owned by the run's user,

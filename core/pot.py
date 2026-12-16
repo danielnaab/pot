@@ -4104,8 +4104,11 @@ def reach_of(policy, target):
         key = C.normalise_origin(t)
         if not key:
             return None
+        # reached as the broker allows it (C.fetch_allows: the user, host, port and path git would send), never by
+        # the folded key, which drops the user (msb network review 1, finding 1)
         remotes = [r for b in policy.get("bindings") or [] if b.get("capability") == "git.fetch" for r in b.get("remotes") or []]
-        return "git.fetch", key, any(fnmatch.fnmatchcase(key, C.pattern_key(r)) for r in remotes)
+        sent = C.ssh_remote(t)
+        return "git.fetch", key, bool(sent) and any(C.fetch_allows(r, *sent) for r in remotes)
     if "/" not in t and ("." in t or ":" in t):
         hp = hostport(t, 443)
         if hp is None:
