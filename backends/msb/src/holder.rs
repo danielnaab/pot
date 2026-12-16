@@ -1,8 +1,10 @@
 //! The run's holder: the PID namespace every msb process of the run's VM shares (confine.rs, [`Confine::holder_argv`]).
 //!
-//! `msb/holder` records it: PID 1's host pid, the sleep's, and the inode of each namespace (the holder's user
-//! namespace, the inner one, the PID namespace), so a later `after` or `cleanup` joins it only while it is the same
-//! holder, never a process that took a pid again.
+//! `msb/holder` records it: PID 1's host pid, the sleep's, the inode of each namespace (the holder's user namespace,
+//! the inner one, the PID namespace), the boot id and PID 1's start time ([`Since`]), so a later `after` or `cleanup`
+//! joins or signals it only while it is the same holder, never a process that took a pid, or a namespace that took an
+//! inode, again (msb network review 3, finding 2). A record is written whole ([`write_whole`]): one is there whole, or
+//! not at all (finding 4).
 //!
 //! The helpers' holder ([`Helpers`], `msb/helpers-holder`, the same record) is a second one, around the host helpers
 //! (msb network review 2): PID 1 and its sleep, in a user namespace of their own, with the host's network
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use pot_backend::files::{read_own, write_new};
+use pot_backend::files::{read_own, write_whole};
 
 use crate::confine::Ns;
 
@@ -45,27 +47,55 @@ pub struct Holder {
     pub user: u64,
     pub user2: u64,
     pub pidns: u64,
+    /// Which PID 1 it is, beyond its pid and its namespace's inode, both of which Linux reuses (msb network review 3,
+    /// finding 2).
+    pub since: Since,
+}
+
+/// What tells a holder's PID 1 from a process that took its pid and namespace inode again (msb network review 3,
+/// finding 2): a reboot, or pids wrapping, can give a new namespace of the caller's the recorded pid and inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Since {
+    /// The boot it ran in (`/proc/sys/kernel/random/boot_id`) and its PID 1's start time (`/proc/PID/stat`'s field
+    /// 22, clock ticks since that boot): a pid and a start time name one process in a boot.
+    Boot { boot: u128, start: u64 },
+    /// A record of pot v0.12.0's, which has neither: when it was written (its mtime, seconds since the epoch). The
+    /// holder's PID 1 started before its record was written, and a process that took its pid again (or any process
+    /// after a reboot) started after: [`legacy_is_it`].
+    Written(i64),
 }
 
 impl Holder {
-    /// `msb/holder`'s text.
+    /// `msb/holder`'s text: seven fields, the boot id and the start time last (a record of v0.12.0's, five, is
+    /// written back as it was, so a record is still recognised byte for byte).
     pub fn line(&self) -> String {
-        format!(
-            "{} {} {} {} {}\n",
+        let head = format!(
+            "{} {} {} {} {}",
             self.pid1, self.sleep, self.user, self.user2, self.pidns
-        )
+        );
+        match self.since {
+            Since::Boot { boot, start } => format!("{head} {} {start}\n", uuid(boot)),
+            Since::Written(_) => format!("{head}\n"),
+        }
     }
 
-    /// [`Holder::line`] read back, strictly: five numbers, the pids past 1.
-    pub fn parse(s: &str) -> Option<Holder> {
-        let f: Vec<&str> = s.strip_suffix('\n')?.split(' ').collect();
-        let [pid1, sleep, user, user2, pidns] = f.as_slice() else {
-            return None;
+    /// [`Holder::line`] read back, strictly: five numbers, the pids past 1, then a boot id and a start time; or, a
+    /// record of v0.12.0's, the five numbers alone, written at WRITTEN (its mtime).
+    pub fn parse(s: &str, written: i64) -> Option<Holder> {
+        let fields: Vec<&str> = s.strip_suffix('\n')?.split(' ').collect();
+        let (head, since) = match fields.as_slice() {
+            [head @ .., boot, start] if head.len() == 5 => (
+                head,
+                Since::Boot {
+                    boot: parse_uuid(boot)?,
+                    start: num(start)?,
+                },
+            ),
+            head if head.len() == 5 => (head, Since::Written(written)),
+            _ => return None,
         };
-        let num = |x: &str| {
-            (!x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| x.parse::<u64>().ok())
-                .flatten()
+        let [pid1, sleep, user, user2, pidns] = head else {
+            return None;
         };
         let pid = |x: &str| num(x).and_then(|n| i32::try_from(n).ok()).filter(|p| *p > 1);
         Some(Holder {
@@ -74,8 +104,70 @@ impl Holder {
             user: num(user)?,
             user2: num(user2)?,
             pidns: num(pidns)?,
+            since,
         })
     }
+}
+
+/// A decimal number, digits only.
+fn num(x: &str) -> Option<u64> {
+    (!x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| x.parse::<u64>().ok())
+        .flatten()
+}
+
+/// A boot id as the kernel writes it: 36 characters, lowercase hex in groups of 8, 4, 4, 4 and 12.
+fn parse_uuid(s: &str) -> Option<u128> {
+    let b = s.as_bytes();
+    let shape = b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        });
+    shape
+        .then(|| u128::from_str_radix(&s.replace('-', ""), 16).ok())
+        .flatten()
+}
+
+fn uuid(n: u128) -> String {
+    let h = format!("{n:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+/// This boot's id.
+///
+/// # Errors
+///
+/// It can't be read, or is not a boot id.
+pub fn boot_id() -> Result<u128, String> {
+    let p = "/proc/sys/kernel/random/boot_id";
+    let t = fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+    parse_uuid(t.trim_end()).ok_or_else(|| format!("{p}: not a boot id"))
+}
+
+/// A `/proc/PID/stat`'s start time (field 22), read past the command's name (which may hold spaces and parentheses).
+fn started(stat: &[u8]) -> Option<u64> {
+    let close = stat.iter().rposition(|b| *b == b')')?;
+    let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
+    // after the name: field 3 (the state) on
+    num(rest.split_whitespace().nth(22 - 3)?)
+}
+
+/// Whether a v0.12.0 record written at WRITTEN can be the holder whose PID 1 started START ticks after this boot,
+/// which began at BTIME (`/proc/stat`), at HZ ticks a second: only when it started no later than the record was
+/// written (2 s of slack: the boot time is whole seconds). A process that took its pid again started after the holder
+/// exited, so after its record; so did every process after a reboot.
+#[must_use]
+pub fn legacy_is_it(written: i64, start: u64, btime: i64, hz: u64) -> bool {
+    let at = btime.saturating_add(i64::try_from(start / hz.max(1)).unwrap_or(i64::MAX));
+    at <= written.saturating_add(2)
 }
 
 /// The holder's namespaces, open in this process and inheritable: bubblewrap's `--userns`, `--userns2` and `--pidns`
@@ -123,7 +215,7 @@ pub fn attach(h: &Holder) -> Result<Option<Joined>, String> {
         Err(e) => return Err(format!("pid {}: {e}", h.pid1)),
     };
     // with the pidfd held, the pid is PID 1's or no one's
-    if !there(h.pid1, h.pidns)? {
+    if !there(h)? {
         return Ok(None);
     }
     let joined = join(h)?;
@@ -140,21 +232,59 @@ pub fn join(h: &Holder) -> Result<Joined, String> {
     })
 }
 
-/// Whether PID 1 at PID1 is the recorded holder's, whose PID namespace is PIDNS: `false` when it has exited, runs in
-/// another namespace (a process of the caller's that took the pid again), or is another user's. A holder is the
-/// caller's and dumpable, so its namespace can be read: one that can't, whose `/proc/PID` belongs to another uid
-/// (`ENOENT` with `hidepid=2`), is not it (msb network review 2, finding 5: an unrelated process that took the pid,
-/// root's say, never keeps a teardown pending). `Err` when neither can be established.
-fn there(pid1: i32, pidns: u64) -> Result<bool, String> {
-    match probe(&format!("/proc/{pid1}/ns/pid")) {
-        Probe::Gone => Ok(false),
-        Probe::Is(n) => Ok(n == pidns),
-        Probe::Unknown(e) => match fs::metadata(format!("/proc/{pid1}")) {
-            Ok(m) if m.uid() != rustix::process::getuid().as_raw() => Ok(false),
-            Err(x) if exited(&x) => Ok(false),
-            _ => Err(e),
-        },
+/// Whether H's PID 1 still runs: `false` when it has exited, runs in another namespace (a process of the caller's that
+/// took the pid again), or is another user's. A holder is the caller's and dumpable, so its namespace can be read: one
+/// that can't, whose `/proc/PID` belongs to another uid (`ENOENT` with `hidepid=2`), is not it (msb network review 2,
+/// finding 5: an unrelated process that took the pid, root's say, never keeps a teardown pending). In its namespace,
+/// it is still `false` when the record is of another boot, or the process started at another time (msb network
+/// review 3, finding 2: Linux reuses both the pid and the namespace's inode, after a reboot or once pids wrap, so a
+/// new namespace of the caller's can match both); a v0.12.0 record, with neither, by [`legacy_is_it`]. Called with a
+/// pidfd of PID 1 open ([`attach`], [`kill`]), the start time is read after the pidfd was opened, so a match is the
+/// process the pidfd holds: the holder ran from before its record was written until the read. `Err` when it can't be
+/// established.
+fn there(h: &Holder) -> Result<bool, String> {
+    let (pid1, pidns) = (h.pid1, h.pidns);
+    if let Since::Boot { boot, .. } = h.since {
+        if boot != boot_id()? {
+            return Ok(false);
+        }
     }
+    let same = match probe(&format!("/proc/{pid1}/ns/pid")) {
+        Probe::Gone => false,
+        Probe::Is(n) => n == pidns,
+        Probe::Unknown(e) => match fs::metadata(format!("/proc/{pid1}")) {
+            Ok(m) if m.uid() != rustix::process::getuid().as_raw() => false,
+            Err(x) if exited(&x) => false,
+            _ => return Err(e),
+        },
+    };
+    if !same {
+        return Ok(false);
+    }
+    let path = format!("/proc/{pid1}/stat");
+    let start = match read(&path) {
+        Read::Text(t) => started(&t).ok_or_else(|| format!("{path}: no start time"))?,
+        Read::Gone => return Ok(false),
+        Read::Unknown(e) => return Err(e),
+    };
+    match h.since {
+        Since::Boot { start: s, .. } => Ok(s == start),
+        Since::Written(at) => Ok(legacy_is_it(
+            at,
+            start,
+            btime()?,
+            rustix::param::clock_ticks_per_second(),
+        )),
+    }
+}
+
+/// When this boot began, in seconds since the epoch (`/proc/stat`'s `btime`).
+fn btime() -> Result<i64, String> {
+    let t = fs::read_to_string("/proc/stat").map_err(|e| format!("/proc/stat: {e}"))?;
+    t.lines()
+        .find_map(|l| l.strip_prefix("btime "))
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| "/proc/stat: no btime".to_string())
 }
 
 fn ino(path: &str) -> Option<u64> {
@@ -200,9 +330,10 @@ pub fn start(argv: &[String], nest: Nest) -> Result<(Holder, Child), String> {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("can't run {}: {e}", argv[0]))?;
+    let boot = boot_id()?;
     let start = Instant::now();
     loop {
-        if let Some(h) = found(child.id(), nest) {
+        if let Some(h) = found(child.id(), nest, boot) {
             // its stderr goes nowhere from now on: bubblewrap says nothing more while the sleep runs
             drop(child.stderr.take());
             return Ok((h, child));
@@ -229,8 +360,9 @@ pub fn start(argv: &[String], nest: Nest) -> Result<(Holder, Child), String> {
     }
 }
 
-/// The holder under bubblewrap's host process OUTER, once its sleep runs (for the VM's, in an inner user namespace).
-fn found(outer: u32, nest: Nest) -> Option<Holder> {
+/// The holder under bubblewrap's host process OUTER, once its sleep runs (for the VM's, in an inner user namespace),
+/// in the boot BOOT.
+fn found(outer: u32, nest: Nest, boot: u128) -> Option<Holder> {
     let pid1 = *children(outer).first()?;
     if nest == Nest::Helpers {
         let sleep = *children(pid1).first()?;
@@ -239,16 +371,22 @@ fn found(outer: u32, nest: Nest) -> Option<Holder> {
         // bubblewrap has made the namespaces and execed the sleep (it is no longer bubblewrap's fork)
         let mine = fs::read_link(format!("/proc/{pid1}/exe")).ok()?;
         let made = user != ino("/proc/self/ns/user")? && pidns != ino("/proc/self/ns/pid")?;
-        return (made
+        (made
             && fs::read_link(format!("/proc/{sleep}/exe")).ok()? != mine
             && ino(&format!("/proc/{sleep}/ns/user")) == Some(user)
             && ino(&format!("/proc/{sleep}/ns/pid")) == Some(pidns))
-        .then_some(Holder {
-            pid1: i32::try_from(pid1).ok()?,
+        .then_some(())?;
+        let pid1 = i32::try_from(pid1).ok()?;
+        return Some(Holder {
+            pid1,
             sleep: i32::try_from(sleep).ok()?,
             user,
             user2: user,
             pidns,
+            since: Since::Boot {
+                boot,
+                start: stamp(pid1, pidns)?,
+            },
         });
     }
     let inner = *children(pid1).first()?;
@@ -259,13 +397,38 @@ fn found(outer: u32, nest: Nest) -> Option<Holder> {
     // the inner bubblewrap has made its namespaces, and the sleep runs (not bubblewrap still setting up)
     let exe = fs::read_link(format!("/proc/{sleep}/exe")).ok()?;
     let is_bwrap = fs::read_link(format!("/proc/{inner}/exe")).ok()? == exe;
-    (user2 != user && !is_bwrap && ino(&format!("/proc/{sleep}/ns/pid")) == Some(pidns)).then_some(Holder {
-        pid1: i32::try_from(pid1).ok()?,
+    (user2 != user && !is_bwrap && ino(&format!("/proc/{sleep}/ns/pid")) == Some(pidns)).then_some(())?;
+    let pid1 = i32::try_from(pid1).ok()?;
+    Some(Holder {
+        pid1,
         sleep: i32::try_from(sleep).ok()?,
         user,
         user2,
         pidns,
+        since: Since::Boot {
+            boot,
+            start: stamp(pid1, pidns)?,
+        },
     })
+}
+
+/// PID1's start time, read through a pidfd opened first: it counts only while that process still runs and is PID 1 of
+/// PIDNS after the read, so it is the start of the process the pidfd holds (msb network review 3, finding 2).
+fn stamp(pid1: i32, pidns: u64) -> Option<u64> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let fd = rustix::process::pidfd_open(
+        rustix::process::Pid::from_raw(pid1)?,
+        rustix::process::PidfdFlags::empty(),
+    )
+    .ok()?;
+    let start = started(&fs::read(format!("/proc/{pid1}/stat")).ok()?)?;
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let running = poll(&mut fds, Some(&now)).ok()? == 0;
+    (running && ino(&format!("/proc/{pid1}/ns/pid")) == Some(pidns)).then_some(start)
 }
 
 /// The host pids of the processes in the holder's PID namespace that are the VM NAME's `msb machine`.
@@ -327,7 +490,7 @@ fn read(path: &str) -> Read {
 /// kernel ended everything in its namespace with it). `Err` on any inspection failure (review round 5, finding 1):
 /// the holder may be ended only on `Ok` of none.
 pub fn occupants(h: &Holder) -> Result<Vec<i32>, String> {
-    if !there(h.pid1, h.pidns)? {
+    if !there(h)? {
         return Ok(vec![]);
     }
     let inner = match read(&format!("/proc/{}/status", h.sleep)) {
@@ -370,10 +533,10 @@ pub enum Owner {
     Unknown(String),
 }
 
-/// Whose PID is, without reading anything in its `/proc` directory (msb network review 2, the lead's follow-up:
-/// `hidepid=1` lets another user's `/proc/PID` be listed and its owner seen, never its `status`). A directory of UID's
-/// is the caller's. Any other is another user's process, or one of the caller's that is not dumpable (its directory
-/// shows as root's): a signal 0, which sends nothing, tells them apart (`EPERM`: no uid of the caller's).
+/// Whose PID is, as far as can be told before anything of another user's is read (msb network review 2, the lead's
+/// follow-up: `hidepid=1` lets another user's `/proc/PID` be listed and its owner seen, never its `status`). A
+/// directory of UID's is the caller's. Any other is another user's process, or one of the caller's whose effective
+/// uid is not the caller's: a signal 0, which sends nothing, tells them apart ([`owner_of`]).
 fn owner(pid: i32, uid: u32) -> Owner {
     match fs::metadata(format!("/proc/{pid}")) {
         Ok(m) if m.uid() == uid => return Owner::Caller,
@@ -383,12 +546,76 @@ fn owner(pid: i32, uid: u32) -> Owner {
     let Some(p) = rustix::process::Pid::from_raw(pid) else {
         return Owner::Gone;
     };
-    match rustix::process::test_kill_process(p) {
+    owner_of(
+        pid,
+        uid,
+        rustix::process::test_kill_process(p),
+        || read(&format!("/proc/{pid}/status")),
+        || fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| hidepid(&m)),
+    )
+}
+
+/// [`owner`] for a process PID whose `/proc/PID` is not UID's, its signal 0's result SIGNAL. Reached: the caller's.
+/// `EPERM` is another user's, unless a mandatory access control policy (`SELinux`, `AppArmor`) refused a signal to one of
+/// the caller's own (msb network review 3): its STATUS then says, read only now; a status of no uid of the caller's is
+/// another user's, one with the caller's uid is the caller's. A status that can't be read is another user's only where
+/// `/proc` is mounted with `hidepid` (HIDDEN), which explains it; else a policy refused both, and whose it is can't be
+/// told (`Unknown`: never skipped, so the holder is kept).
+pub fn owner_of(
+    pid: i32,
+    uid: u32,
+    signal: Result<(), rustix::io::Errno>,
+    status: impl FnOnce() -> Read,
+    hidden: impl FnOnce() -> bool,
+) -> Owner {
+    match signal {
         Ok(()) => Owner::Caller,
         Err(rustix::io::Errno::SRCH) => Owner::Gone,
-        Err(rustix::io::Errno::PERM) => Owner::Other,
+        Err(rustix::io::Errno::PERM) => match status() {
+            Read::Text(t) => {
+                let ids: Option<Vec<u32>> = field(&t, "Uid:")
+                    .map(|v| {
+                        v.split_whitespace()
+                            .map(|x| x.parse().ok())
+                            .collect::<Option<_>>()
+                    })
+                    .unwrap_or_default();
+                match ids {
+                    Some(ids) if ids.contains(&uid) => Owner::Caller,
+                    Some(_) => Owner::Other,
+                    None => Owner::Unknown(format!("/proc/{pid}/status: no Uid")),
+                }
+            }
+            Read::Gone => Owner::Gone,
+            Read::Unknown(_) if hidden() => Owner::Other,
+            Read::Unknown(e) => Owner::Unknown(format!(
+                "pid {pid}: signal 0 refused (EPERM) and {e}, with /proc not mounted hidepid: another user's \
+                 process, or one of the caller's that a policy (SELinux, AppArmor) hides, can't be told apart"
+            )),
+        },
         Err(e) => Owner::Unknown(format!("pid {pid}: {e}")),
     }
+}
+
+/// Whether MOUNTINFO's `/proc` (the last proc mounted there) hides other users' processes (`hidepid=` other than `0`
+/// or `off`).
+#[must_use]
+pub fn hidepid(mountinfo: &str) -> bool {
+    mountinfo
+        .lines()
+        .rev()
+        .find_map(|l| {
+            let (left, right) = l.split_once(" - ")?;
+            let point = left.split(' ').nth(4)?;
+            let mut r = right.split(' ');
+            let (kind, opts) = (r.next()?, r.nth(1)?);
+            (point == "/proc" && kind == "proc").then_some(opts)
+        })
+        .is_some_and(|opts| {
+            opts.split(',')
+                .filter_map(|o| o.strip_prefix("hidepid="))
+                .any(|v| v != "0" && v != "off")
+        })
 }
 
 /// Whether PID is in the holder's namespace and not the holder's own (PID 1, the sleep, its parent INNER; without
@@ -447,10 +674,11 @@ pub fn occupant(
 /// exited, runs in another namespace now, or is another user's); `Err` when the signal fails, whether the pid is the
 /// holder can't be told, or it has not exited within 10 s.
 pub fn kill(h: &Holder) -> Result<(), String> {
-    kill_pid1(h.pid1, Some(h.pidns))
+    kill_pid1(h.pid1, Some(h))
 }
 
-fn kill_pid1(pid1: i32, pidns: Option<u64>) -> Result<(), String> {
+/// SIGKILL to PID1 through a pidfd, its exit awaited; with H, only once [`there`] says, the pidfd open, that it is H's.
+fn kill_pid1(pid1: i32, h: Option<&Holder>) -> Result<(), String> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let Some(pid) = rustix::process::Pid::from_raw(pid1) else {
         return Ok(());
@@ -461,8 +689,8 @@ fn kill_pid1(pid1: i32, pidns: Option<u64>) -> Result<(), String> {
         Err(e) => return Err(format!("the holder (pid {pid1}): {e}")),
     };
     // checked with the pidfd open: the pid can't be another process's while we hold it
-    if let Some(n) = pidns {
-        if !there(pid1, n)? {
+    if let Some(h) = h {
+        if !there(h)? {
             return Ok(());
         }
     }
@@ -511,7 +739,7 @@ impl Helpers {
     /// [`Confine::helpers_holder_argv`]: crate::confine::Confine::helpers_holder_argv
     pub fn start(argv: &[String], record: &Path) -> Result<Helpers, String> {
         let (holder, mut child) = start(argv, Nest::Helpers)?;
-        let placed = write_new(record, holder.line().as_bytes(), 0o600)
+        let placed = write_whole(record, holder.line().as_bytes(), 0o600)
             .map_err(|e| format!("{}: {e}", record.display()));
         match placed.and_then(|()| join(&holder)) {
             Ok(joined) => Ok(Helpers {
@@ -571,20 +799,65 @@ impl Helpers {
 /// Not confirmed gone, the record kept, the message saying what to do: a record that can't be read or is not a
 /// holder's, the holder still running after SIGKILL, or whether its pid is the holder can't be told.
 pub fn end_recorded(record: &Path) -> Result<(), String> {
-    let h = match read_own(record) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{}: {e}", record.display())),
-        Ok(b) => String::from_utf8(b)
-            .ok()
-            .and_then(|t| Holder::parse(&t))
-            .ok_or_else(|| {
-                format!(
-                    "{} is not a holder's record: if no helper of the run's runs, remove it",
-                    record.display()
-                )
-            })?,
+    match read_record(record)? {
+        Record::None => Ok(()),
+        // no helper can have started: one joins only a holder whose record is whole (msb network review 3, finding 4)
+        Record::Empty => remove_empty(record),
+        Record::Holder(h) => end(&h, record),
+        Record::Other => Err(format!(
+            "{} is not a holder's record: if no helper of the run's runs, remove it",
+            record.display()
+        )),
+    }
+}
+
+/// What a holder's record (`msb/holder`, `msb/helpers-holder`) holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Record {
+    /// None is there.
+    None,
+    /// An empty file: an earlier pot (before msb network review 3, finding 4) created a record before writing it, and
+    /// was killed between. Nothing ever joined that holder: a holder is joined only once its record is read back whole.
+    Empty,
+    Holder(Holder),
+    /// Something else: not a record pot-msb wrote (or a newer pot's).
+    Other,
+}
+
+/// The record at PATH, never through a link (a link, or anything not a regular file, is an error).
+///
+/// # Errors
+///
+/// It can't be read.
+pub fn read_record(path: &Path) -> Result<Record, String> {
+    let b = match read_own(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Record::None),
+        Err(e) => return Err(e.to_string()),
     };
-    end(&h, record)
+    if b.is_empty() {
+        return Ok(Record::Empty);
+    }
+    let written = path
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .mtime();
+    Ok(String::from_utf8(b)
+        .ok()
+        .and_then(|t| Holder::parse(&t, written))
+        .map_or(Record::Other, Record::Holder))
+}
+
+/// Remove the record at PATH while it is still empty.
+///
+/// # Errors
+///
+/// It can't be removed.
+pub fn remove_empty(path: &Path) -> Result<(), String> {
+    if path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
+        fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn end(h: &Holder, record: &Path) -> Result<(), String> {
@@ -598,6 +871,14 @@ fn end(h: &Holder, record: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PID's identity now, as a record of this pot's says it.
+    fn now(pid: i32) -> Since {
+        Since::Boot {
+            boot: boot_id().unwrap(),
+            start: started(&fs::read(format!("/proc/{pid}/stat")).unwrap()).unwrap(),
+        }
+    }
 
     /// [`occupant`] for a process of the caller's, its STATUS as given.
     fn occ(
@@ -623,6 +904,7 @@ mod tests {
             user: 1,
             user2: 2,
             pidns: 9,
+            since: Since::Written(0),
         };
         let unreadable = || Read::Unknown("/proc/160/status: Permission denied".into());
         let no_status = || -> Read { panic!("another user's status read") };
@@ -665,6 +947,73 @@ mod tests {
         }
     }
 
+    /// msb network review 3, the MAC note: a signal 0 refused (`EPERM`) to a process whose `/proc/PID` is not the
+    /// caller's is another user's only where that is established: its status names no uid of the caller's, or can't
+    /// be read where `/proc` is mounted `hidepid` (`hidepid=1`, kept working). A status with the caller's uid is the
+    /// caller's (a policy refused the signal); one that can't be read without `hidepid` is unknown, never skipped.
+    #[test]
+    fn a_refused_signal_is_another_users_only_when_that_is_established() {
+        use rustix::io::Errno;
+        let st = |uid: u32| {
+            move || Read::Text(format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n").into_bytes())
+        };
+        let denied = || Read::Unknown("/proc/160/status: Permission denied".into());
+        let never = || -> bool { panic!("hidepid looked up when the status settled it") };
+        let no_status = || -> Read { panic!("status read when the signal settled it") };
+        assert_eq!(owner_of(160, 1000, Ok(()), no_status, never), Owner::Caller);
+        assert_eq!(
+            owner_of(160, 1000, Err(Errno::SRCH), no_status, never),
+            Owner::Gone
+        );
+        assert!(matches!(
+            owner_of(160, 1000, Err(Errno::IO), no_status, never),
+            Owner::Unknown(_)
+        ));
+        // EPERM: the status says
+        assert_eq!(owner_of(160, 1000, Err(Errno::PERM), st(0), never), Owner::Other);
+        assert_eq!(
+            owner_of(160, 1000, Err(Errno::PERM), st(1000), never),
+            Owner::Caller
+        );
+        assert_eq!(
+            owner_of(160, 1000, Err(Errno::PERM), || Read::Gone, never),
+            Owner::Gone
+        );
+        // unreadable: hidepid explains it; else unknown
+        assert_eq!(
+            owner_of(160, 1000, Err(Errno::PERM), denied, || true),
+            Owner::Other
+        );
+        let Owner::Unknown(e) = owner_of(160, 1000, Err(Errno::PERM), denied, || false) else {
+            panic!("an unreadable status without hidepid was settled")
+        };
+        assert!(e.contains("pid 160") && e.contains("can't be told"), "{e}");
+        assert!(matches!(
+            owner_of(
+                160,
+                1000,
+                Err(Errno::PERM),
+                || Read::Text(b"Name:\tx\n".to_vec()),
+                never
+            ),
+            Owner::Unknown(_)
+        ));
+        // which mounts hide
+        let line = |opts: &str| {
+            format!("22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc {opts}\n")
+        };
+        assert!(!hidepid(&line("rw")));
+        assert!(!hidepid(&line("rw,hidepid=0")) && !hidepid(&line("rw,hidepid=off")));
+        for v in ["1", "2", "noaccess", "invisible", "ptraceable"] {
+            assert!(hidepid(&line(&format!("rw,hidepid={v}"))), "{v}");
+        }
+        // the last mounted on /proc counts; another proc elsewhere does not
+        assert!(!hidepid(&(line("rw,hidepid=2") + &line("rw"))));
+        assert!(!hidepid(
+            "30 22 0:40 / /run/x/proc rw - proc proc rw,hidepid=2\n23 1 0:22 / /sys rw - sysfs sysfs rw,hidepid=2\n"
+        ));
+    }
+
     /// Whatever else is in the holder's namespace counts, named or not; the holder's own three never do; a process of
     /// another uid or of the host's namespace is not in it; one that exited is absent; anything that can't be read is
     /// an inspection failure, never absence (review round 5, finding 1).
@@ -676,6 +1025,7 @@ mod tests {
             user: 1,
             user2: 2,
             pidns: 9,
+            since: Since::Written(0),
         };
         let st = |uid: u32, nspid: &str| {
             Read::Text(format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nNSpid:\t{nspid}\n").into_bytes())
@@ -756,6 +1106,7 @@ mod tests {
             user: 1,
             user2: 2,
             pidns,
+            since: now(pid),
         };
         // a holder in another namespace (this inode never matches): done, nothing signalled
         let other = Holder {
@@ -767,6 +1118,123 @@ mod tests {
         assert_eq!(kill(&h), Ok(()));
         let s = child.wait().unwrap();
         assert_eq!(std::os::unix::process::ExitStatusExt::signal(&s), Some(9));
+    }
+
+    /// msb network review 3, finding 2: a record whose pid and namespace inode match a live process of the caller's,
+    /// but whose boot id or start time do not, is a holder that is gone: confirmed without a signal, never joined, its
+    /// record removed. A v0.12.0 record is matched by when it was written: written before the process started, gone;
+    /// after, the process is the holder (as v0.12.0 matched it).
+    #[test]
+    fn a_stale_record_is_never_signalled() {
+        let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {
+            eprintln!("skipped: no sleep on PATH");
+            return;
+        };
+        let pid = i32::try_from(child.id()).unwrap();
+        let pidns = ino(&format!("/proc/{pid}/ns/pid")).unwrap();
+        let Since::Boot { boot, start } = now(pid) else {
+            unreachable!()
+        };
+        let h = Holder {
+            pid1: pid,
+            sleep: pid,
+            user: 1,
+            user2: 2,
+            pidns,
+            since: Since::Boot { boot, start },
+        };
+        let other_boot = Holder {
+            since: Since::Boot {
+                boot: boot ^ 1,
+                start,
+            },
+            ..h
+        };
+        let reused = Holder {
+            since: Since::Boot {
+                boot,
+                start: start + 1,
+            },
+            ..h
+        };
+        let mut old = Epoch::now();
+        old.0 -= 3600;
+        let legacy_before = Holder {
+            since: Since::Written(old.0),
+            ..h
+        };
+        for stale in [other_boot, reused, legacy_before] {
+            assert_eq!(there(&stale), Ok(false), "{stale:?}");
+            assert!(attach(&stale).unwrap().is_none(), "{stale:?}");
+            assert_eq!(occupants(&stale), Ok(vec![]), "{stale:?}");
+            assert_eq!(kill(&stale), Ok(()), "{stale:?}");
+            assert!(child.try_wait().unwrap().is_none(), "{stale:?} was signalled");
+        }
+        // from a record: removed, nothing signalled
+        let d = scratch("stale");
+        let rec = d.join("helpers-holder");
+        for stale in [other_boot, reused] {
+            fs::write(&rec, stale.line()).unwrap();
+            assert_eq!(end_recorded(&rec), Ok(()));
+            assert!(!rec.exists() && child.try_wait().unwrap().is_none());
+        }
+        // a v0.12.0 record written before the process started: gone; written after: it is the holder, and ended
+        fs::write(&rec, legacy_before.line()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&rec)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(old.0.unsigned_abs()))
+            .unwrap();
+        assert_eq!(end_recorded(&rec), Ok(()));
+        assert!(!rec.exists() && child.try_wait().unwrap().is_none());
+        fs::write(&rec, legacy_before.line()).unwrap();
+        assert!(matches!(
+            read_record(&rec),
+            Ok(Record::Holder(Holder {
+                since: Since::Written(_),
+                ..
+            }))
+        ));
+        assert_eq!(end_recorded(&rec), Ok(()));
+        assert!(!rec.exists());
+        let s = child.wait().unwrap();
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&s), Some(9));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Seconds since the epoch.
+    struct Epoch(i64);
+    impl Epoch {
+        fn now() -> Epoch {
+            Epoch(
+                i64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+                .unwrap(),
+            )
+        }
+    }
+
+    /// msb network review 3, finding 4: an empty record (an earlier pot killed between creating it and writing it) is
+    /// none: no helper can have joined it, so `after` and `cleanup` remove it and go on, never stuck at 75 or 1.
+    /// Anything else that is not a record is still kept.
+    #[test]
+    fn an_empty_record_is_none() {
+        let d = scratch("empty");
+        let rec = d.join("helpers-holder");
+        fs::write(&rec, "").unwrap();
+        assert_eq!(read_record(&rec), Ok(Record::Empty));
+        assert_eq!(end_recorded(&rec), Ok(()));
+        assert!(!rec.exists());
+        assert_eq!(read_record(&rec), Ok(Record::None));
+        fs::write(&rec, "12 13\n").unwrap();
+        assert_eq!(read_record(&rec), Ok(Record::Other));
+        assert!(end_recorded(&rec).is_err() && rec.exists());
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A folder of this test's own for records.
@@ -796,6 +1264,7 @@ mod tests {
         // exited
         let mut done = Command::new("true").spawn().unwrap();
         let gone = i32::try_from(done.id()).unwrap();
+        let gone_since = now(gone);
         done.wait().unwrap();
         let h = |pid1: i32, pidns: u64| Holder {
             pid1,
@@ -803,8 +1272,18 @@ mod tests {
             user: 1,
             user2: 1,
             pidns,
+            since: now(pid1),
         };
-        fs::write(&rec, h(gone, 7).line()).unwrap();
+        fs::write(
+            &rec,
+            Holder {
+                since: gone_since,
+                ..h(i32::try_from(std::process::id()).unwrap(), 7)
+            }
+            .line()
+            .replacen(&std::process::id().to_string(), &gone.to_string(), 2),
+        )
+        .unwrap();
         assert_eq!(end_recorded(&rec), Ok(()));
         assert!(!rec.exists());
         // the caller's own process in another namespace: not signalled
@@ -820,7 +1299,16 @@ mod tests {
         // another user's (kthreadd, root's, where this test can see it): its namespace can't be read
         let me = rustix::process::getuid().as_raw();
         if fs::metadata("/proc/2").is_ok_and(|m| m.uid() != me) {
-            fs::write(&rec, h(2, ns).line()).unwrap();
+            fs::write(
+                &rec,
+                Holder {
+                    pid1: 2,
+                    sleep: 2,
+                    ..h(pid, ns)
+                }
+                .line(),
+            )
+            .unwrap();
             assert_eq!(end_recorded(&rec), Ok(()));
             assert!(!rec.exists());
         }
@@ -938,6 +1426,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The record: seven fields, the boot id and PID 1's start time last (msb network review 3, finding 2); a record
+    /// of v0.12.0's, five, still reads, as written at its mtime, and is written back as it was.
     #[test]
     fn the_record_reads_back_strictly() {
         let h = Holder {
@@ -946,8 +1436,23 @@ mod tests {
             user: 4_026_533_603,
             user2: 4_026_533_668,
             pidns: 4_026_533_607,
+            since: Since::Boot {
+                boot: 0x0f1e_2d3c_4b5a_6978_8796_a5b4_c3d2_e1f0,
+                start: 81_234_567,
+            },
         };
-        assert_eq!(Holder::parse(&h.line()), Some(h));
+        assert_eq!(
+            h.line(),
+            "2884255 2884257 4026533603 4026533668 4026533607 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0 81234567\n"
+        );
+        assert_eq!(Holder::parse(&h.line(), 5), Some(h));
+        let old = "2884255 2884257 4026533603 4026533668 4026533607\n";
+        let legacy = Holder::parse(old, 1_765_000_000).unwrap();
+        assert_eq!(legacy.since, Since::Written(1_765_000_000));
+        assert_eq!(legacy.line(), old);
+        // this boot's id reads back
+        let boot = boot_id().unwrap();
+        assert_eq!(parse_uuid(&uuid(boot)), Some(boot));
         for bad in [
             "",
             "1 2 3 4 5\n",
@@ -958,9 +1463,38 @@ mod tests {
             "12 13 3 4 x\n",
             "12  13 3 4 5\n",
             "99999999999 13 3 4 5\n",
+            "12 13 3 4 5 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n",
+            "12 13 3 4 5 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0 x\n",
+            "12 13 3 4 5 0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0 7\n",
+            "12 13 3 4 5 0f1e2d3c4b5a69788796a5b4c3d2e1f0 7\n",
+            "12 13 3 4 5 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f 7\n",
+            "12 13 3 4 5 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0 7 8\n",
         ] {
-            assert_eq!(Holder::parse(bad), None, "{bad:?}");
+            assert_eq!(Holder::parse(bad, 0), None, "{bad:?}");
         }
+    }
+
+    /// A process's start time, past a name with spaces and parentheses.
+    #[test]
+    fn a_start_time_is_field_22() {
+        let stat = b"4242 (a) b (c) S 1 4242 4242 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0 987654 1000 10 1\n";
+        assert_eq!(started(stat), Some(987_654));
+        assert_eq!(started(b"4242 (x) S 1\n"), None);
+        let me = fs::read("/proc/self/stat").unwrap();
+        assert!(started(&me).is_some());
+    }
+
+    /// A v0.12.0 record is its holder's only when PID 1 started no later than the record was written (2 s of slack):
+    /// a pid taken again, or any process after a reboot, started after it.
+    #[test]
+    fn a_legacy_record_is_matched_by_when_it_was_written() {
+        let btime = 1_765_000_000;
+        // started 10 s after boot (1000 ticks at 100 a second); the record written 3 s later
+        assert!(legacy_is_it(btime + 13, 1000, btime, 100));
+        assert!(legacy_is_it(btime + 9, 1000, btime, 100));
+        assert!(!legacy_is_it(btime + 7, 1000, btime, 100));
+        // a record from before this boot
+        assert!(!legacy_is_it(btime - 3600, 0, btime, 100));
     }
 
     /// A pid that is not the recorded holder is not joined, and has no machine (this test's own process: another PID
@@ -974,6 +1508,7 @@ mod tests {
             user: 1,
             user2: 2,
             pidns: 3,
+            since: now(me),
         };
         assert!(machines(&h, "pot-7446-dead001f").is_empty());
         // the pid runs in another PID namespace (this test's): the holder is confirmed gone, not joined
