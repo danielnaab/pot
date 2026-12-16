@@ -936,7 +936,8 @@ def start_bindings(cfg, rundir, policy, launch):
             raise Stop("git.fetch's broker needs ssh on the host's PATH")
         cmd += ["--git", "git.sock", "--ssh", tools["ssh"]]
         for b in gf:
-            cmd += [x for r in b.get("remotes") or [] for x in ("--remote", r)]
+            # one group per binding, its remotes and its own key file (msb network review 1, finding 1)
+            cmd += ["--binding"] + [x for r in b.get("remotes") or [] for x in ("--remote", r)]
             kf = (b.get("key") or {}).get("file")
             if kf:
                 cmd += ["--key-file", os.path.expanduser(kf)]

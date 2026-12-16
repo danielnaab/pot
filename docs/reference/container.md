@@ -611,14 +611,18 @@ The `status.relay`, `git.fetch` and `nix` bindings are carried out as bwrap.py c
 - **What runs on the host,** started by `run` in the run folder, after the proxy and before the engine, each with an
   environment of its own and its stderr in `bindings.log` (made afresh, never through a link):
   - **pot's broker** (`status.relay`, `git.fetch`): `PYTHON -I -S BROKER --context CTX --denials RUNDIR/denials
-    [--status relay.sock --workmux WORKMUX [--pane PANE]] [--git git.sock --ssh SSH --remote PATTERN… [--key-file
-    FILE]]`, bwrap's command (`/bin/false` as workmux when the host has none; a key file's `~` is the caller's `HOME`,
-    expanded by `run`, as bwrap's `expanduser` and the credential bindings take it: A2).
+    [--status relay.sock --workmux WORKMUX [--pane PANE]] [--git git.sock --ssh SSH (--binding --remote PATTERN…
+    [--key-file FILE])…]`, bwrap's command: one `--binding` group per git.fetch binding, its remotes and its own key
+    file (`/bin/false` as workmux when the host has none; a key file's `~` is the caller's `HOME`, expanded by `run`,
+    as bwrap's `expanduser` and the credential bindings take it: A2).
     It relays only `set-window-status` and `register-agent` to host workmux, on the pane that launched the run, and
-    brokers only `git-upload-pack` to a bound remote, through host ssh with `BatchMode` (and the key file); a refused
-    fetch is recorded in `denials`. Its environment is the proxy's list (`PATH HOME USER LOGNAME LANG TMUX TMUX_TMPDIR
+    brokers only `git-upload-pack` to a bound remote, through host ssh with `BatchMode` and the key of the binding
+    that allows it ([git.fetch](pot.md#capabilities)); a refused fetch is recorded in `denials`. Its environment is the proxy's list (`PATH HOME USER LOGNAME LANG TMUX TMUX_TMPDIR
     XDG_RUNTIME_DIR`), `SSH_AUTH_SOCK` (for `key.agent`) and `KRB5CCNAME` (GSSAPI ssh), nothing else of the
-    caller's (bwrap passes the whole environment; what is dropped fails narrower: ssh lacks that credential). It stops itself once `run` is gone (`broker.py`'s `orphaned`).
+    caller's (bwrap passes the whole environment; what is dropped fails narrower: ssh lacks that credential).
+    It stops itself once `run` is gone (`broker.py`'s `orphaned`), and on SIGTERM; either way it first kills and
+    reaps its workers (host ssh, host workmux: each the leader of a process group of its own, in the run folder, and
+    dying with the broker through `PR_SET_PDEATHSIG`).
   - **the nix relay** (`nix`): `SOCAT -lf /dev/null UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600 EXEC:./nix-relay`,
     bwrap's, where `nix-relay` (written by `run`, mode 0500, never through a link) is `exec NIX daemon --stdio
     --force-untrusted --process-ops --extra-experimental-features 'daemon-trust-override mounted-ssh-store'`: the run

@@ -252,6 +252,58 @@ def normalise_origin(url):
     return f"{host}{':%d' % port if port else ''}/{path}"
 
 
+def ssh_remote(url):
+    """An ssh remote, or a git.fetch remote pattern, as git reaches it: (user, host, port, path), or None for anything
+    else. user is the ssh destination's (None: ssh's own default, the host's ssh config or the local name), host
+    lowercased, port a string (None: 22), and path what git sends to git-upload-pack: a URL's path from its "/" (but
+    "/~…" as "~…", git's rule), the scp form's as written. A key, host[:port]/path (pattern_key's), is a URL with no
+    user. Patterns (* and ?) pass through unexpanded."""
+    u = url.strip()
+    m = re.fullmatch(r"(?i:ssh|git\+ssh|ssh\+git)://(?:([^@/]+)@)?([^@/:]+)(?::([^/]*))?(/.*)?", u)
+    if not m and "://" not in u:
+        m = re.fullmatch(r"([^@/:]+)@([^@/:]+):(.+)", u)
+        if m:
+            return m.group(1), m.group(2).lower(), None, m.group(3)
+        m = re.fullmatch(r"()([^@/:]+)(?::([^/]*))?(/.*)", u)
+    if not m:
+        return None
+    user, host, port, path = m.groups()
+    path = path or "/"
+    return user or None, host.lower(), port or None, path[1:] if path.startswith("/~") else path
+
+
+def fetch_allows(pattern, user, host, port, path):
+    """Whether the git.fetch remote PATTERN allows host ssh to USER@HOST (-p PORT) running git-upload-pack 'PATH'
+    (msb network review 1, finding 1): what the broker would run, never a folded identity key, so that no difference
+    which changes the account or the repository reached is lost.
+
+    - The user: a pattern's user exactly; a pattern with none allows none (ssh's own default), and on the
+      case-insensitive forges also `git`, their one ssh user.
+    - The host: a glob, case-insensitive (DNS). The port: a glob, 22 when either leaves it out.
+    - The path: no "." or ".." part (a glob never climbs out). Then a glob over the path as sent, exact but for a
+      trailing "/" (the same folder); on the case-insensitive forges, where the account is the key's whatever the
+      path, a leading "/", a ".git" and the case are ignored too (they name the same repository there)."""
+    p = ssh_remote(pattern)
+    if p is None or not path or {".", ".."} & set(path.split("/")) or (port and not port.isdigit()):
+        return False
+    pu, ph, pp, ppath = p
+    host = host.lower()
+    forge = host in CASE_INSENSITIVE_FORGES
+    if pu is not None and user != pu:
+        return False
+    if pu is None and user is not None and not (forge and user == "git"):
+        return False
+    if not fnmatch.fnmatchcase(host, ph) or not fnmatch.fnmatchcase(str(int(port)) if port else "22", pp or "22"):
+        return False
+    if forge:
+        def norm(s):
+            return re.sub(r"\.git$", "", s.strip("/")).lower()
+    else:
+        def norm(s):
+            return s.rstrip("/") or s
+    return fnmatch.fnmatchcase(norm(path), norm(ppath))
+
+
 def repo_identity(origin, machine, common):
     key = normalise_origin(origin) if origin else None
     return f"repo:{key}" if key else f"repo:{machine}:{common}"

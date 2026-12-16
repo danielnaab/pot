@@ -49,7 +49,8 @@ class Broker(unittest.TestCase):
     def start(self, *extra):
         argv = [sys.executable, "-I", BROKER, "--context", "work", "--denials", "denials",
                 "--status", "relay.sock", "--workmux", self.fake, "--pane", "%1",
-                "--git", "git.sock", "--ssh", self.fake, "--remote", "ssh://git@forge.example/u/*", *extra]
+                "--git", "git.sock", "--ssh", self.fake, "--binding", "--remote", "ssh://git@forge.example/u/*",
+                *extra]
         self.proc = subprocess.Popen(argv, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.assertEqual(self.proc.stdout.readline(), b"LISTENING\n")
 
