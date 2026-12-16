@@ -59,10 +59,80 @@ pub enum Since {
     /// The boot it ran in (`/proc/sys/kernel/random/boot_id`) and its PID 1's start time (`/proc/PID/stat`'s field
     /// 22, clock ticks since that boot): a pid and a start time name one process in a boot.
     Boot { boot: u128, start: u64 },
-    /// A record of pot v0.12.0's, which has neither: when it was written (its mtime, seconds since the epoch). The
-    /// holder's PID 1 started before its record was written, and a process that took its pid again (or any process
-    /// after a reboot) started after: [`legacy_is_it`].
-    Written(i64),
+    /// A record of pot v0.12.0's, which has neither. Its mtime is no evidence: Linux moves `btime` when the wall clock
+    /// is set, so a time against it can make a live holder look gone, or a later process look old enough (msb network
+    /// review 4, finding 1). Its holder is told by the run's own marker instead, the VM's name (`msb/name`), which its
+    /// PID 1's command line carries ([`LEGACY_ARGV`]); None until the record is read with it ([`Holder::of_vm`]), and
+    /// then nothing tells it, so nothing joins, replaces or signals it.
+    Legacy(Option<VmName>),
+}
+
+/// A VM's name ([`crate::lifecycle::is_vm_name`]'s: `pot-RUN-HEX`, at most 20 bytes), held in place so a [`Holder`]
+/// stays `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmName {
+    len: u8,
+    bytes: [u8; 32],
+}
+
+impl VmName {
+    /// NAME, when it is a VM's name pot-msb made.
+    #[must_use]
+    pub fn new(name: &str) -> Option<VmName> {
+        let b = name.as_bytes();
+        let len = u8::try_from(b.len()).ok().filter(|n| usize::from(*n) <= 32)?;
+        crate::lifecycle::is_vm_name(name).then_some(())?;
+        let mut bytes = [0; 32];
+        bytes[..b.len()].copy_from_slice(b);
+        Some(VmName { len, bytes })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+/// The start of a v0.12.0 holder's PID 1's command line after bubblewrap's path ([`Confine::holder_argv`]'s, then
+/// and now: PID 1 is the outer bubblewrap's own fork, never an exec), the VM's name where `NAME` stands.
+///
+/// [`Confine::holder_argv`]: crate::confine::Confine::holder_argv
+pub const LEGACY_ARGV: [&str; 19] = [
+    "--unshare-user",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--unshare-net",
+    "--unshare-cgroup-try",
+    "--clearenv",
+    "--setenv",
+    "POT_MSB_VM",
+    "NAME",
+    "--ro-bind",
+    "/nix/store",
+    "/nix/store",
+    "--proc",
+    "/proc",
+    "--tmpfs",
+    "/tmp",
+    "--new-session",
+    "--",
+];
+
+/// Whether CMDLINE (`/proc/PID/cmdline`: NUL-terminated arguments) is a holder's PID 1 for the VM NAME: bubblewrap,
+/// [`LEGACY_ARGV`] with NAME, and bubblewrap again (the inner one, the same program).
+#[must_use]
+pub fn is_holder_cmdline(cmdline: &[u8], name: &[u8]) -> bool {
+    let Some(body) = cmdline.strip_suffix(&[0]) else {
+        return false;
+    };
+    let args: Vec<&[u8]> = body.split(|b| *b == 0).collect();
+    let n = LEGACY_ARGV.len();
+    args.len() > n + 1
+        && args[1..=n]
+            .iter()
+            .zip(LEGACY_ARGV)
+            .all(|(a, want)| *a == if want == "NAME" { name } else { want.as_bytes() })
+        && args[n + 1] == args[0]
 }
 
 impl Holder {
@@ -75,13 +145,13 @@ impl Holder {
         );
         match self.since {
             Since::Boot { boot, start } => format!("{head} {} {start}\n", uuid(boot)),
-            Since::Written(_) => format!("{head}\n"),
+            Since::Legacy(_) => format!("{head}\n"),
         }
     }
 
     /// [`Holder::line`] read back, strictly: five numbers, the pids past 1, then a boot id and a start time; or, a
-    /// record of v0.12.0's, the five numbers alone, written at WRITTEN (its mtime).
-    pub fn parse(s: &str, written: i64) -> Option<Holder> {
+    /// record of v0.12.0's, the five numbers alone (no VM's name yet: [`Holder::of_vm`]).
+    pub fn parse(s: &str) -> Option<Holder> {
         let fields: Vec<&str> = s.strip_suffix('\n')?.split(' ').collect();
         let (head, since) = match fields.as_slice() {
             [head @ .., boot, start] if head.len() == 5 => (
@@ -91,7 +161,7 @@ impl Holder {
                     start: num(start)?,
                 },
             ),
-            head if head.len() == 5 => (head, Since::Written(written)),
+            head if head.len() == 5 => (head, Since::Legacy(None)),
             _ => return None,
         };
         let [pid1, sleep, user, user2, pidns] = head else {
@@ -106,6 +176,18 @@ impl Holder {
             pidns: num(pidns)?,
             since,
         })
+    }
+
+    /// The holder, a v0.12.0 record's told by the run's VM NAME (`msb/name`; a record of this pot's is unchanged).
+    #[must_use]
+    pub fn of_vm(self, name: &str) -> Holder {
+        match self.since {
+            Since::Legacy(_) => Holder {
+                since: Since::Legacy(VmName::new(name)),
+                ..self
+            },
+            Since::Boot { .. } => self,
+        }
     }
 }
 
@@ -160,16 +242,6 @@ fn started(stat: &[u8]) -> Option<u64> {
     num(rest.split_whitespace().nth(22 - 3)?)
 }
 
-/// Whether a v0.12.0 record written at WRITTEN can be the holder whose PID 1 started START ticks after this boot,
-/// which began at BTIME (`/proc/stat`), at HZ ticks a second: only when it started no later than the record was
-/// written (2 s of slack: the boot time is whole seconds). A process that took its pid again started after the holder
-/// exited, so after its record; so did every process after a reboot.
-#[must_use]
-pub fn legacy_is_it(written: i64, start: u64, btime: i64, hz: u64) -> bool {
-    let at = btime.saturating_add(i64::try_from(start / hz.max(1)).unwrap_or(i64::MAX));
-    at <= written.saturating_add(2)
-}
-
 /// The holder's namespaces, open in this process and inheritable: bubblewrap's `--userns`, `--userns2` and `--pidns`
 /// take their numbers. A child that inherits them gains nothing: entering the holder's user namespace or its PID
 /// namespace takes a capability in the holder's user namespace, which no process in the run's namespaces has (they
@@ -215,7 +287,7 @@ pub fn attach(h: &Holder) -> Result<Option<Joined>, String> {
         Err(e) => return Err(format!("pid {}: {e}", h.pid1)),
     };
     // with the pidfd held, the pid is PID 1's or no one's
-    if !there(h)? {
+    if !there(h, &fd, "/proc")? {
         return Ok(None);
     }
     let joined = join(h)?;
@@ -232,59 +304,122 @@ pub fn join(h: &Holder) -> Result<Joined, String> {
     })
 }
 
-/// Whether H's PID 1 still runs: `false` when it has exited, runs in another namespace (a process of the caller's that
-/// took the pid again), or is another user's. A holder is the caller's and dumpable, so its namespace can be read: one
-/// that can't, whose `/proc/PID` belongs to another uid (`ENOENT` with `hidepid=2`), is not it (msb network review 2,
-/// finding 5: an unrelated process that took the pid, root's say, never keeps a teardown pending). In its namespace,
-/// it is still `false` when the record is of another boot, or the process started at another time (msb network
-/// review 3, finding 2: Linux reuses both the pid and the namespace's inode, after a reboot or once pids wrap, so a
-/// new namespace of the caller's can match both); a v0.12.0 record, with neither, by [`legacy_is_it`]. Called with a
-/// pidfd of PID 1 open ([`attach`], [`kill`]), the start time is read after the pidfd was opened, so a match is the
-/// process the pidfd holds: the holder ran from before its record was written until the read. `Err` when it can't be
-/// established.
-fn there(h: &Holder) -> Result<bool, String> {
-    let (pid1, pidns) = (h.pid1, h.pidns);
+/// Whether H's PID 1 still runs, FD its pidfd (opened before this is called, so the pid is that process's, or no
+/// one's while FD reports it exited), PROC `/proc`: `false` when it has exited, runs in another namespace (a process of
+/// the caller's that took the pid again), or is another user's. A holder is the caller's and dumpable, so its
+/// namespace can be read: one that can't, whose `/proc/PID` belongs to another uid (`hidepid=1` shows it), is not it
+/// (msb network review 2, finding 5: an unrelated process that took the pid, root's say, never keeps a teardown
+/// pending). A `/proc` entry that is not there is an exit only once FD reports it (msb network review 4, finding 5):
+/// a `/proc` that hides a live process (`hidepid=2`, a policy) says nothing of whose it is, so that stays `Err`. In its
+/// namespace, it is still `false` when the record is of another boot, or the process started at another time (msb
+/// network review 3, finding 2: Linux reuses both the pid and the namespace's inode, after a reboot or once pids
+/// wrap, so a new namespace of the caller's can match both); a v0.12.0 record, with neither, is it only once the
+/// process is shown to be the run's holder ([`legacy`]). The start time is read after the pidfd was opened, so a
+/// match is the process the pidfd holds. `Err` when it can't be established.
+fn there(h: &Holder, fd: &OwnedFd, proc: &str) -> Result<bool, String> {
+    let pid1 = h.pid1;
     if let Since::Boot { boot, .. } = h.since {
         if boot != boot_id()? {
             return Ok(false);
         }
     }
-    let same = match probe(&format!("/proc/{pid1}/ns/pid")) {
-        Probe::Gone => false,
-        Probe::Is(n) => n == pidns,
-        Probe::Unknown(e) => match fs::metadata(format!("/proc/{pid1}")) {
+    // the pidfd says whether a /proc entry that is not there is an exit
+    let gone = |path: &str| -> Result<bool, String> {
+        if exited_fd(fd)? {
+            Ok(false)
+        } else {
+            Err(format!(
+                "{path} is not there, but pid {pid1} has not exited: /proc hides it (hidepid=2, or a policy), so \
+                 whether it is the run's holder can't be told"
+            ))
+        }
+    };
+    let ns = format!("{proc}/{pid1}/ns/pid");
+    let same = match probe(&ns) {
+        Probe::Gone => return gone(&ns),
+        Probe::Is(n) => n == h.pidns,
+        Probe::Unknown(e) => match fs::metadata(format!("{proc}/{pid1}")) {
             Ok(m) if m.uid() != rustix::process::getuid().as_raw() => false,
-            Err(x) if exited(&x) => false,
+            Err(x) if exited(&x) => return gone(&ns),
             _ => return Err(e),
         },
     };
     if !same {
         return Ok(false);
     }
-    let path = format!("/proc/{pid1}/stat");
-    let start = match read(&path) {
-        Read::Text(t) => started(&t).ok_or_else(|| format!("{path}: no start time"))?,
-        Read::Gone => return Ok(false),
-        Read::Unknown(e) => return Err(e),
-    };
     match h.since {
-        Since::Boot { start: s, .. } => Ok(s == start),
-        Since::Written(at) => Ok(legacy_is_it(
-            at,
-            start,
-            btime()?,
-            rustix::param::clock_ticks_per_second(),
-        )),
+        Since::Boot { start: s, .. } => {
+            let path = format!("{proc}/{pid1}/stat");
+            match read(&path) {
+                Read::Text(t) => Ok(started(&t).ok_or_else(|| format!("{path}: no start time"))? == s),
+                Read::Gone => gone(&path),
+                Read::Unknown(e) | Read::Hidden(e) => Err(e),
+            }
+        }
+        Since::Legacy(vm) => legacy(h, vm, fd, proc),
     }
 }
 
-/// When this boot began, in seconds since the epoch (`/proc/stat`'s `btime`).
-fn btime() -> Result<i64, String> {
-    let t = fs::read_to_string("/proc/stat").map_err(|e| format!("/proc/stat: {e}"))?;
-    t.lines()
-        .find_map(|l| l.strip_prefix("btime "))
-        .and_then(|v| v.trim().parse().ok())
-        .ok_or_else(|| "/proc/stat: no btime".to_string())
+/// Whether the process FD holds has exited (its pidfd is readable): for a namespace's PID 1, once every other process
+/// of the namespace is gone too (this module's head).
+fn exited_fd(fd: &OwnedFd) -> Result<bool, String> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&now)) {
+            Ok(n) => return Ok(n > 0),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(format!("a pidfd: {e}")),
+        }
+    }
+}
+
+/// [`there`] for a v0.12.0 record (msb network review 4, finding 1), H's PID 1 a live process of the caller's in the
+/// recorded PID namespace: whether it is the run's holder. Such a record has no boot id or start time, and its mtime
+/// is no evidence (a wall clock set moves `btime`), so a process that took the pid and the namespace's inode again
+/// would look the same by them. It is the holder only when shown to be: its command line is a holder's for the
+/// run's VM VM ([`is_holder_cmdline`]: the run's own marker), its user namespace is the recorded one, and the
+/// recorded sleep is in the recorded inner user namespace and PID namespace; all read while FD shows it running.
+/// Anything less is `Err`, saying how to clear the record by hand: nothing joins, replaces or signals it.
+fn legacy(h: &Holder, vm: Option<VmName>, fd: &OwnedFd, proc: &str) -> Result<bool, String> {
+    let (pid1, sleep) = (h.pid1, h.sleep);
+    let unsure = |why: &str| {
+        format!(
+            "pid {pid1} runs in the PID namespace a pot v0.12.0 holder record names, and {why}: such a record has no \
+             boot id or start time, so whether pid {pid1} is still that holder can't be told. Once you know it is not \
+             (`ps -o args= -p {pid1}` shows no POT_MSB_VM of the run's), remove the record by hand"
+        )
+    };
+    let Some(vm) = vm else {
+        return Err(unsure("the run names no VM to tell its holder by (msb/name)"));
+    };
+    let path = format!("{proc}/{pid1}/cmdline");
+    let cmd = match read(&path) {
+        Read::Text(t) => t,
+        Read::Gone if exited_fd(fd)? => return Ok(false),
+        Read::Gone => return Err(unsure(&format!("{path} is hidden"))),
+        Read::Unknown(e) | Read::Hidden(e) => return Err(unsure(&e)),
+    };
+    let user = probe(&format!("{proc}/{pid1}/ns/user"));
+    let user2 = probe(&format!("{proc}/{sleep}/ns/user"));
+    let pidns = probe(&format!("{proc}/{sleep}/ns/pid"));
+    // read while it ran: the pid was the pidfd's process throughout
+    if exited_fd(fd)? {
+        return Ok(false);
+    }
+    if !is_holder_cmdline(&cmd, vm.as_bytes()) {
+        return Err(unsure("its command line is not the run's holder's"));
+    }
+    if (user, user2, pidns) != (Probe::Is(h.user), Probe::Is(h.user2), Probe::Is(h.pidns)) {
+        return Err(unsure(
+            "its namespaces, or its sleep's, are not the recorded ones",
+        ));
+    }
+    Ok(true)
 }
 
 fn ino(path: &str) -> Option<u64> {
@@ -461,6 +596,10 @@ pub enum Read {
     Text(Vec<u8>),
     Gone,
     Unknown(String),
+    /// Refused with `EPERM`: what `/proc` itself answers for a process `hidepid` hides from the caller
+    /// (`proc_pid_permission`), where a policy (`SELinux`, `AppArmor`, Landlock) refuses a read with `EACCES` (msb network
+    /// review 4, finding 5). Not an answer either, but for [`owner_of`].
+    Hidden(String),
 }
 
 /// The process the error is about has exited (it was listed, then gone before it was read).
@@ -481,6 +620,9 @@ fn read(path: &str) -> Read {
     match fs::read(path) {
         Ok(t) => Read::Text(t),
         Err(e) if exited(&e) => Read::Gone,
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error()) => {
+            Read::Hidden(format!("{path}: {e}"))
+        }
         Err(e) => Read::Unknown(format!("{path}: {e}")),
     }
 }
@@ -490,13 +632,21 @@ fn read(path: &str) -> Read {
 /// kernel ended everything in its namespace with it). `Err` on any inspection failure (review round 5, finding 1):
 /// the holder may be ended only on `Ok` of none.
 pub fn occupants(h: &Holder) -> Result<Vec<i32>, String> {
-    if !there(h)? {
+    let Some(pid) = rustix::process::Pid::from_raw(h.pid1) else {
+        return Ok(vec![]);
+    };
+    let fd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::SRCH) => return Ok(vec![]),
+        Err(e) => return Err(format!("pid {}: {e}", h.pid1)),
+    };
+    if !there(h, &fd, "/proc")? {
         return Ok(vec![]);
     }
     let inner = match read(&format!("/proc/{}/status", h.sleep)) {
         Read::Text(t) => field(&t, "PPid:").and_then(|v| v.parse::<i32>().ok()),
         Read::Gone => None,
-        Read::Unknown(e) => return Err(e),
+        Read::Unknown(e) | Read::Hidden(e) => return Err(e),
     };
     let uid = rustix::process::getuid().as_raw();
     let mut out = vec![];
@@ -524,11 +674,13 @@ fn field<'a>(status: &'a [u8], name: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-/// Whose a process is, as far as `occupants` needs: the caller's, another user's, gone, or not told.
+/// Whose a process is, as far as `occupants` needs: the caller's, another user's, in the caller's own PID namespace
+/// (so in none below it, the holder's included, whoever's it is), gone, or not told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Owner {
     Caller,
     Other,
+    Outside,
     Gone,
     Unknown(String),
 }
@@ -536,38 +688,65 @@ pub enum Owner {
 /// Whose PID is, as far as can be told before anything of another user's is read (msb network review 2, the lead's
 /// follow-up: `hidepid=1` lets another user's `/proc/PID` be listed and its owner seen, never its `status`). A
 /// directory of UID's is the caller's. Any other is another user's process, or one of the caller's whose effective
-/// uid is not the caller's: a signal 0, which sends nothing, tells them apart ([`owner_of`]).
+/// uid is not the caller's or that is not dumpable (its directory is root's then): a signal 0, which sends nothing,
+/// tells them apart ([`owner_of`]).
 fn owner(pid: i32, uid: u32) -> Owner {
-    match fs::metadata(format!("/proc/{pid}")) {
+    let dir = match fs::metadata(format!("/proc/{pid}")) {
         Ok(m) if m.uid() == uid => return Owner::Caller,
+        Ok(m) => Some(m.uid()),
         Err(e) if exited(&e) => return Owner::Gone,
-        _ => {}
-    }
+        Err(_) => None,
+    };
     let Some(p) = rustix::process::Pid::from_raw(pid) else {
         return Owner::Gone;
     };
     owner_of(
         pid,
         uid,
+        dir,
         rustix::process::test_kill_process(p),
         || read(&format!("/proc/{pid}/status")),
         || fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| hidepid(&m)),
+        || nested(p),
     )
 }
 
-/// [`owner`] for a process PID whose `/proc/PID` is not UID's, its signal 0's result SIGNAL. Reached: the caller's.
-/// `EPERM` is another user's, unless a mandatory access control policy (`SELinux`, `AppArmor`) refused a signal to one of
-/// the caller's own (msb network review 3): its STATUS then says, read only now; a status of no uid of the caller's is
-/// another user's, one with the caller's uid is the caller's. A status that can't be read is another user's only where
-/// `/proc` is mounted with `hidepid` (HIDDEN), which explains it; else a policy refused both, and whose it is can't be
-/// told (`Unknown`: never skipped, so the holder is kept).
+/// Whether the process P is in a PID namespace below the caller's: its pidfd's `NSpid` (in `/proc/self/fdinfo`, the
+/// caller's own, which neither `hidepid` nor another user's process hides) names it in more than one. None when that
+/// can't be read, or it exited meanwhile.
+fn nested(p: rustix::process::Pid) -> Option<bool> {
+    let fd = rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok()?;
+    let info = fs::read(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    let depth = field(&info, "NSpid:")?.split_whitespace().count();
+    (depth > 0 && !exited_fd(&fd).ok()?).then_some(depth > 1)
+}
+
+/// [`owner`] for a process PID whose `/proc/PID` is not UID's (its owner DIR, where it could be seen), its signal 0's
+/// result SIGNAL. Reached: the caller's. `EPERM` is another user's, unless a mandatory access control policy
+/// (`SELinux`, `AppArmor`, Landlock) refused a signal to one of the caller's own (msb network review 3): its STATUS then
+/// says, read only now; a status of no uid of the caller's is another user's, one with the caller's uid is the
+/// caller's. A status that can't be read is another user's only where that is established (msb network review 4,
+/// finding 5): `/proc` refused it itself (`EPERM`, where it is mounted `hidepid`: HIDDEN), and DIR names a uid that
+/// is neither the caller's nor root's, so the process is dumpable and runs as that uid. A directory of root's is
+/// root's process, or one of the caller's that is not dumpable: such a process is `Outside` only when its pidfd shows
+/// it in the caller's own PID namespace (NESTED, `Some(false)`), for then it is in no holder's. Anything else (a policy
+/// refused the read, `EACCES`; no `hidepid`; a root-owned process in a namespace below the caller's, a container's
+/// say) can't be told (`Unknown`: never skipped, so the holder is kept).
 pub fn owner_of(
     pid: i32,
     uid: u32,
+    dir: Option<u32>,
     signal: Result<(), rustix::io::Errno>,
     status: impl FnOnce() -> Read,
     hidden: impl FnOnce() -> bool,
+    nested: impl FnOnce() -> Option<bool>,
 ) -> Owner {
+    let unknown = |e: &str, why: &str| {
+        Owner::Unknown(format!(
+            "pid {pid}: signal 0 refused (EPERM) and {e}, {why}: another user's process, or one of the caller's that \
+             a policy (SELinux, AppArmor, Landlock) hides, can't be told apart"
+        ))
+    };
     match signal {
         Ok(()) => Owner::Caller,
         Err(rustix::io::Errno::SRCH) => Owner::Gone,
@@ -587,11 +766,20 @@ pub fn owner_of(
                 }
             }
             Read::Gone => Owner::Gone,
-            Read::Unknown(_) if hidden() => Owner::Other,
-            Read::Unknown(e) => Owner::Unknown(format!(
-                "pid {pid}: signal 0 refused (EPERM) and {e}, with /proc not mounted hidepid: another user's \
-                 process, or one of the caller's that a policy (SELinux, AppArmor) hides, can't be told apart"
-            )),
+            Read::Hidden(e) if hidden() => match dir {
+                Some(d) if d != uid && d != 0 => Owner::Other,
+                Some(0) => match nested() {
+                    Some(false) => Owner::Outside,
+                    Some(true) => unknown(
+                        &e,
+                        "its /proc directory root's and it in a PID namespace below the caller's",
+                    ),
+                    None => unknown(&e, "its /proc directory root's and its PID namespace unknown"),
+                },
+                _ => unknown(&e, "its /proc directory's owner unknown"),
+            },
+            Read::Hidden(e) => unknown(&e, "with /proc not mounted hidepid"),
+            Read::Unknown(e) => unknown(&e, "a refusal hidepid does not make"),
         },
         Err(e) => Owner::Unknown(format!("pid {pid}: {e}")),
     }
@@ -638,13 +826,13 @@ pub fn occupant(
     }
     match owner() {
         Owner::Caller => {}
-        Owner::Other | Owner::Gone => return Ok(false),
+        Owner::Other | Owner::Outside | Owner::Gone => return Ok(false),
         Owner::Unknown(e) => return Err(e),
     }
     let t = match status() {
         Read::Text(t) => t,
         Read::Gone => return Ok(false),
-        Read::Unknown(e) => return Err(e),
+        Read::Unknown(e) | Read::Hidden(e) => return Err(e),
     };
     let ids: Vec<u32> = field(&t, "Uid:")
         .ok_or_else(|| format!("/proc/{pid}/status: no Uid"))?
@@ -690,7 +878,7 @@ fn kill_pid1(pid1: i32, h: Option<&Holder>) -> Result<(), String> {
     };
     // checked with the pidfd open: the pid can't be another process's while we hold it
     if let Some(h) = h {
-        if !there(h)? {
+        if !there(h, &fd, "/proc")? {
             return Ok(());
         }
     }
@@ -838,13 +1026,9 @@ pub fn read_record(path: &Path) -> Result<Record, String> {
     if b.is_empty() {
         return Ok(Record::Empty);
     }
-    let written = path
-        .symlink_metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .mtime();
     Ok(String::from_utf8(b)
         .ok()
-        .and_then(|t| Holder::parse(&t, written))
+        .and_then(|t| Holder::parse(&t))
         .map_or(Record::Other, Record::Holder))
 }
 
@@ -880,6 +1064,16 @@ mod tests {
         }
     }
 
+    /// [`there`] for H, through a pidfd of its PID 1 opened now.
+    fn there_now(h: &Holder) -> Result<bool, String> {
+        let fd = rustix::process::pidfd_open(
+            rustix::process::Pid::from_raw(h.pid1).unwrap(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        there(h, &fd, "/proc")
+    }
+
     /// [`occupant`] for a process of the caller's, its STATUS as given.
     fn occ(
         h: &Holder,
@@ -904,7 +1098,7 @@ mod tests {
             user: 1,
             user2: 2,
             pidns: 9,
-            since: Since::Written(0),
+            since: Since::Legacy(None),
         };
         let unreadable = || Read::Unknown("/proc/160/status: Permission denied".into());
         let no_status = || -> Read { panic!("another user's status read") };
@@ -947,54 +1141,104 @@ mod tests {
         }
     }
 
-    /// msb network review 3, the MAC note: a signal 0 refused (`EPERM`) to a process whose `/proc/PID` is not the
-    /// caller's is another user's only where that is established: its status names no uid of the caller's, or can't
-    /// be read where `/proc` is mounted `hidepid` (`hidepid=1`, kept working). A status with the caller's uid is the
-    /// caller's (a policy refused the signal); one that can't be read without `hidepid` is unknown, never skipped.
+    /// msb network review 3, the MAC note, and review 4, finding 5: a signal 0 refused (`EPERM`) to a process whose
+    /// `/proc/PID` is not the caller's is another user's only where that is established: its status names no uid of
+    /// the caller's; or `/proc` itself refused the status (`EPERM`, mounted `hidepid`: `hidepid=1`, kept working) and
+    /// the directory names a uid neither the caller's nor root's; or, root's directory, its pidfd shows it in the
+    /// caller's own PID namespace (outside every holder's). A status with the caller's uid is the caller's (a policy
+    /// refused the signal). A status a policy refused (`EACCES`), one unreadable without `hidepid`, and a root-owned
+    /// process below the caller's PID namespace (one of the caller's, not dumpable, looks the same) are unknown,
+    /// never skipped.
     #[test]
     fn a_refused_signal_is_another_users_only_when_that_is_established() {
         use rustix::io::Errno;
         let st = |uid: u32| {
             move || Read::Text(format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n").into_bytes())
         };
-        let denied = || Read::Unknown("/proc/160/status: Permission denied".into());
+        let denied = || Read::Unknown("/proc/160/status: Permission denied (os error 13)".into());
+        let hidden = || Read::Hidden("/proc/160/status: Operation not permitted (os error 1)".into());
         let never = || -> bool { panic!("hidepid looked up when the status settled it") };
         let no_status = || -> Read { panic!("status read when the signal settled it") };
-        assert_eq!(owner_of(160, 1000, Ok(()), no_status, never), Owner::Caller);
+        let flat = || -> Option<bool> { panic!("the PID namespace looked up when the owner settled it") };
+        let d = Some(1001);
         assert_eq!(
-            owner_of(160, 1000, Err(Errno::SRCH), no_status, never),
-            Owner::Gone
-        );
-        assert!(matches!(
-            owner_of(160, 1000, Err(Errno::IO), no_status, never),
-            Owner::Unknown(_)
-        ));
-        // EPERM: the status says
-        assert_eq!(owner_of(160, 1000, Err(Errno::PERM), st(0), never), Owner::Other);
-        assert_eq!(
-            owner_of(160, 1000, Err(Errno::PERM), st(1000), never),
+            owner_of(160, 1000, d, Ok(()), no_status, never, flat),
             Owner::Caller
         );
         assert_eq!(
-            owner_of(160, 1000, Err(Errno::PERM), || Read::Gone, never),
+            owner_of(160, 1000, d, Err(Errno::SRCH), no_status, never, flat),
             Owner::Gone
         );
-        // unreadable: hidepid explains it; else unknown
+        assert!(matches!(
+            owner_of(160, 1000, d, Err(Errno::IO), no_status, never, flat),
+            Owner::Unknown(_)
+        ));
+        // EPERM: the status says
         assert_eq!(
-            owner_of(160, 1000, Err(Errno::PERM), denied, || true),
+            owner_of(160, 1000, d, Err(Errno::PERM), st(0), never, flat),
             Owner::Other
         );
-        let Owner::Unknown(e) = owner_of(160, 1000, Err(Errno::PERM), denied, || false) else {
-            panic!("an unreadable status without hidepid was settled")
+        assert_eq!(
+            owner_of(160, 1000, d, Err(Errno::PERM), st(1000), never, flat),
+            Owner::Caller
+        );
+        assert_eq!(
+            owner_of(160, 1000, d, Err(Errno::PERM), || Read::Gone, never, flat),
+            Owner::Gone
+        );
+        // hidden by hidepid, and another uid: another user's
+        assert_eq!(
+            owner_of(160, 1000, d, Err(Errno::PERM), hidden, || true, flat),
+            Owner::Other
+        );
+        // a policy's refusal (EACCES) is not hidepid's, hidepid or not
+        let Owner::Unknown(e) = owner_of(160, 1000, d, Err(Errno::PERM), denied, || true, flat) else {
+            panic!("a status a policy refused (EACCES) taken as hidepid's")
         };
         assert!(e.contains("pid 160") && e.contains("can't be told"), "{e}");
+        assert!(matches!(
+            owner_of(160, 1000, d, Err(Errno::PERM), denied, || false, flat),
+            Owner::Unknown(_)
+        ));
+        // EPERM without hidepid: no explanation
+        assert!(matches!(
+            owner_of(160, 1000, d, Err(Errno::PERM), hidden, || false, flat),
+            Owner::Unknown(_)
+        ));
+        // an owner not seen: unknown
+        assert!(matches!(
+            owner_of(160, 1000, None, Err(Errno::PERM), hidden, || true, flat),
+            Owner::Unknown(_)
+        ));
+        // root's directory: root's, or one of the caller's that is not dumpable; outside the caller's PID namespace's
+        // children only by its pidfd
+        assert_eq!(
+            owner_of(
+                160,
+                1000,
+                Some(0),
+                Err(Errno::PERM),
+                hidden,
+                || true,
+                || Some(false)
+            ),
+            Owner::Outside
+        );
+        for nested in [Some(true), None] {
+            assert!(matches!(
+                owner_of(160, 1000, Some(0), Err(Errno::PERM), hidden, || true, || nested),
+                Owner::Unknown(_)
+            ));
+        }
         assert!(matches!(
             owner_of(
                 160,
                 1000,
+                d,
                 Err(Errno::PERM),
                 || Read::Text(b"Name:\tx\n".to_vec()),
-                never
+                never,
+                flat
             ),
             Owner::Unknown(_)
         ));
@@ -1025,7 +1269,7 @@ mod tests {
             user: 1,
             user2: 2,
             pidns: 9,
-            since: Since::Written(0),
+            since: Since::Legacy(None),
         };
         let st = |uid: u32, nspid: &str| {
             Read::Text(format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nNSpid:\t{nspid}\n").into_bytes())
@@ -1122,8 +1366,7 @@ mod tests {
 
     /// msb network review 3, finding 2: a record whose pid and namespace inode match a live process of the caller's,
     /// but whose boot id or start time do not, is a holder that is gone: confirmed without a signal, never joined, its
-    /// record removed. A v0.12.0 record is matched by when it was written: written before the process started, gone;
-    /// after, the process is the holder (as v0.12.0 matched it).
+    /// record removed. A v0.12.0 record of it, with no VM's name to tell it by, is neither (review 4, finding 1).
     #[test]
     fn a_stale_record_is_never_signalled() {
         let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {
@@ -1157,14 +1400,8 @@ mod tests {
             },
             ..h
         };
-        let mut old = Epoch::now();
-        old.0 -= 3600;
-        let legacy_before = Holder {
-            since: Since::Written(old.0),
-            ..h
-        };
-        for stale in [other_boot, reused, legacy_before] {
-            assert_eq!(there(&stale), Ok(false), "{stale:?}");
+        for stale in [other_boot, reused] {
+            assert_eq!(there_now(&stale), Ok(false), "{stale:?}");
             assert!(attach(&stale).unwrap().is_none(), "{stale:?}");
             assert_eq!(occupants(&stale), Ok(vec![]), "{stale:?}");
             assert_eq!(kill(&stale), Ok(()), "{stale:?}");
@@ -1178,45 +1415,22 @@ mod tests {
             assert_eq!(end_recorded(&rec), Ok(()));
             assert!(!rec.exists() && child.try_wait().unwrap().is_none());
         }
-        // a v0.12.0 record written before the process started: gone; written after: it is the holder, and ended
-        fs::write(&rec, legacy_before.line()).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&rec)
-            .unwrap()
-            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(old.0.unsigned_abs()))
-            .unwrap();
-        assert_eq!(end_recorded(&rec), Ok(()));
-        assert!(!rec.exists() && child.try_wait().unwrap().is_none());
-        fs::write(&rec, legacy_before.line()).unwrap();
-        assert!(matches!(
-            read_record(&rec),
-            Ok(Record::Holder(Holder {
-                since: Since::Written(_),
-                ..
-            }))
-        ));
-        assert_eq!(end_recorded(&rec), Ok(()));
-        assert!(!rec.exists());
+        // a v0.12.0 record of the live process (msb network review 4, finding 1): nothing tells whether it is the
+        // holder, so it is neither gone nor signalled, and the record stays, saying how to clear it
+        let legacy = Holder {
+            since: Since::Legacy(None),
+            ..h
+        };
+        fs::write(&rec, legacy.line()).unwrap();
+        assert_eq!(read_record(&rec), Ok(Record::Holder(legacy)));
+        let e = end_recorded(&rec).unwrap_err();
+        assert!(e.contains("remove the record by hand"), "{e}");
+        assert!(rec.exists() && child.try_wait().unwrap().is_none());
+        // the live holder of its record, ended
+        assert_eq!(kill(&h), Ok(()));
         let s = child.wait().unwrap();
         assert_eq!(std::os::unix::process::ExitStatusExt::signal(&s), Some(9));
         let _ = fs::remove_dir_all(&d);
-    }
-
-    /// Seconds since the epoch.
-    struct Epoch(i64);
-    impl Epoch {
-        fn now() -> Epoch {
-            Epoch(
-                i64::try_from(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs(),
-                )
-                .unwrap(),
-            )
-        }
     }
 
     /// msb network review 3, finding 4: an empty record (an earlier pot killed between creating it and writing it) is
@@ -1427,7 +1641,8 @@ mod tests {
     }
 
     /// The record: seven fields, the boot id and PID 1's start time last (msb network review 3, finding 2); a record
-    /// of v0.12.0's, five, still reads, as written at its mtime, and is written back as it was.
+    /// of v0.12.0's, five, still reads, told by the run's VM name once given it (review 4, finding 1), and is written
+    /// back as it was.
     #[test]
     fn the_record_reads_back_strictly() {
         let h = Holder {
@@ -1445,11 +1660,18 @@ mod tests {
             h.line(),
             "2884255 2884257 4026533603 4026533668 4026533607 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0 81234567\n"
         );
-        assert_eq!(Holder::parse(&h.line(), 5), Some(h));
+        assert_eq!(Holder::parse(&h.line()), Some(h));
         let old = "2884255 2884257 4026533603 4026533668 4026533607\n";
-        let legacy = Holder::parse(old, 1_765_000_000).unwrap();
-        assert_eq!(legacy.since, Since::Written(1_765_000_000));
+        let legacy = Holder::parse(old).unwrap();
+        assert_eq!(legacy.since, Since::Legacy(None));
         assert_eq!(legacy.line(), old);
+        // told by the run's VM name, once it is one; a record of this pot's is unchanged
+        let named = legacy.of_vm("pot-7446-0000abcd");
+        assert_eq!(named.since, Since::Legacy(VmName::new("pot-7446-0000abcd")));
+        assert!(VmName::new("pot-7446-0000abcd").is_some() && VmName::new("../x").is_none());
+        assert_eq!(named.line(), old);
+        assert_eq!(legacy.of_vm("not a name").since, Since::Legacy(None));
+        assert_eq!(h.of_vm("pot-7446-0000abcd"), h);
         // this boot's id reads back
         let boot = boot_id().unwrap();
         assert_eq!(parse_uuid(&uuid(boot)), Some(boot));
@@ -1470,7 +1692,7 @@ mod tests {
             "12 13 3 4 5 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f 7\n",
             "12 13 3 4 5 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0 7 8\n",
         ] {
-            assert_eq!(Holder::parse(bad, 0), None, "{bad:?}");
+            assert_eq!(Holder::parse(bad), None, "{bad:?}");
         }
     }
 
@@ -1484,17 +1706,85 @@ mod tests {
         assert!(started(&me).is_some());
     }
 
-    /// A v0.12.0 record is its holder's only when PID 1 started no later than the record was written (2 s of slack):
-    /// a pid taken again, or any process after a reboot, started after it.
+    /// msb network review 4, finding 1: a holder's PID 1 is told by its command line, bubblewrap's arguments naming the
+    /// run's VM, and the inner bubblewrap the same program: today's argv is v0.12.0's.
     #[test]
-    fn a_legacy_record_is_matched_by_when_it_was_written() {
-        let btime = 1_765_000_000;
-        // started 10 s after boot (1000 ticks at 100 a second); the record written 3 s later
-        assert!(legacy_is_it(btime + 13, 1000, btime, 100));
-        assert!(legacy_is_it(btime + 9, 1000, btime, 100));
-        assert!(!legacy_is_it(btime + 7, 1000, btime, 100));
-        // a record from before this boot
-        assert!(!legacy_is_it(btime - 3600, 0, btime, 100));
+    fn a_holders_command_line_names_its_vm() {
+        let argv = confine("/nix/store/x-bubblewrap/bin/bwrap".into()).holder_argv(
+            "pot-7446-0000abcd",
+            &["/nix/store/y-base".into()],
+            "/nix/store/z-coreutils/bin/sleep",
+            120,
+        );
+        let cmd = |a: &[String]| a.iter().flat_map(|x| x.bytes().chain([0])).collect::<Vec<u8>>();
+        let line = cmd(&argv);
+        assert!(is_holder_cmdline(&line, b"pot-7446-0000abcd"));
+        assert!(!is_holder_cmdline(&line, b"pot-7446-0000abce"));
+        assert!(!is_holder_cmdline(&line[..line.len() - 1], b"pot-7446-0000abcd"));
+        let mut other = argv.clone();
+        other[20] = "/nix/store/w-other/bin/bwrap".into();
+        assert!(!is_holder_cmdline(&cmd(&other), b"pot-7446-0000abcd"));
+        assert!(!is_holder_cmdline(&cmd(&argv[..20]), b"pot-7446-0000abcd"));
+        assert!(!is_holder_cmdline(b"sleep\x0060\x00", b"pot-7446-0000abcd"));
+    }
+
+    /// msb network review 4, finding 5: with a pidfd in hand, a `/proc` entry that is not there is an exit only once the
+    /// pidfd reports it: a live process a `/proc` hides is not gone (here a `/proc` of the test's own, with nothing in
+    /// it). Exited (not yet reaped), it is.
+    #[test]
+    fn a_hidden_process_is_not_gone() {
+        let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {
+            eprintln!("skipped: no sleep on PATH");
+            return;
+        };
+        let d = scratch("hidden");
+        let pid = i32::try_from(child.id()).unwrap();
+        let fd = rustix::process::pidfd_open(
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        let proc = d.to_string_lossy().into_owned();
+        let user = ino(&format!("/proc/{pid}/ns/user")).unwrap();
+        let mut h = Holder {
+            pid1: pid,
+            sleep: pid,
+            user,
+            user2: user,
+            pidns: ino(&format!("/proc/{pid}/ns/pid")).unwrap(),
+            since: now(pid),
+        };
+        let live = there(&h, &fd, &proc);
+        // its namespace there, its stat not: the same
+        fs::create_dir_all(d.join(format!("{pid}/ns"))).unwrap();
+        fs::write(d.join(format!("{pid}/ns/pid")), "").unwrap();
+        h.pidns = ino(&d.join(format!("{pid}/ns/pid")).to_string_lossy()).unwrap();
+        let no_stat = there(&h, &fd, &proc);
+        let legacy = there(
+            &Holder {
+                since: Since::Legacy(VmName::new("pot-7446-0000abcd")),
+                ..h
+            },
+            &fd,
+            &proc,
+        );
+        rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL).unwrap();
+        let t = Instant::now();
+        while !exited_fd(&fd).unwrap() {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dead = (
+            there(&h, &fd, &proc),
+            there(&Holder { pidns: 1, ..h }, &fd, &proc),
+        );
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&d);
+        let e = live.unwrap_err();
+        assert!(e.contains("has not exited") && e.contains("can't be told"), "{e}");
+        assert!(no_stat.unwrap_err().contains("has not exited"));
+        assert!(legacy.unwrap_err().contains("remove the record by hand"));
+        assert_eq!(dead, (Ok(false), Ok(false)));
     }
 
     /// A pid that is not the recorded holder is not joined, and has no machine (this test's own process: another PID
@@ -1515,5 +1805,77 @@ mod tests {
         assert!(attach(&h).unwrap().is_none());
         let e = join(&h).err().unwrap();
         assert!(e.contains("is not the run's"), "{e}");
+    }
+
+    /// A holder this test started, ended when the test ends (a failed assertion included): SIGKILL to its PID 1, which
+    /// takes the namespace with it, and bubblewrap's host process reaped.
+    struct Started(Holder, Child);
+    impl Drop for Started {
+        fn drop(&mut self) {
+            let _ = kill_pid1(self.0.pid1, None);
+            let _ = self.1.kill();
+            let _ = self.1.wait();
+        }
+    }
+
+    /// msb network review 4, finding 1: a v0.12.0 record's time is no evidence (Linux moves `btime` when the wall clock
+    /// is set): a live holder of the run is its holder whatever its record's time says.
+    #[test]
+    fn a_live_legacy_holder_is_found_whatever_its_time() {
+        let Some(bw) = bwrap() else {
+            eprintln!("skipped: no bwrap (POT_TEST_BWRAP, or on PATH)");
+            return;
+        };
+        let name = "pot-7446-0000abcd";
+        let argv = confine(bw).holder_argv(name, &["/nix/store".into()], &on_path("sleep"), 120);
+        let (real, outer) = start(&argv, Nest::Vm).unwrap();
+        let held = Started(real, outer);
+        let past = Holder {
+            since: Since::Legacy(VmName::new(name)),
+            ..held.0
+        };
+        assert_eq!(there_now(&past), Ok(true), "a live holder taken as gone");
+        // another run's name, or none: can't be told, never gone
+        for other in [VmName::new("pot-7446-0000abce"), None] {
+            let h = Holder {
+                since: Since::Legacy(other),
+                ..held.0
+            };
+            assert!(there_now(&h).is_err() && attach(&h).is_err() && kill(&h).is_err());
+        }
+        assert!(occupants(&past).unwrap().is_empty());
+        assert!(attach(&past).unwrap().is_some());
+        drop(held);
+    }
+
+    /// msb network review 4, finding 1: a live process of the caller's at a v0.12.0 record's pid, in its namespace, but
+    /// not the run's holder, is never signalled, whatever the record's time says; nor is it taken as gone.
+    #[test]
+    fn a_legacy_record_never_signals_a_process_that_only_shares_its_pid() {
+        let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {
+            eprintln!("skipped: no sleep on PATH");
+            return;
+        };
+        let pid = i32::try_from(child.id()).unwrap();
+        let user = ino(&format!("/proc/{pid}/ns/user")).unwrap();
+        let fake = Holder {
+            pid1: pid,
+            sleep: pid,
+            user,
+            user2: user,
+            pidns: ino(&format!("/proc/{pid}/ns/pid")).unwrap(),
+            since: Since::Legacy(VmName::new("pot-7446-0000abcd")),
+        };
+        let told = (
+            there_now(&fake),
+            attach(&fake).is_err(),
+            occupants(&fake).is_err(),
+            kill(&fake).is_err(),
+        );
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(alive, "a process that only shares the pid was signalled");
+        assert!(told.0.is_err() && told.1 && told.2 && told.3, "{told:?}");
     }
 }
