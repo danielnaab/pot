@@ -417,11 +417,8 @@ EOF
   inputs.pot.url = "path:$pot";
   inputs.nixpkgs.follows = "pot/nixpkgs";
   outputs = { pot, nixpkgs, ... }: {
-    packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (s: {
-      # a root with no agent kit: the marker floor still applies (R2-2)
-      pot0 = pot.lib.mkRoot { pkgs = nixpkgs.legacyPackages.\${s}; name = "plain";
-        grantsFile = "$work/sbgrants0/grants.json"; stateDir = "$work/sbstate0"; };
-      pot = pot.lib.mkRoot {
+    packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (s: let
+      a = {
         pkgs = nixpkgs.legacyPackages.\${s};
         name = "test";
         grantsFile = "$work/sbgrants/grants.json";
@@ -479,6 +476,13 @@ EOF
         contexts.blindview = { extends = "inspect"; access = "none"; };
         inspect.home = [ ];
       };
+    in {
+      # a root with no agent kit: the marker floor still applies (R2-2)
+      pot0 = pot.lib.mkRoot { pkgs = nixpkgs.legacyPackages.\${s}; name = "plain";
+        grantsFile = "$work/sbgrants0/grants.json"; stateDir = "$work/sbstate0"; };
+      pot = pot.lib.mkRoot a;
+      # msb network review 5, finding 2: the same root, its nix binding without trustDaemon
+      potnt = pot.lib.mkRoot (a // { bindings = a.bindings // { nix."*" = { via = "daemon-untrusted"; }; }; });
     });
   };
 }
@@ -496,6 +500,7 @@ STUB
   (cd "$r" && quiet nix flake lock)
   ran "pot: mkRoot builds a root" nix build -o "$work/sbr" "path:$r#packages.$sys.pot"
   ran "pot: and a root with no agent kit" nix build -o "$work/sbr0" "path:$r#packages.$sys.pot0"
+  ran "pot: and one whose nix binding lacks trustDaemon" nix build -o "$work/sbrnt" "path:$r#packages.$sys.potnt"
   ran "pot: on aarch64-darwin, the root evaluates" nix eval --raw "path:$r#packages.aarch64-darwin.pot.drvPath"
   ran "and it is darwin's" nix eval --json "path:$r#packages.aarch64-darwin.pot.passthru.root.darwin"
   expect "(its backend is Seatbelt)" has "true"
@@ -861,6 +866,12 @@ while True:
   refuse "and the run never starts" holds "started"
   ran "pot: explain nixcheck, without the daemon's sandbox" nixoff_ explain nixcheck
   expect "says the binding is refused" bash -c 'tr -s " \n" "  " | grep -qF "drops closure-store; refused, no run starts (the host'"'"'s nix daemon builds"' <<<"$out"
+  # msb network review 5, finding 2: a nix binding without trustDaemon = true is refused, saying what the opt-in means
+  # shellcheck disable=SC2317 # run through refused
+  sbnt_() { env -u CLAUDECODE -u CODEX_SANDBOX -u POT POT_QUIET=1 "$work/sbrnt/bin/pot" "$@"; }
+  refused "pot: the nix binding, the daemon not trusted" sbnt_ nixcheck -c 'echo started'
+  expect "is refused, saying what to set" holds "pot (work): the nix binding is refused (bindings.nix.\"*\" does not mark the host's nix daemon trusted (trustDaemon = true)): the run's builds run with that daemon's authority and environment"
+  refuse "and the run never starts" holds "started"
   # shellcheck disable=SC2016 # the run's shell expands them
   ran "pot: not-found" sb_ bash -c 'ssh x; nosuchprogram; nix --version; true'
   expect "a host-only program's shim" holds "pot (work): ssh is not in this run: git fetch over ssh is the git.fetch capability"

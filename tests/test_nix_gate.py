@@ -44,13 +44,14 @@ FAKE = """#!/bin/sh
 [ $# -eq 5 ] || exit 2
 echo "$5" >> "$FAKE_LOG"
 case "$5" in
-  sandbox|sandbox-paths|pre-build-hook) case "${NIX_CONFIG:-}" in "$5 = "*) echo "${NIX_CONFIG#"$5 = "}"; exit 0 ;; esac ;;
+  sandbox|sandbox-paths|pre-build-hook|allowed-impure-host-deps) case "${NIX_CONFIG:-}" in "$5 = "*) echo "${NIX_CONFIG#"$5 = "}"; exit 0 ;; esac ;;
 esac
 case "$5" in
   sandbox) echo "${FAKE_DAEMON_SANDBOX:-true}" ;;
   sandbox-fallback) [ -n "${FAKE_NO_FALLBACK:-}" ] && exit 1; echo false ;;
   sandbox-paths) echo "${FAKE_SANDBOX_PATHS-/bin/sh=/nix/store/7mc37jxbh3hlsz63s6pf4qlj05h597ii-busybox-1.37.0/bin/busybox}" ;;
   pre-build-hook) [ -n "${FAKE_NO_HOOK_READ:-}" ] && exit 1; echo "${FAKE_HOOK:-}" ;;
+  allowed-impure-host-deps) echo "${FAKE_IMPURE_DEPS:-}" ;;
   *) exit 1 ;;
 esac
 """
@@ -60,7 +61,8 @@ class Gap(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
         self.store, self.sh, self.host = fake_store(self.t.name)
-        self.ok = {"sandbox": "true", "sandbox-fallback": "false", "sandbox-paths": self.sh, "pre-build-hook": ""}
+        self.ok = {"sandbox": "true", "sandbox-fallback": "false", "sandbox-paths": self.sh, "pre-build-hook": "",
+                   "allowed-impure-host-deps": ""}
 
     def tearDown(self):
         self.t.cleanup()
@@ -166,6 +168,16 @@ class Gap(unittest.TestCase):
                          "the host's nix daemon runs a pre-build hook, which can bind host paths into a build's sandbox: "
                          "pre-build-hook = /etc/nix/hook")
 
+    def test_allowed_impure_host_deps(self):
+        # a derivation's __impureHostDeps under one of these prefixes is bound into its sandbox (nix 2.34.6
+        # derivation-builder.cc getPathsInSandbox): the run's builds would choose host paths. Refused, with the opt-in too
+        self.assertEqual(self.gap([("", {**self.ok, "allowed-impure-host-deps": "/usr/lib /etc"})]),
+                         "the host's nix daemon lets a build bind host paths into its sandbox: "
+                         "allowed-impure-host-deps = /usr/lib /etc")
+        self.assertEqual(self.gap([("", self.ok), (", in your nix configuration", {**self.ok, "allowed-impure-host-deps": "/"})]),
+                         "the host's nix daemon lets a build bind host paths into its sandbox: "
+                         "allowed-impure-host-deps = /, in your nix configuration")
+
     def test_unreadable_gates(self):
         # fail closed: a setting pot can't read is a refusal, never a pass
         self.assertEqual(self.gap([("", {"sandbox": None, "sandbox-fallback": "false"})]),
@@ -173,7 +185,7 @@ class Gap(unittest.TestCase):
         self.assertEqual(self.gap([("", {"sandbox": "true", "sandbox-fallback": None})]),
                          "pot can't read the host nix's sandbox-fallback setting")
         self.assertEqual(self.gap([("", {})]), "pot can't read the host nix's sandbox setting")
-        for k in ("sandbox-paths", "pre-build-hook"):
+        for k in ("sandbox-paths", "pre-build-hook", "allowed-impure-host-deps"):
             self.assertEqual(self.gap([("", {**self.ok, k: None})]), f"pot can't read the host nix's {k} setting")
 
     def test_the_callers_configuration(self):
@@ -186,7 +198,8 @@ class Gap(unittest.TestCase):
             pot.nix_gate_text("work", "the host's nix daemon builds without its sandbox: sandbox = false"),
             "pot (work): the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false):"
             " a build the run asks for could read the host's files. Set sandbox = true and sandbox-fallback = false,"
-            " bind only store paths in sandbox-paths and set no pre-build-hook in the daemon's nix.conf (NixOS:"
+            " bind only store paths in sandbox-paths and set no pre-build-hook or allowed-impure-host-deps in the"
+            " daemon's nix.conf (NixOS:"
             " nix.settings), restart the daemon (pot reads nix.conf, not the running daemon), and start the run again")
 
     def test_refusal_text_untrusted(self):
@@ -210,7 +223,8 @@ class Read(unittest.TestCase):
         os.chmod(self.nix, stat.S_IRWXU)
         self.log = os.path.join(self.d, "log")
         self.store, self.sh, self.host = fake_store(self.d)
-        self.ok = {"sandbox": "true", "sandbox-fallback": "false", "sandbox-paths": self.sh, "pre-build-hook": ""}
+        self.ok = {"sandbox": "true", "sandbox-fallback": "false", "sandbox-paths": self.sh, "pre-build-hook": "",
+                   "allowed-impure-host-deps": ""}
         self.env = {"PATH": "/usr/bin:/bin", "FAKE_LOG": self.log, "FAKE_SANDBOX_PATHS": self.sh}
 
     def gate(self, env, bindings=TRUSTED, policy=NIXPOL, nix=None):
@@ -223,7 +237,7 @@ class Read(unittest.TestCase):
     def test_one_key_at_a_time(self):
         # never the whole configuration, which can hold access-tokens
         self.assertEqual(pot.nix_settings(self.nix, self.env), self.ok)
-        self.assertEqual(self.keys(), ["sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-hook"])
+        self.assertEqual(self.keys(), ["sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-hook", "allowed-impure-host-deps"])
 
     def test_empty_lists_read_as_empty(self):
         # an empty sandbox-paths or pre-build-hook is a value (none), not an unreadable setting
@@ -236,7 +250,8 @@ class Read(unittest.TestCase):
         self.assertEqual(pot.nix_settings(self.nix, {**self.env, "FAKE_NO_HOOK_READ": "1"}),
                          {**self.ok, "pre-build-hook": None})
         self.assertEqual(pot.nix_settings(os.path.join(self.d, "missing"), self.env),
-                         {"sandbox": None, "sandbox-fallback": None, "sandbox-paths": None, "pre-build-hook": None})
+                         {"sandbox": None, "sandbox-fallback": None, "sandbox-paths": None, "pre-build-hook": None,
+                          "allowed-impure-host-deps": None})
 
     def test_the_daemons_view_drops_the_callers_configuration(self):
         env = {**self.env, "NIX_CONFIG": "sandbox = false", "NIX_CONF_DIR": "/x", "NIX_USER_CONF_FILES": "/y"}
@@ -293,12 +308,15 @@ class Read(unittest.TestCase):
         for b in (TRUSTED, {}):
             self.assertEqual(self.gate({**self.env, "FAKE_DAEMON_SANDBOX": "false"}, b),
                              "the host's nix daemon builds without its sandbox: sandbox = false")
+            self.assertEqual(self.gate({**self.env, "FAKE_IMPURE_DEPS": "/etc"}, b),
+                             "the host's nix daemon lets a build bind host paths into its sandbox: "
+                             "allowed-impure-host-deps = /etc")
 
     def test_the_daemons_reach_with_the_opt_in(self):
         # with the opt-in, remote builders, post-build-hook, diff-hook and impure-env are the trusted daemon's: pot
-        # reads only the sandbox's four settings (never impure-env, whose values can be credentials)
+        # reads only the sandbox's five settings (never impure-env, whose values can be credentials)
         self.assertIsNone(self.gate(self.env, TRUSTED))
-        self.assertEqual(self.keys(), ["sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-hook"] * 2)
+        self.assertEqual(self.keys(), ["sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-hook", "allowed-impure-host-deps"] * 2)
 
     def test_macos(self):
         # macOS's daemon builds unsandboxed by default (its own note): no sandbox settings read, the opt-in still needed

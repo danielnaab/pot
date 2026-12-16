@@ -52,7 +52,10 @@ v2.14.0's `sandbox` on).
   `sandbox-paths` source is judged where nix's bind lands, not by its spelling: nix follows links in its parent
   folders, so `/nix/store/HASH-a/link/passwd` with `link` pointing at `/etc` bound the host's file; pot resolves the
   parents as the kernel does and refuses a source that leads out of the store (`…, which leads to /etc/passwd`) or
-  that it can't follow (missing, unreadable, a loop) (review 5, finding 1).
+  that it can't follow (missing, unreadable, a loop) (review 5, finding 1). A non-empty `allowed-impure-host-deps`
+  refuses too, whatever the root's trust: nix binds a build's own `__impureHostDeps` under its prefixes, on Linux
+  too, so the run's builds would choose host paths (`… lets a build bind host paths into its sandbox:
+  allowed-impure-host-deps = /usr/lib`).
   [The nix capability](docs/reference/pot.md#capabilities).
 - **The nix relay needs the root to trust the host's daemon: `trustDaemon = true` on the nix binding** (every
   backend, macOS's too; review 5, finding 2). A sandbox keeps a build from the host's files, not from the daemon's

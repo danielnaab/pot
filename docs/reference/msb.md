@@ -397,10 +397,10 @@ refused ([Refusals](#refusals)). That a nix run's guest sees the whole store and
 closure is this design's; `closure-store` under nix is not proved. The guest's builds are the host daemon's, which
 `--force-untrusted` does not sandbox: pot's core refuses the nix binding, for every backend and before `prepare`,
 where the host daemon builds without its sandbox (`sandbox` not `true`, or `sandbox-fallback = true`), binds host
-paths into it (`sandbox-paths` beyond store paths, judged where nix's bind lands through any link, or a
-`pre-build-hook`) or pot can't read those settings. It reads them from nix's configuration files, not the running
-daemon: restart the daemon after changing `nix.conf`. And the guest's builds run with that daemon's authority and
-environment: a fixed-output build can read the daemon's environment (a proxy's credentials, say) and its
+paths into it (`sandbox-paths` beyond store paths, judged where nix's bind lands through any link, a
+`pre-build-hook`, or `allowed-impure-host-deps`, which lets a build ask for host paths) or pot can't read those
+settings. It reads them from nix's configuration files, not the running daemon: restart the daemon after changing
+`nix.conf`. And the guest's builds run with that daemon's authority and environment: a fixed-output build can read the daemon's environment (a proxy's credentials, say) and its
 `impure-env`, and its remote `builders`, `post-build-hook` and `diff-hook` act on them. So the relay starts only
 where the root trusts the daemon with that, `trustDaemon = true` on the nix binding; without it core refuses the
 binding too ([the nix capability](pot.md#capabilities)). Only set it for a daemon you trust with that. `prepare`

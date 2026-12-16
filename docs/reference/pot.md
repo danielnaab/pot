@@ -860,25 +860,29 @@ does not know is an error.
   The run's builds are the host daemon's, and `--force-untrusted` does not sandbox them: a daemon with `sandbox` off
   or `relaxed`, or allowed to fall back to none (`sandbox-fallback = true`), lets a build the run asks for read
   whatever the build user can. A sandbox does the same with the host paths it binds into every build
-  (`sandbox-paths`, which `extra-sandbox-paths` adds to) or that a `pre-build-hook` binds into one. So on Linux, on
-  every backend (bubblewrap, the container, msb), pot reads four settings once per start, before any backend's
-  `prepare`, with the host nix it relays to (`nix config show sandbox`, then `sandbox-fallback`, `sandbox-paths` and
-  `pre-build-hook`, one key at a time, never the whole configuration): once as the daemon reads them (the system's
+  (`sandbox-paths`, which `extra-sandbox-paths` adds to), that a `pre-build-hook` binds into one, or that a build
+  asks for itself (`__impureHostDeps`) under a prefix of `allowed-impure-host-deps`, which nix honours on Linux too.
+  So on Linux, on every backend (bubblewrap, the container, msb), pot reads five settings once per start, before any
+  backend's `prepare`, with the host nix it relays to (`nix config show sandbox`, then `sandbox-fallback`,
+  `sandbox-paths`, `pre-build-hook` and `allowed-impure-host-deps`, one key at a time, never the whole
+  configuration): once as the daemon reads them (the system's
   `nix.conf`, without `NIX_CONFIG`, `NIX_CONF_DIR` or a user's file) and once as the caller's nix sets them (a
   trusted caller's relay passes its own settings on). Unless they say `sandbox = true` and `sandbox-fallback =
   false`, `sandbox-paths` binds only store paths (`/nix/store/HASH-NAME…`, as nix's default `/bin/sh=` busybox
-  does; a host path, optional `?` ones such as `/dev/nvidiactl?` included, or a `..` refuses) and no
-  `pre-build-hook` is set, the run is refused before it starts, `pot explain --backend-command` too: `pot (work):
+  does; a host path, optional `?` ones such as `/dev/nvidiactl?` included, or a `..` refuses), and no
+  `pre-build-hook` or `allowed-impure-host-deps` is set, the run is refused before it starts, `pot explain --backend-command` too: `pot (work):
   the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false): a build the run asks
   for could read the host's files. Set sandbox = true and sandbox-fallback = false, bind only store paths in
-  sandbox-paths and set no pre-build-hook in the daemon's nix.conf (NixOS: nix.settings), restart the daemon (pot
-  reads nix.conf, not the running daemon), and start the run again`. The reason is one of `… builds without its
+  sandbox-paths and set no pre-build-hook or allowed-impure-host-deps in the daemon's nix.conf (NixOS:
+  nix.settings), restart the daemon (pot reads nix.conf, not the running daemon), and start the run again`. The reason is one of `… builds without its
   sandbox: sandbox = false`, `… lets a build out of its sandbox: sandbox = relaxed`, `… builds without its sandbox
   where it can't make one: sandbox-fallback = true`, `… binds host paths into every build's sandbox: sandbox-paths
   has /etc` (the first such entry), `… runs a pre-build hook, which can bind host paths into a build's sandbox:
-  pre-build-hook = PATH` (each with `, in your nix configuration` when the caller's view is the one), or `pot can't
+  pre-build-hook = PATH`, `… lets a build bind host paths into its sandbox: allowed-impure-host-deps = /usr/lib`
+  (each with `, in your nix configuration` when the caller's view is the one), or `pot can't
   read the host nix's sandbox setting` (a setting that can't be read refuses: the gate fails closed; an empty
-  `sandbox-paths` or `pre-build-hook` is read as none).
+  `sandbox-paths`, `pre-build-hook` or `allowed-impure-host-deps` is read as none). These hold with
+  `trustDaemon = true` or without it.
   A store path is judged where nix's bind lands, not by its spelling: nix follows the links in a source's parent
   folders and copies a link at its last component (the link itself, which resolves inside the build's sandbox), so
   pot resolves the parents the same way. One whose links lead out of the store refuses, `… sandbox-paths has

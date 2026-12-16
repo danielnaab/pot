@@ -3588,10 +3588,13 @@ def host_tools():
 # `--force-untrusted` does not sandbox. A daemon with `sandbox` off or relaxed, or allowed to fall back to none, lets a
 # build the run asks for read what the build user can, so pot refuses the binding there, for every Linux backend. A
 # sandbox that binds host paths into every build (`sandbox-paths`, `extra-sandbox-paths` folded in) or runs a
-# pre-build hook (which can bind more, per build) lets a build read them too (msb network review 4, finding 2).
-NIX_SANDBOX_KEYS = ("sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-hook")
+# pre-build hook (which can bind more, per build) lets a build read them too (msb network review 4, finding 2). So does
+# allowed-impure-host-deps: a derivation's own __impureHostDeps under one of its prefixes is bound into its sandbox, on
+# Linux too (nix 2.34.6 src/libstore/unix/build/derivation-builder.cc:897-925, getPathsInSandbox), so the run's builds
+# would choose host paths (msb network review 5).
+NIX_SANDBOX_KEYS = ("sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-hook", "allowed-impure-host-deps")
 # the settings whose empty value is a value (none), not one pot couldn't read
-NIX_EMPTY_KEYS = ("sandbox-paths", "pre-build-hook")
+NIX_EMPTY_KEYS = ("sandbox-paths", "pre-build-hook", "allowed-impure-host-deps")
 # a sandbox-paths source pot accepts: in a store path (nix's default /bin/sh is busybox's), which every build may read
 # anyway. Anything else, a `?` optional host path or `..` included, is the host's. The production store; a test passes
 # its own (store=).
@@ -3686,6 +3689,9 @@ def nix_sandbox_gap(views, store=NIX_STORE):
         if s["pre-build-hook"]:
             return ("the host's nix daemon runs a pre-build hook, which can bind host paths into a build's sandbox: "
                     f"pre-build-hook = {s['pre-build-hook']}{suffix}")
+        if s["allowed-impure-host-deps"]:
+            return ("the host's nix daemon lets a build bind host paths into its sandbox: "
+                    f"allowed-impure-host-deps = {s['allowed-impure-host-deps']}{suffix}")
     return None
 
 
@@ -3733,8 +3739,8 @@ def nix_gate_text(ctxname, reason):
                 'the nix binding (nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }) and start the run again')
     return (f"pot ({ctxname}): the nix binding is refused ({reason}): a build the run asks for could read the host's "
             "files. Set sandbox = true and sandbox-fallback = false, bind only store paths in sandbox-paths and set no "
-            "pre-build-hook in the daemon's nix.conf (NixOS: nix.settings), restart the daemon (pot reads nix.conf, not "
-            "the running daemon), and start the run again")
+            "pre-build-hook or allowed-impure-host-deps in the daemon's nix.conf (NixOS: nix.settings), restart the "
+            "daemon (pot reads nix.conf, not the running daemon), and start the run again")
 
 
 def store_root(p):
