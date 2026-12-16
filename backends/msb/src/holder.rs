@@ -1536,15 +1536,40 @@ mod tests {
     }
 
     /// bubblewrap for the tests that start a real holder: `POT_TEST_BWRAP`, or `bwrap` on PATH; None skips them.
+    /// A bubblewrap that can make a holder's namespaces here: a build sandbox (CI's, say) may give it no user or
+    /// network namespace, and the tests that start a holder then skip.
     fn bwrap() -> Option<String> {
-        std::env::var("POT_TEST_BWRAP").ok().or_else(|| {
+        let bw = std::env::var("POT_TEST_BWRAP").ok().or_else(|| {
             std::env::var_os("PATH").and_then(|p| {
                 std::env::split_paths(&p)
                     .map(|d| d.join("bwrap"))
                     .find(|b| b.is_file())
                     .map(|b| b.to_string_lossy().into_owned())
             })
-        })
+        })?;
+        let ok = Command::new(&bw)
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-net",
+                "--dev-bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--",
+            ])
+            .arg(on_path("true"))
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("bwrap can't make a holder's namespaces here");
+        }
+        ok.then_some(bw)
     }
 
     fn on_path(name: &str) -> String {
@@ -1573,7 +1598,7 @@ mod tests {
     #[test]
     fn the_helpers_holder_is_recorded_first_and_takes_every_descendant() {
         let Some(bw) = bwrap() else {
-            eprintln!("skipped: no bwrap (POT_TEST_BWRAP, or on PATH)");
+            eprintln!("skipped: no bwrap that can make namespaces (POT_TEST_BWRAP, or on PATH)");
             return;
         };
         let conf = confine(bw);
@@ -1823,7 +1848,7 @@ mod tests {
     #[test]
     fn a_live_legacy_holder_is_found_whatever_its_time() {
         let Some(bw) = bwrap() else {
-            eprintln!("skipped: no bwrap (POT_TEST_BWRAP, or on PATH)");
+            eprintln!("skipped: no bwrap that can make namespaces (POT_TEST_BWRAP, or on PATH)");
             return;
         };
         let name = "pot-7446-0000abcd";
