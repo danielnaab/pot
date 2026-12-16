@@ -2119,6 +2119,13 @@ def exit_lines(ev, policy, report, root):
         if d["host"] == "(malformed)":
             out.append(f"pot ({ctxn}): the run sent the proxy a malformed request ({d['count']}x)")
             continue
+        if d["host"] == "(more)":
+            # the after event's readers list PROXY_LIST_MAX destinations (msb network review 1, finding 4)
+            out.append(f"pot ({ctxn}): the run tried {d['count']} more refused destinations (not listed)")
+            continue
+        if d["host"] == "(log full)":
+            out.append(f"pot ({ctxn}): the proxy's log is full: later requests are not counted")
+            continue
         out.append(C.denial_text(ctxn, d["host"], fix, d["count"]))
     for d in ev.get("loopback") or []:
         out.append(C.loopback_text(ctxn, d["host"], d["address"], d["count"]))
@@ -3410,6 +3417,8 @@ def net_events(ev):
         if d.get("host") == "(malformed)":
             out.append({"ev": "net", "by": "host", "host": None, "port": None, "verdict": "malformed", "count": d["count"]})
             continue
+        if d.get("host") in ("(more)", "(log full)"):
+            continue    # what went past the readers' bounds: no host, no verdict (the exit line says it)
         h, _, p = d["host"].rpartition(":")
         out.append({"ev": "net", "by": "host", "host": h, "port": int(p) if p.isdigit() else None,
                     "verdict": "deny", "count": d["count"]})

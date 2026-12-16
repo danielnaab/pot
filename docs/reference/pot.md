@@ -358,7 +358,8 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   (in a URL with a scheme, its user and password, everything from the first `?` (the query) and from the first `#`
   (the fragment) are dropped: `https://user:token@host/x.git?X-Amz-Signature=…` becomes `https://host/x.git`; an ssh
   URL keeps a bare user, `ssh://git@host/x`; the scp form `git@host:x` and a local path are kept as they are), the
-  same for each submodule's, and `core.hooksPath` when it is a
+  same for each submodule's origin and for the `submodule.NAME.url` that `git submodule init` copies from
+  `.gitmodules` (the tracked `.gitmodules` itself is the run's content, as it is), and `core.hooksPath` when it is a
   relative path naming a tracked folder (`.githooks`); nothing else of your config. So commits the run makes in the
   clone run the repository's [hook commands](#hook-commands), as siblings, as in place. The host's git runs every command
   in a clone with no global or system config and hooks disabled, so no hook or filter of the clone's runs on the
@@ -2299,7 +2300,10 @@ path:
 | Afterwards | The exit line lists the run's denials, each with its fix. |
 
 Under tmux, the live message is `tmux display-message -t <pane> -d 5000`, once for each new host and port:
-`pot (work): the run tried HOST:PORT (not in this run) · pot why HOST`.
+`pot (work): the run tried HOST:PORT (not in this run) · pot why HOST`. At most 3 show in 10 seconds; the rest are
+said in one message when the 10 seconds end. The proxy lists 256 refused destinations, in the denials file and on
+the exit line, and counts the rest; its log stops at 4 MiB ([the container backend's proxy](container.md#the-network)
+has the bounds).
 
 The proxy answers a refused request with `HTTP/1.1 403 Forbidden (pot: not in this run)`.
 `/run/pot/README.md` tells a reader inside that `CONNECT … 403`, `tunnel failed` or

@@ -2045,8 +2045,8 @@ fn after(cfg: Result<&Config, &String>, cfg_path: Option<&Path>, rundir: &Path) 
     let (p, l) = load(rundir)?;
     // the proxy's log, when the run had the network: a regular file only, never through a link
     let log = rundir.join("proxy.log");
-    let log = match read_own(&log) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+    let log = match pot_backend::helpers::read_proxy_log(&log, pot_backend::helpers::PROXY_LOG_READ) {
+        Ok(s) => s,
         Err(_) if log.symlink_metadata().is_err() => String::new(),
         Err(e) => {
             return Err(Refusal::new(

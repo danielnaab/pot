@@ -543,6 +543,18 @@ never the host's.
   within a second or two); `cleanup` stops one still there.
 - **`after`** reads `proxy.log` (a regular file only) as bwrap's does: each `DENY host:port` counted in `denials`,
   each `LOOPBACK host:port address` in `loopback`.
+- **Bounds.** What a run can make the proxy keep or write on the host is bounded, however many destinations it tries
+  (msb network review 1, finding 4). The proxy remembers 256 refused destinations: past them it writes one line to
+  `denials`, `pot (CTX): the run tried more than 256 refused destinations: the rest are not listed here.`, and shows
+  nothing more for them. The pane shows at most 3 messages in 10 seconds; what it drops is said in one message when
+  the 10 seconds end, `pot (CTX): the run tried N more refused destinations · the exit line lists them`. A host name
+  longer than 253 characters is a malformed request. Its log stops at 4 MiB with one line, `LOGFULL`. The broker's
+  denials are each written once, at most 256, then one line; its log stops at 4 MiB with `broker: log full`. `after`
+  (bwrap's, the container's, msb's) reads the first 8 MiB of `proxy.log` and lists 256 destinations of each kind; the
+  rest are counted in one denial `{ "host": "(more)", "count": N }`, and a full log (`LOGFULL`, or one longer than
+  what is read) adds `{ "host": "(log full)", "count": 1 }`: the counts before it are exact, nothing after it is
+  counted. The exit line says each: `pot (CTX): the run tried N more refused destinations (not listed)`, `pot (CTX):
+  the proxy's log is full: later requests are not counted`; neither is a `net` event.
 
 ## Bindings
 

@@ -13,6 +13,8 @@ git.fetch: the run's ssh shim (GIT_SSH_COMMAND) sends one JSON line, {argv, prot
 --max-status N, --max-fetches N (opt-in; pot-msb passes them, since each request starts a host process outside the
   VM's memory cap): a request read and allowed while N of its kind run is answered "ERR busy: N … at once" and
   closed, before workmux or ssh starts. Without them there is no limit.
+Bounded (msb network review 1, finding 4): each refusal is written to the denials once, at most DENIED_MAX of them,
+then one line saying the rest are not listed; its log (stderr) stops at LOG_MAX bytes with one line, "log full".
 It exits when pot's backend, its parent, is gone. Sockets are relative paths in the run directory
 (AF_UNIX allows 108 bytes).
 """
@@ -65,16 +67,35 @@ def clean(s, n=200):
     return "".join(c for c in str(s) if c.isprintable())[:n]
 
 
+DENIED, DENIED_MAX = set(), 256     # the refusals written to the denials: proxy.py's bound
+LOG_MAX = 4 << 20                   # the log's bytes
+LOGGED = [0, False]                 # bytes written, full
+
+
 def note(what):
-    """The broker's log (the run directory's bindings.log, host-written)."""
-    print(clean(what, 500), file=sys.stderr, flush=True)
+    """The broker's log (the run directory's bindings.log, host-written): up to LOG_MAX bytes, then "log full"."""
+    if LOGGED[1]:
+        return
+    line = clean(what, 500)
+    n = len(line.encode()) + 1
+    if LOGGED[0] + n > LOG_MAX - len("broker: log full\n"):
+        LOGGED[1], line = True, "broker: log full"
+    LOGGED[0] += n
+    print(line, file=sys.stderr, flush=True)
 
 
 def denied(what):
     note(f"refused: {what}")
-    if A.get("denials"):
-        with open(A["denials"], "a") as f:
-            f.write(clean(f"pot ({A.get('context')}): {what}", 500) + "\n")
+    text = clean(f"pot ({A.get('context')}): {what}", 500)
+    if not A.get("denials") or text in DENIED or len(DENIED) > DENIED_MAX:
+        return
+    if len(DENIED) == DENIED_MAX:
+        DENIED.add(None)    # past the bound: said once
+        text = f"pot ({A.get('context')}): the run was refused more than {DENIED_MAX} times: the rest are not listed here."
+    else:
+        DENIED.add(text)
+    with open(A["denials"], "a") as f:
+        f.write(text + "\n")
 
 
 async def status(r, w):
