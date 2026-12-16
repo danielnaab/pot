@@ -64,6 +64,11 @@ jobs:
         with:
           # Nix, pinned, so a new version reaches CI on purpose
           install_url: https://releases.nixos.org/nix/nix-2.35.6/install
+          # tests/run.sh's nix capability: pot's nix gate refuses a daemon that may build without its sandbox
+          # (Nix's default sandbox-fallback = true); the runner's root daemon can always make one
+          extra_nix_config: |
+            sandbox = true
+            sandbox-fallback = false
       # Ubuntu 24.04's AppArmor denies unprivileged user namespaces to programs without a profile, which
       # bubblewrap from the Nix store is; without them tests/run.sh skips every run. This changes the throwaway
       # runner, nothing of pot's.

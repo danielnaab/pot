@@ -194,6 +194,24 @@ class DoctorJson(unittest.TestCase):
         m = next(b for b in json.loads(self.doctor(True)[1])["backends"] if b["name"] == "msb")
         self.assertEqual((m["works"], m["error"]), (False, "/dev/kvm: permission denied"))
 
+    def test_the_nix_binding_trusted(self):
+        # msb network review 5, finding 2: a nix binding without trustDaemon = true is refused at every run's start
+        self.root["bindings"]["nix"] = {"*": {"via": "daemon-untrusted"}}
+        with mock.patch("shutil.which", return_value="/bin/nix"):
+            rc, text = self.doctor(False)
+            line = next(x for x in text.splitlines() if "nix *:" in x)
+            self.assertIn("! nix *: daemon-untrusted (nix on PATH); the root doesn't trust the host's nix daemon "
+                          "(trustDaemon = true): runs with nix are refused", line)
+            b = json.loads(self.doctor(True)[1])["bindings"]
+            n = next(x for x in b if x["capability"] == "nix")
+            self.assertEqual((n["marked"], n["fix"]), (True, "trustDaemon = true on the binding, if you trust the "
+                                                       "daemon with the runs' builds (pot.md: the nix capability)"))
+            self.root["bindings"]["nix"]["*"]["trustDaemon"] = True
+            rc, text = self.doctor(False)
+            line = next(x for x in text.splitlines() if "nix *:" in x)
+            self.assertIn("nix *: daemon-untrusted, the daemon trusted (nix on PATH)", line)
+            self.assertNotIn("!", line)
+
     def test_flag(self):
         self.assertEqual(pot.parse(["doctor", "--json"], self.root)[2].get("json"), True)
 

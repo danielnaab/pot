@@ -340,6 +340,7 @@ dependencies = [
 name = "pot-backend"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",

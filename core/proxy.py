@@ -7,12 +7,20 @@ as 127.0.0.1:3128), or tcp:ADDRESS:PORT (Seatbelt: 127.0.0.1, port 0 for a free 
 writes "LISTENING PORT" first, and the run's profile allows connecting to that port alone). It
 forwards CONNECT requests (HTTPS) and absolute-form HTTP requests to the HOST:PORT pairs given (the
 policy's network.allow, each host with its ports), and refuses the rest. A host may use fnmatch
-patterns ("*.example.com"). Writes one line per request: ALLOW or DENY, then host:port. With
+patterns ("*.example.com"); a name longer than 253 characters (no DNS name is) is a malformed request. Writes one
+line per request: ALLOW or DENY, then host:port. With
 --denials, it also appends each newly refused host:port to FILE, once, as the message the run reads
 (/run/pot/denials; an agent kit's hook passes new lines to the model). With --tmux,
 it shows each new one on the launching pane with `tmux display-message` (never a write to the run's
 terminal: that corrupts a full-screen program). It exits when
 the launcher, its parent, is gone.
+
+What a run can make it keep or write on the host is bounded (msb network review 1, finding 4): it remembers
+DENIED_MAX refused destinations, and past them writes one line to FILE and one pane message saying the rest are not
+listed; the pane shows at most NOTIFY_MAX messages in NOTIFY_WINDOW seconds, and what it drops is said in one message
+when the window ends; its log stops at LOG_MAX bytes with one line, LOGFULL (the after event then says the log was
+full, and counts nothing after it). An error at a request (one with no request line, say) or in the event loop is one
+line of that log, ERROR and its type, never a traceback (msb network review 2, finding 6).
 
 The host's loopback is never reached (v2.19.0): a name is resolved once, here, and refused when any address it
 has is loopback or unspecified (127/8, ::1, 0/8, ::, and their IPv4-mapped forms), so the host's own name,
@@ -32,6 +40,7 @@ import os
 import socket
 import re
 import sys
+import time
 import urllib.parse
 
 
@@ -43,7 +52,12 @@ while ARGS and ARGS[0] in ("--denials", "--context", "--tmux", "--pane", "--fix"
     ARGS = ARGS[2:]
 DENIALS, CONTEXT = OPT.get("denials"), OPT.get("context")
 LISTEN, RULES = sys.argv[1] if MAIN else None, [e.rpartition(":")[::2] for e in ARGS]
-DENIED = set()
+DENIED = set()          # the refused destinations remembered: at most DENIED_MAX
+DENIED_MAX = 256        # the same bound as the after event's readers' (bwrap.PROXY_LIST_MAX, pot_backend's)
+MORE = 0                # refused destinations past DENIED_MAX: not remembered, written or shown, one by one
+LOG, LOG_MAX = sys.stdout, 4 << 20      # the log (the launcher's proxy.log) and its bound, in bytes
+LOGGED, FULL = 0, False
+NOTIFY_MAX, NOTIFY_WINDOW = 3, 10.0     # pane messages: at most 3 in 10 seconds
 TOKEN = os.environ.pop("POT_PROXY_TOKEN", None) if MAIN else None
 ZERO = ipaddress.ip_network("0.0.0.0/8")
 
@@ -101,11 +115,72 @@ def authorized(headers):
     return False
 # a host name, an IPv4 literal, or an IPv6 literal in brackets: nothing else is looked up, or logged
 HOST = re.compile(r"[A-Za-z0-9_.-]+|\[?[0-9A-Fa-f:.]+\]?")
+HOST_MAX = 253
+
+
+def log(line):
+    """One line of the log, while it is under LOG_MAX bytes; the first that would pass it is LOGFULL instead, and
+    nothing follows (the after event says the log was full)."""
+    global LOGGED, FULL
+    if FULL:
+        return
+    n = len(line.encode()) + 1
+    if LOGGED + n > LOG_MAX - len("LOGFULL\n"):
+        FULL, line = True, "LOGFULL"
+    LOGGED += n
+    print(line, file=LOG, flush=True)
+
+
+class Notices:
+    """The pane's messages: at most MOST in any WINDOW seconds. The rest are counted, and said in one message when
+    the window ends (armed once, however many were dropped)."""
+    def __init__(self, show, most=NOTIFY_MAX, window=NOTIFY_WINDOW, clock=time.monotonic, later=None):
+        self.show, self.most, self.window, self.clock = show, most, window, clock
+        self.later = later or (lambda d, f: asyncio.get_running_loop().call_later(d, f))
+        self.sent, self.dropped, self.armed = [], 0, False
+
+    def __call__(self, text):
+        now = self.clock()
+        self.sent = [t for t in self.sent if now - t < self.window]
+        if len(self.sent) < self.most:
+            self.sent.append(now)
+            self.show(text)
+            return
+        self.dropped += 1
+        if not self.armed:
+            self.armed = True
+            self.later(self.window - (now - self.sent[0]), self.flush)
+
+    def flush(self):
+        self.armed = False
+        if self.dropped:
+            n, self.dropped = self.dropped, 0
+            self(f"pot ({CONTEXT}): the run tried {n} more refused destinations · the exit line lists them")
+
+
+def tmux_show(text):
+    import subprocess
+    subprocess.Popen([OPT["tmux"], "display-message", "-t", OPT["pane"], "-d", "5000", text.replace("#", "##")],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+NOTICES = Notices(tmux_show)
 
 
 def denied(what, loopback=None):
-    """The run's own record of a refusal: one line per new host:port, never the raw bytes."""
+    """The run's own record of a refusal: one line per new host:port, never the raw bytes; at most DENIED_MAX, then
+    one line that says the rest are not listed."""
+    global MORE
     if DENIALS is None or what in DENIED:
+        return
+    if len(DENIED) >= DENIED_MAX:
+        MORE += 1
+        if MORE == 1:
+            text = f"pot ({CONTEXT}): the run tried more than {DENIED_MAX} refused destinations: the rest are not listed here."
+            with open(DENIALS, "a") as f:
+                f.write(text + "\n")
+            if OPT.get("tmux") and OPT.get("pane"):
+                NOTICES(text)
         return
     DENIED.add(what)
     host = what.rpartition(":")[0] if what != "(malformed)" else what
@@ -122,11 +197,8 @@ def denied(what, loopback=None):
             f.write(f"pot ({CONTEXT}): the run tried {what} (not in this run).\n{once}"
                     f"  permanent: {alts[0]}\n" + "".join(f"             {a}\n" for a in alts[1:]))
     if OPT.get("tmux") and OPT.get("pane"):
-        import subprocess
         why = "the host's loopback" if loopback is not None else "not in this run"
-        subprocess.Popen([OPT["tmux"], "display-message", "-t", OPT["pane"], "-d", "5000",
-                          f"pot ({CONTEXT}): the run tried {what} ({why}) · pot why {host}".replace("#", "##")],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        NOTICES(f"pot ({CONTEXT}): the run tried {what} ({why}) · pot why {host}")
 
 
 def allowed(host, port):
@@ -150,16 +222,35 @@ async def refuse(w, status):
     w.close()
 
 
+def loop_error(loop, context):
+    """The event loop's errors (a callback's, a transport's): one line of the capped log, never a traceback."""
+    e = context.get("exception")
+    log(f"ERROR {type(e).__name__ if e else 'loop'}")
+
+
 async def handle(r, w):
+    """One request, with whatever it did not expect caught here, at its boundary: ERROR and its type in the log
+    (never the run's bytes), the connection closed."""
+    try:
+        await serve(r, w)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001 (the boundary)
+        log(f"ERROR {type(e).__name__}")
+    finally:
+        w.close()
+
+
+async def serve(r, w):
     try:
         head = (await r.readuntil(b"\r\n\r\n")).decode("latin-1")
     except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
         w.close()
         return
-    first, *headers = [h for h in head.split("\r\n") if h]
+    first, *headers = [h for h in head.split("\r\n") if h] or [""]
     if not authorized(headers):
         # not the run's (no token): nothing is looked up, nor written to the run's denials
-        print("NOTOKEN", flush=True)     # not a DENY: the after event counts only the run's own
+        log("NOTOKEN")      # not a DENY: the after event counts only the run's own
         w.write(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"pot\"\r\n"
                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
         await w.drain()
@@ -179,16 +270,16 @@ async def handle(r, w):
             path = (url.path or "/") + (f"?{url.query}" if url.query else "")
             kept = [h for h in headers if not h.lower().startswith(("proxy-", "connection:"))]
             forward = "\r\n".join([f"{method} {path} {version}", *kept, "Connection: close", "", ""])
-        if not HOST.fullmatch(host):
+        if not HOST.fullmatch(host) or len(host) > HOST_MAX:
             raise ValueError(host)
     except ValueError:
         # never the raw bytes: the launcher prints this log on the host's terminal
-        print("DENY (malformed)", flush=True)
+        log("DENY (malformed)")
         denied("(malformed)")
         await refuse(w, "400 Bad Request")
         return
     ok = allowed(host, port)
-    print(f"{'ALLOW' if ok else 'DENY'} {host}:{port}", flush=True)
+    log(f"{'ALLOW' if ok else 'DENY'} {host}:{port}")
     if not ok:
         denied(f"{host}:{port}")
         await refuse(w, "403 Forbidden (pot: not in this run)")
@@ -206,7 +297,7 @@ async def handle(r, w):
             raise OSError("no address connected")
     except Loopback as e:
         # its own log word: the exit line says what was refused and why, with no --net fix (none applies)
-        print(f"LOOPBACK {host}:{port} {e.address}", flush=True)
+        log(f"LOOPBACK {host}:{port} {e.address}")
         denied(f"{host}:{port}", loopback=e.address)
         await refuse(w, "403 Forbidden (pot: the host's loopback)")
         return
@@ -228,6 +319,7 @@ async def orphaned(parent):
 
 async def main():
     parent = os.getppid()
+    asyncio.get_running_loop().set_exception_handler(loop_error)
     if LISTEN.startswith("tcp:"):
         address, _, port = LISTEN[4:].rpartition(":")
         server = await asyncio.start_server(handle, address, int(port))

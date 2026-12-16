@@ -5,6 +5,163 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **The msb backend's network and relays.** A run under the msb backend now reaches the network through pot's proxy
+  on the host, as a bubblewrap run does: only the hosts it was granted, its denials on the exit line, in `pot runs`
+  and in the after event (from `RUNDIR/proxy.log`), the host's loopback refused, and `private-proxy` proved where the
+  root's network programs are there. The `status.relay`, `git.fetch` and `nix` bindings are carried out too. Each is
+  a vsock route (ports 3128-3131) from the VM to a host helper that `run` starts before the VM boots and stops before
+  the collect, in `RUNDIR/msb/vsock`: the proxy, the broker (`--max-fetches 8 --max-status 4`) and a nix relay that
+  starts at most 8 daemons at once. In the guest, root's socat relays listen at `127.0.0.1:3128` and
+  `/run/pot/*.sock`, and the run's command can't end them. A nix run's VM shares the host's whole store read-only.
+  With `git.fetch`, the seed keeps the clone's `remote.*.url` and `submodule.*.url` (without one, it holds no URL, as
+  before). mkRoot's msb config gains `proxy`, `broker`, `shim`, `socat`, `setpriv`, `netClosure` and `shimClosure`.
+  The helpers run in a holder of their own: a user and PID namespace that keeps the host's network and filesystem,
+  recorded in `msb/helpers-holder` before any helper starts and ended with `run` (`--die-with-parent`). Ending its
+  PID 1 ends every helper and whatever they started, a broker's ssh or a relay's daemons, in whatever session,
+  orphans included, and its exit, awaited on a pidfd, confirms them all gone without a look at `/proc`. Until then
+  `after` stays pending (75) and recovers nothing, and `cleanup` exits 1 keeping the folder; a recorded holder whose
+  pid exited, runs in another namespace or is another user's is confirmed gone (msb network review 1, finding 3;
+  review 2, findings 2 to 5). Its record is written whole (a `.new` file, synced and renamed), and an empty one an
+  interrupted write could leave is no holder, removed (review 3, finding 4). The helpers' holder ends before the
+  caller's pane is cleared, and that clear is killed after 2 s and never waited for (a thread reaps it), so a workmux
+  that stalls, even in uninterruptible I/O, never keeps `run` holding the lock or `after` at 75 (review 3, finding 7;
+  review 4, finding 6). A recorded pid whose `/proc` entry is missing is gone only once its pidfd reports the exit: a
+  `/proc` that hides a live process keeps the holder (review 4, finding 5). Credentials, MCP, secret variables and siblings
+  are still refused, and the guest has no `/run/pot/denials` yet.
+  [The network and the relays](docs/reference/msb.md#the-network-and-the-relays).
+- **The broker's opt-in limits:** `broker.py --max-fetches N` and `--max-status N` answer a request read and allowed
+  while N of its kind run `ERR busy: N fetches at once` (`… status updates at once`) and close it, before ssh or
+  workmux starts. pot-msb will pass them; bubblewrap and the container don't, and are unchanged.
+
+### Fixed
+
+- **A nix under a folder with spaces runs as its relay.** The relay script (`nix-relay`, bubblewrap's and the
+  shared one the container and msb write) put the nix path into shell source unquoted, so a nix the gate passed
+  failed when the relay started; it is now one quoted word.
+- **The nix binding needs a sandboxed daemon** (every Linux backend: bubblewrap, the container and msb, whose relays
+  all hand the run's builds to the host's nix daemon). `--force-untrusted` governs the daemon protocol, not the
+  build: a daemon with `sandbox` off or `relaxed`, or `sandbox-fallback = true`, let a build the run asked for read
+  host files the build user can. pot now reads `sandbox` and `sandbox-fallback` once per start, as the daemon reads
+  them and as the caller's nix configuration sets them, and refuses the run before any backend's `prepare` unless
+  both say `true` and `false`; a setting it can't read refuses too. `pot explain` and `pot why nix` say why (msb
+  network review 3, finding 3). A sandbox that binds host paths into the build refuses too: `sandbox-paths` (with
+  `extra-sandbox-paths`) holding anything but store paths (nix's default `/bin/sh` passes), or any `pre-build-hook`,
+  which can bind more per build (review 4, finding 2). The gate reads nix's configuration files, not the running
+  daemon; the refusal and the reference say to restart the daemon after changing `nix.conf`. A store-shaped
+  `sandbox-paths` source is judged where nix's bind lands, not by its spelling: nix follows links in its parent
+  folders, so `/nix/store/HASH-a/link/passwd` with `link` pointing at `/etc` bound the host's file; pot resolves the
+  parents as the kernel does and refuses a source that leads out of the store (`…, which leads to /etc/passwd`) or
+  that it can't follow (missing, unreadable, a loop) (review 5, finding 1). A non-empty `allowed-impure-host-deps`
+  refuses too, whatever the root's trust: nix binds a build's own `__impureHostDeps` under its prefixes, on Linux
+  too, so the run's builds would choose host paths (`… lets a build bind host paths into its sandbox:
+  allowed-impure-host-deps = /usr/lib`).
+  [The nix capability](docs/reference/pot.md#capabilities).
+- **The nix relay needs the root to trust the host's daemon: `trustDaemon = true` on the nix binding** (every
+  backend, macOS's too; review 5, finding 2). A sandbox keeps a build from the host's files, not from the daemon's
+  authority: a run's builds run with the daemon's environment and settings. A fixed-output build can read the
+  daemon's own environment values it names in `impureEnvVars` (a proxy with credentials, say) and `impure-env`'s;
+  remote `builders` build it elsewhere; a `post-build-hook` runs as root on its outputs and a `diff-hook` outside the
+  sandbox. pot can't read the daemon's environment, so a nix binding without `trustDaemon = true` is refused before
+  any backend's `prepare`: `the nix binding is refused (bindings.nix."*" does not mark the host's nix daemon trusted
+  (trustDaemon = true)): the run's builds run with that daemon's authority and environment: …`. With it, those four
+  settings are the daemon's to set; the sandbox's checks hold either way. pot's default root and `pot init`'s root
+  leave it out, and `pot doctor` marks a nix binding without it. The opt-in is checked whether or not nix is on the
+  `PATH`, and the nix the gate reads is the one the relay runs: found once per start, so a profile switch between
+  the gate and the launch can't start a relay that was never gated (review 6). **Upgrading:** a root whose runs use nix adds
+  `trustDaemon = true` to its nix binding, for a daemon it trusts with that.
+  [The nix capability](docs/reference/pot.md#capabilities).
+- **git.fetch allows what host ssh reaches, with its own binding's key and only that** (every backend: bubblewrap,
+  the container and msb, which start the same broker). The broker matched a fetch by its folded identity key, which
+  drops the ssh user and folds a path's case and `.git`, then ran ssh with the user and path the run gave: a grant for
+  `alice@host:/srv/x` let the run fetch `bob@host:/srv/x` with your credentials. And ssh's own config still chose:
+  `-i KEY -o IdentitiesOnly=yes` still offered the config's `IdentityFile`s, a shared connection (`ControlMaster`)
+  could carry another key's session, and a port the run left out was taken as 22 where ssh took the config's. Now the
+  broker asks host ssh what it would reach, `ssh -F ~/.ssh/config -G` (your config given explicitly, `/dev/null`
+  without one; `/etc/ssh/ssh_config` is no longer read), and the user, port and host name it resolves are what a
+  remote must allow: the user the remote names (a remote with none allows the user ssh resolves for its host alone,
+  or `git` on github.com, gitlab.com, codeberg.org and bitbucket.org), the port it names (none: the one ssh resolves
+  for its host alone), the host as the run wrote it (a glob must match the host name it leads to as well, so an
+  alias never leads a glob elsewhere), and the path git sends exactly but for a trailing `/` (scp paths stay
+  relative, no `.` or `..` part); only on those four forges are a leading `/`, `.git` and case ignored. Then ssh runs
+  with a config of the fetch's own (`-F`, private, removed with the fetch, and read back by `ssh -G` first): what -G
+  resolved, with the binding's key file as its one identity (`key.agent`: the config's identities), `BatchMode`, no
+  connection sharing, no forwarding, terminal, remote or local command, and a `ProxyJump` as the `ProxyCommand` ssh
+  would make of it. A key file is also the one method: `PreferredAuthentications publickey`, with GSSAPI, password,
+  keyboard-interactive and host-based login off and no `KRB5CCNAME` for its ssh, so host Kerberos never stands in for
+  the key; with `key.agent`, GSSAPI login stays as your config has it, and nothing is delegated on either
+  (`GSSAPIDelegateCredentials no`, `ForwardAgent no`). Only the options `-G` prints faithfully are carried (a listed
+  set, each read back as resolved); a known hosts path with a space, which `-G` prints unquoted, refuses the fetch
+  (`… your ssh config's userknownhostsfile can't be carried …`) rather than becoming two paths, and each value is
+  judged as `-G` printed it: one with a space at its start or end (a known hosts file `"kh "` was carried as `kh`,
+  and read back as passing) refuses the fetch, as does a key file so named, and the read back wants the key file
+  itself. A `ProxyJump`'s hosts, each one, the hops before the last and a jump host's own `ProxyJump` included, are
+  reached through a config of the jump's own, your config after pins that forward and delegate nothing
+  (`GSSAPIDelegateCredentials no`, `ForwardAgent no`) and allow no prompt, each hop read back by `-G`: a jump host
+  your config gave Kerberos delegation no longer gets your credentials. Each `-G` is given the fetch's own command,
+  as git gives it. The launchers passed every git.fetch binding's remotes and key files as one list, and the broker
+  used the last key for all: now each binding is a group (`--binding --remote … [--key-file F]`), a fetch runs with
+  the key of the binding that allows it, and one that bindings with different keys allow is refused (`… matches N
+  git.fetch bindings with different keys …`). A remote of `*` (a git.fetch request that names no remote) still allows
+  any remote, and `host:path` is still the userless scp form. A remote that relied on a userless pattern for `git@`
+  URLs off those forges, on case or `.git` folding there, or on `:22` for a host your config moves, is now refused:
+  write the remote as ssh reaches it. `pot why` decides git URLs with the broker's own code, conflicting keys
+  included (`… matches N git.fetch bindings with different keys, so a fetch from it is refused …`), and says when it
+  can't tell (`KEY: can't tell: ssh -G exited 255 …`, no ssh here) or the config can't be carried or read back
+  pinned (it writes and reads back the broker's own files the same way), never reached.
+  [git.fetch](docs/reference/pot.md#capabilities).
+- **The broker's workers end with their request and with the broker** (every backend). Host ssh (a fetch) and host
+  workmux (a status update) each run in a process group of their own; when the request ends, the run's end of it is
+  gone mid-fetch or mid-handshake, or anything fails, the broker kills the group and reaps the worker before its place
+  is free, so `--max-fetches` and `--max-status` bound live processes. On SIGTERM, or when its parent is gone, the
+  broker kills and reaps every worker first, and on Linux a worker dies with the broker even when the broker is killed
+  (`PR_SET_PDEATHSIG`). A guest's EOF while ssh is still sending still ends nothing early. A worker's whole group is
+  killed even once the worker has exited (it is reaped only after, so its group's id can't be reused meanwhile), so
+  an ssh `ProxyCommand` left in it goes too; ssh still alive 3 seconds after its output ended is stopped. The broker
+  sets `SIGCHLD` to its default before its first worker, so an inherited ignored `SIGCHLD` no longer has the kernel
+  reap ssh unseen and strand its place; a worker reaped by another all the same is never signalled again.
+- **The proxy and the broker log an error as one line** (every backend). A request with no request line (the proxy),
+  a malformed status request (the broker) or an error in the event loop wrote a traceback past the 4 MiB log caps;
+  now each is caught where its request starts (or by the loop's handler) and logged as one capped line, its type
+  only (`ERROR TYPE` in `proxy.log`, `KIND: error: TYPE` in `bindings.log`).
+- **A run that refuses without end no longer grows the host's memory, disk or processes.** The proxy remembers 256
+  refused destinations (then one line in the denials file says the rest are not listed), shows at most 3 pane
+  messages in 10 seconds (the rest in one message when they end), treats a host name over 253 characters as
+  malformed, and stops its log at 4 MiB (`LOGFULL`). The broker writes each refusal to the denials once, at most 256,
+  and stops its log at 4 MiB. Every `after` (bubblewrap's, the container's, msb's) reads the first 8 MiB of
+  `proxy.log` and lists 256 destinations of each kind, counting the rest in the denial `(more)`; a full log adds
+  `(log full)`. The exit line says both.
+  [Bounds](docs/reference/container.md#the-network).
+- **A clone's `submodule.*.url` carries no credential.** `git submodule init` copied each `.gitmodules` URL into the
+  clone's `.git/config` as it was, a userinfo, query or fragment included; pot now strips them as it strips the
+  origin's, for every backend. With `git.fetch`, the msb seed also drops a kept URL that still carries one. The
+  tracked `.gitmodules` itself is the run's content and is not changed.
+  [The clone round trip](docs/reference/msb.md#the-clone-round-trip).
+- **The msb backend's holder is no longer kept for ever by other users' processes.** `cleanup` read every
+  process's `/proc` status to tell what runs in the run's PID namespace, so on a host mounting `/proc` with
+  `hidepid=1` another user's unreadable status kept the holder until its sleep ended. Another user's process is now
+  told by its `/proc/PID` owner (and a signal 0, which sends nothing) before anything of it is read; a recorded holder
+  whose pid another user's process took is confirmed gone. A signal 0 refused where SELinux or AppArmor may have
+  refused it is another user's only when the process's status says so, or `/proc` itself hid that status (`EPERM`
+  under `hidepid`, not a policy's `EACCES`) and its `/proc/PID` names a uid neither yours nor root's; a root-owned one
+  only when its pidfd puts it in your own PID namespace. Else what runs in the namespace can't be told, and the
+  holder stays (msb network review 3; review 4, finding 5).
+  [Cleanup](docs/reference/msb.md#cleanup).
+- **The msb backend never ends a namespace that only looks like a run's holder.** `msb/holder` named the holder by
+  its PID 1's pid and its namespace's inode, both of which Linux reuses: after a reboot, or once pids wrapped, a new
+  namespace of yours could match a record a killed run left, and `cleanup` or `after` joined it or killed its init.
+  The record now also holds the boot id and PID 1's start time, and a holder of another boot, or whose PID 1 started
+  at another time, is gone, with no signal. A v0.12.0 record (without them) still reads, but its time is no evidence
+  (setting the wall clock moves the boot time it was checked against): its holder is the live process at its pid only
+  when that process's command line is a holder's naming the run's VM and its namespaces are the recorded ones; else
+  `after` stays pending and `cleanup` keeps it, saying how to remove the record by hand (review 4, finding 1). An
+  older pot reads a new record as no holder's
+  and keeps it, signalling nothing (msb network review 3, finding 2).
+  [Confinement](docs/reference/msb.md#confinement).
+
 ## v0.12.0 - 2026-12-15
 
 ### Added

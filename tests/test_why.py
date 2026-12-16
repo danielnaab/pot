@@ -23,9 +23,24 @@ class Reach(unittest.TestCase):
             ("http://github.com/o/r", ("network", "github.com:80", False)),
             ("ssh://forgejo@platform-vm:2222/daniel/graft.git", ("git.fetch", "platform-vm:2222/daniel/graft", True)),
             ("git@github.com:o/r.git", ("git.fetch", "github.com/o/r", False)),
+            # as the broker allows it: the user and the port are the binding's (msb network review 1, finding 1)
+            ("ssh://bob@platform-vm:2222/daniel/graft.git", ("git.fetch", "platform-vm:2222/daniel/graft", False)),
+            ("ssh://platform-vm:2222/daniel/graft.git", ("git.fetch", "platform-vm:2222/daniel/graft", False)),
+            ("forgejo@platform-vm:daniel/graft.git", ("git.fetch", "platform-vm/daniel/graft", False)),
             ("file:///", ("file", "/", None)),     # a path: why_json answers it from the policy
         ]:
             self.assertEqual(pot.reach_of(POLICY, t), want, t)
+
+    def test_any_remote_and_conflicting_keys(self):
+        # the policy's `*` (a git.fetch request with no remote) is any remote; bindings with different keys that both
+        # allow a fetch refuse it, in pot why as in the broker (msb network review 2, findings 7 and 8)
+        pol = dict(POLICY, bindings=[{"capability": "git.fetch", "remotes": ["*"], "key": {"agent": True}},
+                                     {"capability": "git.fetch", "remotes": ["ssh://git@a.example/t/*"], "key": {"file": "/k"}}])
+        self.assertEqual(pot.reach_of(pol, "ssh://git@b.example/x"), ("git.fetch", "b.example/x", True))
+        self.assertEqual(pot.reach_of(pol, "ssh://git@a.example/t/x"), ("git.fetch", "a.example/t/x", False))
+        self.assertEqual(pot.answer_why(pol, "ssh://git@a.example/t/x", "/home/u", {}),
+                         "pot (work): a.example/t/x matches 2 git.fetch bindings with different keys, so a fetch from "
+                         "it is refused (its account would be a guess): narrow their remotes")
 
     def test_not_a_target(self):
         for t in ("bash", "HOME", "./x"):

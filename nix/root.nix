@@ -242,23 +242,36 @@ let
     '';
     compressor = "none";
   };
-  msbConfig = pkgs.writeText "pot-msb.json" (builtins.toJSON {
-    inherit (linuxConfig) python sh shell env cacert terminfo tzdir baseClosure git;
-    msb = "${msbPkg}/bin/msb";
-    msbVersion = msbPkg.version;
-    msbClosure = closureOf "pot-msb-closure" [ msbPkg ];
-    inherit (msbPkg) guestKernel;
-    bwrap = "${pkgs.bubblewrap}/bin/bwrap";
-    image = "${msbImage}";
-    imageRef = "localhost/pot-msb-${name}:${msbImage.imageTag}";
-    # git runs on the host (staging) and in the guest (the seed's check, collect); tar on both; mount in the guest
-    tar = "${pkgs.gnutar}/bin/tar";
-    mount = "${pkgs.util-linux}/bin/mount";
-    guestClosure = closureOf "pot-msb-guest-closure" [ pkgs.gitMinimal pkgs.gnutar pkgs.util-linux ];
-    pins = "${potSrc}/pins.py";
-    msblook = "${potSrc}/msblook.py";
-    inherit (msb') cpus memory disk maxDuration bundleMax;
-  });
+  # with the network and the relays (bwrap's names, as the container's): pot's proxy and broker run on the host, the
+  # shims (python, shim.py: shimClosure) and socat (netClosure) in the guest; socat by its real file, as the
+  # container's; setpriv for the host's nix relay (util-linux's bin/, where setsid is too)
+  msbConfig = pkgs.runCommand "pot-msb.json" {
+    nativeBuildInputs = [ python ];
+    config = builtins.toJSON {
+      inherit (linuxConfig) python sh shell env cacert terminfo tzdir baseClosure git proxy broker shim socat netClosure;
+      msb = "${msbPkg}/bin/msb";
+      msbVersion = msbPkg.version;
+      msbClosure = closureOf "pot-msb-closure" [ msbPkg ];
+      inherit (msbPkg) guestKernel;
+      bwrap = "${pkgs.bubblewrap}/bin/bwrap";
+      image = "${msbImage}";
+      imageRef = "localhost/pot-msb-${name}:${msbImage.imageTag}";
+      # git runs on the host (staging) and in the guest (the seed's check, collect); tar on both; mount in the guest
+      tar = "${pkgs.gnutar}/bin/tar";
+      mount = "${pkgs.util-linux}/bin/mount";
+      guestClosure = closureOf "pot-msb-guest-closure" [ pkgs.gitMinimal pkgs.gnutar pkgs.util-linux ];
+      pins = "${potSrc}/pins.py";
+      msblook = "${potSrc}/msblook.py";
+      shimClosure = closureOf "pot-shim-closure" [ python potSrc ];
+      setpriv = "${pkgs.util-linux}/bin/setpriv";
+      inherit (msb') cpus memory disk maxDuration bundleMax;
+    };
+    passAsFile = [ "config" ];
+  } ''
+    python3 -I -c 'import json, os, sys
+    c = json.load(open(sys.argv[1])); c["socat"] = os.path.realpath(c["socat"])
+    json.dump(c, open(sys.argv[2], "w"), indent=1, sort_keys=True)' "$configPath" $out
+  '';
   msbBackend = pkgs.writeShellScriptBin "pot-backend-msb" ''exec ${msbFor pkgs}/bin/pot-msb --config ${msbConfig} "$@"'';
   offered = if darwin then [ "seatbelt" ] else [ "bubblewrap" ] ++ lib.optional (container != null) "container"
     ++ lib.optional (msb != null) "msb";

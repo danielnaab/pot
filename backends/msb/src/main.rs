@@ -14,6 +14,7 @@ mod holder;
 mod lifecycle;
 mod plan;
 mod probe;
+mod vsock;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -25,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use pot_backend::files::{dir_new, is_own_file, is_real_dir, read_own, remove_tree, write_new};
+use pot_backend::files::{dir_new, is_own_file, is_real_dir, read_own, remove_tree, write_new, write_whole};
 use pot_backend::launch::{Kind, Launch, WsPins};
 use pot_backend::policy::{self, Policy, Refusal};
 use pot_backend::visible;
@@ -142,6 +143,10 @@ impl Files {
     fn at(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+    /// The host helpers' folder, `RUNDIR/msb/vsock`.
+    fn vsock(&self) -> PathBuf {
+        self.rundir.join(vsock::FOLDER)
+    }
     fn look(&self, name: &str) -> PathBuf {
         self.dir.join("look").join(name)
     }
@@ -165,20 +170,31 @@ impl Files {
         serde_json::from_slice(&read_own(&self.look("collect.json")).ok()?).ok()
     }
     /// The run's holder, as `msb/holder` records it.
-    /// `msb/holder`, strictly: none recorded (`Ok(None)`), or a record that can't be read or is not one pot-msb wrote
-    /// (`Err`: a holder may be running, and nothing may replace it).
+    /// `msb/holder`, strictly: none recorded (`Ok(None)`: an empty record, which an earlier pot killed while writing it
+    /// left, is none, for no msb process joins a holder before its record is whole), or a record that can't be read
+    /// or is not one pot-msb wrote (`Err`: a holder may be running, and nothing may replace it). A v0.12.0 record's
+    /// holder is told by the run's VM name, `msb/name` (msb network review 4, finding 1).
     fn holder_record(&self) -> Result<Option<holder::Holder>, String> {
         let path = self.at("holder");
-        match read_own(&path) {
-            Ok(b) => String::from_utf8(b)
-                .ok()
-                .and_then(|t| holder::Holder::parse(&t))
-                .map(Some)
-                .ok_or_else(|| format!("{} is not a holder's record", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
+        match holder::read_record(&path)? {
+            holder::Record::None | holder::Record::Empty => Ok(None),
+            holder::Record::Holder(h) => Ok(Some(match self.name() {
+                Some(n) => h.of_vm(&n),
+                None => h,
+            })),
+            holder::Record::Other => Err(format!("{} is not a holder's record", path.display())),
         }
     }
+}
+
+/// The host helpers' folder (`RUNDIR/msb/vsock`) made, 0700: it must not be there (a link included).
+fn vsock_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(pot_backend::files::at(path))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(pot_backend::files::at(path))
 }
 
 /// The run's lock (`msb/run.lock`, flock): `run` holds it for its whole life, `after` and `cleanup` wait for it.
@@ -287,7 +303,7 @@ fn paths(cfg: &Config) -> Result<plan::Paths, String> {
     })
 }
 
-fn make_plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refusal> {
+fn make_plan(cfg: &Config, rundir: &Path, print: bool) -> Result<(Policy, Launch, Plan), Refusal> {
     let (p, l) = load(rundir)?;
     let refuse = |m: String| Refusal::new(&p.context, m);
     let paths = paths(cfg).map_err(refuse)?;
@@ -308,6 +324,8 @@ fn make_plan(cfg: &Config, rundir: &Path) -> Result<(Policy, Launch, Plan), Refu
         guest_closure: &guest,
         rundir: &abs.to_string_lossy(),
         limits,
+        // --print reads the config and its closure files only
+        net: &probe::net_tools(cfg, !print),
     })
     .map_err(|gaps| {
         refuse(format!(
@@ -437,10 +455,12 @@ fn create_args(plan: &Plan, name: &str, image_ref: &str) -> Vec<String> {
         &format!("{}s", l.max_duration + config::BACKSTOP_SECS),
         "-v",
         &format!("{}:/nix/store:ro", confine::STORE),
-        image_ref,
     ]
     .map(String::from)
-    .to_vec()
+    .into_iter()
+    .chain(vsock::create_args(&plan.routes))
+    .chain([image_ref.to_string()])
+    .collect()
 }
 
 fn random4() -> Result<[u8; 4], String> {
@@ -454,7 +474,7 @@ fn random4() -> Result<[u8; 4], String> {
 
 #[allow(clippy::too_many_lines)] // what prepare checks and places, in order
 fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
-    let (p, l, mut plan) = make_plan(cfg, rundir)?;
+    let (p, l, mut plan) = make_plan(cfg, rundir, print)?;
     let refuse = |m: String| Refusal::new(&p.context, m);
     let image_ref = cfg
         .image_ref
@@ -518,6 +538,12 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
             let _ = fs::remove_file(f.at(stale));
         }
         remove_tree(&f.dir.join("look"))?;
+        // the host helpers' folder, which the VM's routes name: made afresh and empty (whatever was there removed,
+        // a link never followed), 0700; none without a route
+        remove_tree(&f.vsock())?;
+        if !plan.routes.is_empty() {
+            vsock_dir(&f.vsock())?;
+        }
         let name = lifecycle::vm_name(&plan.run, random4().map_err(std::io::Error::other)?);
         write_new(&f.at("name"), format!("{name}\n").as_bytes(), 0o600)?;
         let mut argv = Vec::new();
@@ -598,17 +624,54 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
             "--userns HOLDER_USERNS --userns2 SLEEP_USERNS --pidns HOLDER_PIDNS"
         )
     );
+    let store = if plan.whole_store {
+        format!(
+            "--ro-bind /nix/store {} (the whole store: the nix binding)",
+            confine::STORE
+        )
+    } else {
+        format!(
+            "--perms 0755 --dir {} and --ro-bind P {}/NAME for each of {} store paths (the guest's /nix/store)",
+            confine::STORE,
+            confine::STORE,
+            plan.store.len()
+        )
+    };
+    let vsock_bind = if plan.routes.is_empty() {
+        String::new()
+    } else {
+        format!(", --ro-bind $RUNDIR/{} {}", vsock::FOLDER, confine::VSOCK)
+    };
     let _ = writeln!(
         out,
         "# and --ro-bind P P for each of {} store paths (msb's closure); load adds --ro-bind IMAGE {}; create and \
-         start add --perms 0755 --dir {} and --ro-bind P {}/NAME for each of {} store paths (the guest's /nix/store) \
-         and no --die-with-parent; exec adds --new-session unless it runs with -t",
+         start add {store}{vsock_bind} and no --die-with-parent; exec adds --new-session unless it runs with -t",
         c.closure.len(),
         confine::IMAGE,
-        confine::STORE,
-        confine::STORE,
-        plan.store.len()
     );
+    // the host helpers, started before the VM boots, each in RUNDIR/msb/vsock
+    let h = &plan.helpers;
+    for (what, argv) in [
+        ("the proxy", &h.proxy),
+        ("the broker", &h.broker),
+        ("the nix relay", &h.nix_relay),
+    ] {
+        if let Some(a) = argv {
+            let _ = writeln!(
+                out,
+                "# {what}, on the host in $RUNDIR/{}: {}",
+                vsock::FOLDER,
+                words(a)
+            );
+        }
+    }
+    if let Some(script) = &h.nix_script {
+        let line = script.lines().find(|l| l.starts_with("exec ")).unwrap_or(script);
+        let _ = writeln!(out, "# its ./nix-relay, written there first (0500): {line}");
+    }
+    if let Some(a) = &h.clear {
+        let _ = writeln!(out, "# when the command ends, the pane is cleared: {}", words(a));
+    }
     let image = cfg.image.clone().unwrap_or_default();
     let _ = writeln!(
         out,
@@ -675,9 +738,14 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     );
     let _ = writeln!(
         out,
-        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system --anchored --no-wildcards --exclude=./.git/config --exclude=./.git/modules/NAME/config… -cf - .; then the git configs with no URL (remote.*.url, pushurl, submodule.*.url, url.*.insteadOf) | msb exec --stream -u {ug} NAME -- {} -C {} --ignore-zeros -xf -",
+        "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system --anchored --no-wildcards --exclude=./.git/config --exclude=./.git/modules/NAME/config… -cf - .; then the git configs {} | msb exec --stream -u {ug} NAME -- {} -C {} --ignore-zeros -xf -",
         quote(&paths.tar),
         quote(&plan.clone),
+        if plan.keep_urls {
+            "with no pushurl or url.*.insteadOf (git.fetch: the clone's remote.*.url and submodule.*.url stay)"
+        } else {
+            "with no URL (remote.*.url, pushurl, submodule.*.url, url.*.insteadOf)"
+        },
         quote(&paths.tar),
         quote(&plan.workspace)
     );
@@ -702,6 +770,13 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         ),
         plan.pins.len()
     );
+    if !plan.relay_args.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}   # the guest's relays, as root, before the command",
+            exec("0:0", "RELAYS", &plan.relay_args)
+        );
+    }
     let _ = writeln!(
         out,
         "{} < (the run's variables, NUL-separated: {})",
@@ -1178,9 +1253,9 @@ fn vm_for(cfg: &Config, f: &Files, plan: Plan, fresh: bool) -> Result<Vm, String
             None => return Err("the backend's --config names no baseClosure".into()),
         };
         let argv = confine.holder_argv(&name, &base, &sleep_of(cfg), holder_secs(&plan));
-        let (h, mut child) = holder::start(&argv)?;
+        let (h, mut child) = holder::start(&argv, holder::Nest::Vm)?;
         let placed = remove_tree(&record)
-            .and_then(|()| write_new(&record, h.line().as_bytes(), 0o600))
+            .and_then(|()| write_whole(&record, h.line().as_bytes(), 0o600))
             .map_err(|e| format!("{}: {e}", record.display()));
         match placed.and_then(|()| holder::join(&h)) {
             Ok(j) => (h, j, Some(child)),
@@ -1216,6 +1291,12 @@ struct Reached {
     created: bool,
     started: bool,
     stopped: Option<&'static str>,
+}
+
+/// The host helpers' folder as `create` and `start` bind it ([`Shape::Boot`]'s vsock): `RUNDIR/msb/vsock`, with any
+/// route.
+fn vsock_of(f: &Files, p: &Plan) -> Option<String> {
+    (!p.routes.is_empty()).then(|| f.vsock().to_string_lossy().into_owned())
 }
 
 /// Boot the VM and make it the run's: steps 1-7 of design §2. Every early return is a refusal; the teardown stops and
@@ -1264,8 +1345,14 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     }
     f.mark("created")?;
     reached.created = true;
-    vm.msb(&Shape::Boot(p.store.clone()), &argv)
-        .map_err(|e| format!("msb create: {e}"))?;
+    vm.msb(
+        &Shape::Boot {
+            store: p.store_shape(),
+            vsock: vsock_of(f, p),
+        },
+        &argv,
+    )
+    .map_err(|e| format!("msb create: {e}"))?;
     // the guest's own kernel, before anything of the run's enters it
     let mut setup = vec![
         p.tools_path.clone(),
@@ -1315,7 +1402,8 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         Input::Bytes(guest::policy_records(&policy, explain.as_deref(), why.as_deref())),
     )?;
     // the seed: pot's clone, as tar, into the guest at the workspace's path, the user's; its git configs with no URL
-    // (round 2, finding 6: a remote's URL can carry a credential, and the guest is offline)
+    // (round 2, finding 6: a remote's URL can carry a credential), but with git.fetch the clone's remote and submodule
+    // URLs, which pot's clone holds credential-free (lead decision 1)
     let tar = paths.tar.clone();
     let configs = private_dir("seed")?;
     let made = seed_configs(&paths.git, p, &configs);
@@ -1404,6 +1492,28 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         ],
         Input::Bytes(guest::pin_records(&p.pins)),
     )?;
+    // the guest's relays, as root, before anything of the user's runs: each route's guest end listening
+    if !p.relay_args.is_empty() {
+        let mut out = Vec::new();
+        match vm.script(
+            "0:0",
+            guest::RELAYS,
+            &p.relay_args,
+            Input::Null,
+            Sink::Memory(&mut out),
+            SMALL,
+            MSB_WAIT,
+        ) {
+            Outcome::Done { code: 0, .. } => {}
+            Outcome::Done { code: 2, .. } => return Err("the guest's relays did not start".into()),
+            o => {
+                return Err(format!(
+                    "starting the guest's relays in the VM failed: {}",
+                    o.why()
+                ));
+            }
+        }
+    }
     let recs = guest::env_records(&p.records(|n| std::env::var_os(n)));
     vm.must(
         false,
@@ -1418,7 +1528,9 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
 /// The clone's git configs as the seed carries them (the top's `.git/config` and each scion's
 /// `.git/modules/NAME/config`), copied into DIR at the same paths with every URL removed: `remote.*.url` and
 /// `pushurl`, `submodule.*.url` and `url.*.insteadOf` (a remote's or a mirror's URL can hold a credential or a signed
-/// query, and the guest is offline). A submodule whose URL went stays active (`submodule.NAME.active`), as its URL
+/// query, and the guest is offline); with a git.fetch binding the clone's `remote.*.url` and `submodule.*.url` stay
+/// (`Plan::seed_url_keys`), unless one still carries a credential ([`url_carries_credential`]: then it goes too). A
+/// submodule whose URL went stays active (`submodule.NAME.active`), as its URL
 /// made it. Host git, on pot's own copies only, reading no config but the file; no value is ever an argument.
 /// The paths written, relative (`./.git/config`, …).
 /// A config that is not there is not carried; any other read error (an unreadable file, one that is not a regular
@@ -1451,7 +1563,7 @@ fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> 
                 .output()
                 .map_err(|e| format!("can't run {git}: {e}"))
         };
-        let names = cfg(&["-z", "--name-only", "--get-regexp", lifecycle::URL_KEYS])?;
+        let names = cfg(&["-z", "--name-only", "--get-regexp", p.seed_url_keys()])?;
         // 1: none matched
         if !names.status.success() && names.status.code() != Some(1) {
             return Err(format!(
@@ -1464,8 +1576,25 @@ fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> 
                 )
             ));
         }
-        let names = String::from_utf8_lossy(&names.stdout).into_owned();
-        for name in names.split('\0').filter(|n| !n.is_empty()) {
+        let mut names: Vec<String> = String::from_utf8_lossy(&names.stdout)
+            .split('\0')
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .collect();
+        if p.keep_urls {
+            // the kept URLs too, when one still carries a credential (msb network review 1, finding 5): pot's clone
+            // strips them, so only an older clone's would; the values come on git's stdout, never as an argument
+            let kept = cfg(&["-z", "--get-regexp", KEPT_URL_KEYS])?;
+            names.extend(
+                String::from_utf8_lossy(&kept.stdout)
+                    .split('\0')
+                    .filter_map(|kv| kv.split_once('\n'))
+                    .filter(|(_, v)| url_carries_credential(v))
+                    .map(|(k, _)| k.to_string()),
+            );
+            names.dedup();
+        }
+        for name in names.iter().map(String::as_str) {
             let o = cfg(&["--unset-all", name])?;
             if !o.status.success() {
                 return Err(format!("the seed's {rel}: git config --unset-all failed"));
@@ -1480,6 +1609,28 @@ fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> 
         made.push(rel);
     }
     Ok(made)
+}
+
+/// The URL keys the seed keeps with a git.fetch binding ([`plan::FETCH_URL_KEYS`] removes the others).
+const KEPT_URL_KEYS: &str = r"^(remote\..*\.url|submodule\..*\.url)$";
+
+/// Whether core/clones.py's `without_credentials` would change URL: in a URL with a scheme, a userinfo (an ssh user
+/// name alone is kept), a query or a fragment. A URL with no scheme (scp-like, a path) is never changed.
+fn url_carries_credential(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let auth = rest.split('/').next().unwrap_or("");
+    if let Some((user, _)) = auth.rsplit_once('@') {
+        let ssh = matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "ssh" | "git+ssh" | "ssh+git"
+        );
+        if !ssh || user.contains([':', '?', '#']) {
+            return true;
+        }
+    }
+    rest.contains(['?', '#'])
 }
 
 /// The git configs the seed carries only as copies with no URL: the top's and each scion's, relative to the clone.
@@ -1577,6 +1728,166 @@ fn command(cfg: &Config, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> R
     Ok(exit_code(status))
 }
 
+/// The host helpers `run` starts before the VM boots (design §5), each in `RUNDIR/msb/vsock`, all in the helpers'
+/// holder (msb network review 2: [`holder::Helpers`], recorded in `msb/helpers-holder` before any starts): pot's
+/// proxy, its broker, the nix relay. Dropped after the command and its user's processes ended (and on every early
+/// return), it ends the holder, and with it every helper and whatever they started, wherever it moved (the kernel ends
+/// a PID namespace's processes with its PID 1), then clears the caller's pane (status.relay, once the command
+/// started; [`clear_pane`], 2 s at most); once the holder's end is confirmed, its record goes and their sockets and the nix relay's script are removed,
+/// never through a link. Not confirmed: all are kept, and said, for `after` and `cleanup`. A `run` killed with
+/// SIGKILL takes the holder with it (`--die-with-parent`); `after` and `cleanup` confirm it from the record.
+struct HostHelpers {
+    /// bubblewrap's host process of each helper (its parent; the helper is in the holder).
+    procs: Vec<std::process::Child>,
+    files: Vec<PathBuf>,
+    /// workmux's `set-window-status clear` and the pane, set once the command started.
+    clear: Option<Vec<String>>,
+    /// The helpers' holder, once recorded; None: nothing was started.
+    holder: Option<holder::Helpers>,
+}
+
+impl Drop for HostHelpers {
+    fn drop(&mut self) {
+        // the holder first (msb network review 3, finding 7): no helper is left to set the pane after it is cleared,
+        // and nothing of the teardown waits on workmux
+        let left = self.holder.take().and_then(|h| lifecycle::helpers_left(&h.end()));
+        if let Some(c) = self.clear.as_ref() {
+            clear_pane(c, PANE_WAIT);
+        }
+        if let Some(m) = left {
+            eprintln!("{}", visible(&format!("pot: {m}")));
+            return;
+        }
+        // each exits once its helper has (the holder's end waited for that)
+        for c in &mut self.procs {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        for f in &self.files {
+            if f.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                let _ = fs::remove_file(f);
+            }
+        }
+    }
+}
+
+/// How long the pane's clear may take: then workmux, and whatever it started in its process group, is killed.
+const PANE_WAIT: Duration = Duration::from_secs(2);
+
+/// workmux's `set-window-status clear` and the pane (C: the command, its two words, the pane), in a process group of
+/// its own, for WAIT at most: then the group is killed (msb network review 3, finding 7: a stalled workmux kept `run`
+/// holding the lock, and `after` at 75), and it is reaped off this path, by a thread of its own that nothing waits for
+/// (msb network review 4, finding 6: a workmux in uninterruptible I/O outlives SIGKILL until that I/O ends, and
+/// waiting for it kept the lock all the same). Whether it cleared is not said: a pane left set is cosmetic.
+fn clear_pane(c: &[String], wait: Duration) {
+    clear_pane_with(c, wait, |g| {
+        let _ = rustix::process::kill_process_group(g, rustix::process::Signal::KILL);
+    });
+}
+
+/// [`clear_pane`], its group's SIGKILL KILL (a test's stands in for a workmux that outlives it).
+fn clear_pane_with(c: &[String], wait: Duration, kill: impl FnOnce(rustix::process::Pid)) {
+    use std::os::unix::process::CommandExt as _;
+    let [cmd, a, b, pane] = c else { return };
+    let mut command = Command::new(cmd);
+    command.args([a, b]).env_clear();
+    for k in pot_backend::helpers::PROXY_KEEP {
+        if let Some(v) = std::env::var_os(k) {
+            command.env(k, v);
+        }
+    }
+    let Ok(mut child) = command
+        .env("TMUX_PANE", pane)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + wait;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            // its group: the child's pid, not yet reaped, so the group's id is still its own
+            if let Some(g) = i32::try_from(child.id())
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                kill(g);
+            }
+            // reaped once it has exited, by a thread nothing joins: `run` goes on, and exits, without it
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Start the host helpers PLAN names in F's `msb/vsock` (which prepare made: a real folder), as the container does:
+/// the proxy (its log `RUNDIR/proxy.log`), then the broker and the nix relay (their log `RUNDIR/bindings.log`, the
+/// script `nix-relay` written 0500, the broker's key files' `~` the caller's HOME), each socket waited for up to 5 s.
+/// First the helpers' holder is started and recorded (`msb/helpers-holder`); each helper then starts in it
+/// ([`Confine::in_helpers`]), so a `run` killed at any moment leaves no helper, or a recorded holder that holds every
+/// one. A record already there (an earlier start's holder, not confirmed gone) is a refusal. With no route, nothing.
+/// An error is a refusal before any VM exists; what did start is ended (the guard's drop).
+fn start_host_helpers(cfg: &Config, f: &Files, vm: &Vm) -> Result<HostHelpers, String> {
+    use pot_backend::helpers as h;
+    let plan = &vm.plan;
+    let mut g = HostHelpers {
+        procs: vec![],
+        files: vec![],
+        clear: None,
+        holder: None,
+    };
+    let path = f.at(lifecycle::HELPERS_RECORD);
+    if path.symlink_metadata().is_ok() {
+        return Err(format!(
+            "{} names the helpers' holder of an earlier start, which may still run: run cleanup, then prepare again",
+            path.display()
+        ));
+    }
+    if plan.routes.is_empty() {
+        return Ok(g);
+    }
+    let cwd = f.vsock();
+    if !is_real_dir(&cwd) {
+        return Err(format!(
+            "{} is not a folder (a link, or missing): run prepare again",
+            cwd.display()
+        ));
+    }
+    let argv = vm.confine.helpers_holder_argv(&sleep_of(cfg), holder_secs(plan));
+    let ns = g.holder.insert(holder::Helpers::start(&argv, &path)?).ns()?;
+    let held = |a: &Option<Vec<String>>| a.as_ref().map(|a| vm.confine.in_helpers(ns, &cwd, a));
+    let hp = &plan.helpers;
+    if let Some(proxy) = held(&hp.proxy) {
+        g.files.push(cwd.join("proxy.sock"));
+        g.procs
+            .push(h::start_proxy(&cwd, &f.rundir.join("proxy.log"), &proxy)?);
+    }
+    let relay = held(&hp.nix_relay);
+    let nix = match (&relay, &hp.nix_script) {
+        (Some(r), Some(s)) => Some((r.as_slice(), s.as_str())),
+        (None, _) => None,
+        (Some(_), None) => return Err("the plan's nix relay has no script: run prepare again".into()),
+    };
+    h::start_bindings(
+        &cwd,
+        &f.rundir.join("bindings.log"),
+        held(&hp.broker).as_deref(),
+        nix,
+        &mut g.procs,
+        &mut g.files,
+    )?;
+    if let Some(h) = &mut g.holder {
+        h.seal();
+    }
+    Ok(g)
+}
+
 /// Run the command `prepare` planned in a VM of its own; return its status once its commits are collected and the VM
 /// stopped (and removed, when the collect took everything).
 fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
@@ -1607,6 +1918,8 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         ));
     }
     let vm = vm_for(cfg, &f, plan, true).map_err(refuse)?;
+    // the host helpers, before the VM boots: a helper that does not start is a refusal, and no VM is made
+    let mut helpers = start_host_helpers(cfg, &f, &vm).map_err(refuse)?;
     let mut reached = Reached::default();
     let booted = boot(cfg, &f, &vm, &stop, &mut reached);
     let mut code = None;
@@ -1616,18 +1929,23 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
             problems.push(e);
         } else {
             reached.started = true;
+            helpers.clear.clone_from(&vm.plan.helpers.clear);
             match command(cfg, &vm, &stop, &mut reached) {
                 Ok(c) => code = Some(c),
                 Err(e) => problems.push(e),
             }
         }
     }
-    // the teardown, on every path: nothing of the user's runs on, the commits come out, the VM stops
+    // the teardown, on every path: nothing of the user's runs on, the host helpers stop (the collect needs no
+    // route), the commits come out, the VM stops
     let mut collected = false;
     if reached.started {
         if let Err(e) = vm.kill_user(2) {
             problems.push(e);
         }
+    }
+    drop(helpers);
+    if reached.started {
         match vm.collect(&f, None) {
             Ok(c) => collected = c.complete(),
             Err(e) => problems.push(format!("the collect: {e}")),
@@ -1722,11 +2040,26 @@ fn recover(cfg: &Config, f: &Files) -> Result<(), Again> {
         }
         Some("running") => {}
         Some(_) => {
-            // stopped or crashed: started again with its disk, in the run's namespace, as its create was
-            if let Err(e) = vm.msb(
-                &Shape::Boot(vm.plan.store.clone()),
-                &["start".into(), vm.name.clone()],
-            ) {
+            // stopped or crashed: started again with its disk, in the run's namespace, as its create was: its routes
+            // name the helpers' folder, made again (empty) when it went; no helper listens, so each connection is
+            // reset
+            let started = if vm.plan.routes.is_empty() || is_real_dir(&f.vsock()) {
+                Ok(())
+            } else {
+                remove_tree(&f.vsock())
+                    .and_then(|()| vsock_dir(&f.vsock()))
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(e) = started.and_then(|()| {
+                vm.msb(
+                    &Shape::Boot {
+                        store: vm.plan.store_shape(),
+                        vsock: vsock_of(f, &vm.plan),
+                    },
+                    &["start".into(), vm.name.clone()],
+                )
+                .map(drop)
+            }) {
                 let _ = vm.stop();
                 let why = format!("unreachable: msb start: {e}");
                 write_collect(f, &Collect::lost(&why, &files, prev.as_ref(), have)).map_err(Again::Never)?;
@@ -1774,6 +2107,14 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
             }
             Err(e) => return Err(Refusal::new(&p.context, e.text())),
         };
+        // a killed run's host helpers, first, from their holder's record: no helper serves a recovery (its VM's
+        // connections are reset). Not confirmed gone keeps after pending, and no recovery runs: a recovered VM's
+        // routes would reach it (msb network review 1, finding 3; review 2)
+        let teardown = holder::end_recorded(&f.at(lifecycle::HELPERS_RECORD));
+        if let Some(m) = lifecycle::helpers_left(&teardown) {
+            eprintln!("{}", visible(&refuse(m).to_string()));
+            return Ok(AFTER_BUSY);
+        }
         let again = lifecycle::needs_recovery(
             f.has("created") && f.has("started"),
             is_real_dir(&f.at("home")),
@@ -1807,7 +2148,15 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         .clone()
         .ok_or_else(|| refuse(format!("the backend's --config names no {}", probe::CLONE_TOOLS)))?;
     let looked = look(cfg, &msblook, None, &abs).map_err(refuse)?;
-    let ev = lifecycle::after_event(&l, looked).map_err(refuse)?;
+    // what pot's proxy refused, from its log: a regular file only, never through a link, at most PROXY_LOG_READ bytes;
+    // none, nothing refused
+    let log = abs.join("proxy.log");
+    let log = match pot_backend::helpers::read_proxy_log(&log, pot_backend::helpers::PROXY_LOG_READ) {
+        Ok(s) => s,
+        Err(_) if log.symlink_metadata().is_err() => String::new(),
+        Err(e) => return Err(refuse(e.to_string())),
+    };
+    let ev = lifecycle::after_event(&l, looked, &log).map_err(refuse)?;
     let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{ev}\n").as_bytes());
     Ok(0)
 }
@@ -1815,10 +2164,11 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
 // ---------------------------------------------------------------------------------------------------------------
 // cleanup
 
-/// Idempotent, never through a link: the VM stopped, removed once its commits are out (or nothing ever ran, or
-/// DISCARD), its disk with it; the bundles once staged (or DISCARD); prepare's files. Each removal it can't or may not
-/// make is named. Exit 0 only when no machine of the VM runs and none of its state is left (stopped and removed, or
-/// never there): pot may then delete `msb/` (review round 3, finding 1). 75 when `run` still holds the run; 1 with a
+/// Idempotent, never through a link: the run's host helpers stopped and their sockets removed first; the VM stopped,
+/// removed once its commits are out (or nothing ever ran, or DISCARD), its disk with it, and the helpers' folder; the
+/// bundles once staged (or DISCARD); prepare's files. `proxy.log`, `bindings.log` and `denials` stay. Each removal it
+/// can't or may not make is named. Exit 0 only when no helper of the run's and no machine of the VM runs and none of
+/// its state is left (stopped and removed, or never there): pot may then delete `msb/` (review round 3, finding 1). 75 when `run` still holds the run; 1 with a
 /// line for everything else, the VM, its holder and record, the disk and the plan left as they are.
 #[allow(clippy::too_many_lines)] // what cleanup removes, in order, each kept one named
 fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Result<u8, Refusal> {
@@ -1843,6 +2193,24 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
         Err(e) => return Err(refuse(e.text())),
     };
     let mut kept: Vec<String> = vec![];
+    // the host helpers first (a killed run's), from their holder's record, whatever the config: once the holder, and
+    // with it every process in its namespace, is confirmed gone (the record removed), their sockets and the nix
+    // relay's script, never through a link; else the folder and the record are kept, and said (msb network review 1,
+    // finding 3; review 2)
+    let vs = f.vsock();
+    let teardown = holder::end_recorded(&f.at(lifecycle::HELPERS_RECORD));
+    let helpers_gone = teardown.is_ok();
+    kept.extend(lifecycle::helpers_kept(&teardown, &vs));
+    if helpers_gone && is_real_dir(&vs) {
+        for n in lifecycle::HELPER_FILES {
+            let file = vs.join(n);
+            if file.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                if let Err(e) = fs::remove_file(&file) {
+                    kept.push(format!("{}: {e}", file.display()));
+                }
+            }
+        }
+    }
     let collected = is_own_file(&f.look("collected"));
     let started = f.has("started");
     let home = f.at("home");
@@ -1884,9 +2252,13 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     // the holder goes with the VM (a vm_for's ended with its Vm; this is one a killed run left, or one whose VM could
     // not be named) only once its namespace provably holds nothing but the holder: whatever else runs there, named or
     // not, or a namespace that can't be read, keeps it and its record, for `after` (round 4, finding 1)
-    let mut placed = vec!["create.argv"];
+    let mut holder_ended = false;
     let holder_free = match f.holder_record() {
-        Ok(None) => true,
+        // none, or an empty record (removed: msb/holder is in the removals once the holder ended)
+        Ok(None) => {
+            holder_ended = true;
+            true
+        }
         Err(e) => {
             kept.push(format!("kept the run's holder: {e}"));
             false
@@ -1895,7 +2267,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
             // its record goes only once it has exited (round 5, finding 2)
             Ok(o) if o.is_empty() => match holder::kill(&h) {
                 Ok(()) => {
-                    placed.push("holder");
+                    holder_ended = true;
                     true
                 }
                 Err(e) => {
@@ -1950,11 +2322,8 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     }
     // `started` and the plan go with the VM only: kept beside a kept disk, `started` keeps a second cleanup from
     // removing that disk as a VM whose command never ran, and `after` recovers from the plan (msblook reads its
-    // bundleMax)
-    if vm_gone {
-        placed.extend(["plan.json", "started", "created", "name"]);
-    }
-    for n in placed {
+    // bundleMax); the helpers' folder with them, once no helper is left in it
+    for n in lifecycle::cleanup_removals(holder_ended, vm_gone, helpers_gone) {
         if let Err(e) = remove_tree(&f.at(n)) {
             kept.push(format!("{}: {e}", f.at(n).display()));
         }
@@ -1998,6 +2367,11 @@ fn empty_plan() -> Plan {
             bundle_max: 0,
             max_duration: 0,
         },
+        whole_store: false,
+        routes: vec![],
+        helpers: plan::Helpers::default(),
+        relay_args: vec![],
+        keep_urls: false,
     }
 }
 
@@ -2096,6 +2470,90 @@ mod tests {
             .map(|p| p.display().to_string())
     }
 
+    /// msb network review 3, finding 7: the pane's clear is bounded: a workmux that stalls is killed at the deadline,
+    /// with what it started in its group, so the teardown and the collect go on.
+    #[test]
+    fn a_stalled_pane_clear_is_killed() {
+        let (Some(sh), Some(_)) = (on_path("sh"), on_path("sleep")) else {
+            eprintln!("skipped: no sh or sleep on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-pane-test-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        fs::create_dir(&d).unwrap();
+        let pidf = d.join("pid");
+        let stall = format!(
+            "sleep 30 & echo $! > {}; wait",
+            quote(&pidf.display().to_string())
+        );
+        let c = [sh.clone(), "-c".into(), stall, "%7".into()];
+        let t = Instant::now();
+        clear_pane(&c, Duration::from_millis(500));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        let pid = fs::read_to_string(&pidf).unwrap().trim().to_string();
+        let gone = || {
+            fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |st| {
+                st.rsplit(')')
+                    .next()
+                    .is_some_and(|r| r.trim_start().starts_with('Z'))
+            })
+        };
+        let t = Instant::now();
+        while !gone() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the stalled workmux's child {pid} outlived it"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // one that ends is waited for; the pane reaches it
+        let c = [
+            sh,
+            "-c".into(),
+            format!("echo \"$TMUX_PANE\" > {}", quote(&pidf.display().to_string())),
+            "%7".into(),
+        ];
+        clear_pane(&c, Duration::from_secs(5));
+        assert_eq!(fs::read_to_string(&pidf).unwrap(), "%7\n");
+        remove_tree(&d).unwrap();
+    }
+
+    /// msb network review 4, finding 6: a workmux that outlives its SIGKILL (uninterruptible I/O; here a kill that
+    /// does nothing stands in) is never waited for: the clear returns at its deadline, and the workmux is reaped once
+    /// it has exited, off that path.
+    #[test]
+    fn a_pane_clear_that_outlives_its_kill_is_not_waited_for() {
+        let (Some(sh), Some(_)) = (on_path("sh"), on_path("sleep")) else {
+            eprintln!("skipped: no sh or sleep on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-pane-reap-test-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        fs::create_dir(&d).unwrap();
+        let pidf = d.join("pid");
+        let stall = format!("echo $$ > {}; exec sleep 30", quote(&pidf.display().to_string()));
+        let c = [sh, "-c".into(), stall, "%7".into()];
+        let t = Instant::now();
+        clear_pane_with(&c, Duration::from_millis(300), |_| {});
+        let took = t.elapsed();
+        let pid = fs::read_to_string(&pidf).unwrap().trim().to_string();
+        // this test's own child: ended here, then reaped by the clear's thread
+        let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        assert!(
+            took < Duration::from_secs(5),
+            "the clear waited for workmux: {took:?}"
+        );
+        let t = Instant::now();
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "workmux {pid} was never reaped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        remove_tree(&d).unwrap();
+    }
+
     /// The seed's stream carries the clone and its git configs with no URL (round 2, finding 6): a remote's with a
     /// signed query, a mirror's, a submodule's (which stays active); everything else as it was, the files' modes too.
     #[test]
@@ -2164,6 +2622,104 @@ mod tests {
         assert!(sub.contains("worktree = ../../../../a/b"), "{sub}");
         assert_eq!(fs::read_to_string(out.join("README")).unwrap(), "kept\n");
         remove_tree(&d).unwrap();
+    }
+
+    /// Lead decision 1: with git.fetch the seed keeps the clone's `remote.*.url` and `submodule.*.url` (pot's clone
+    /// holds them credential-free) and still drops `pushurl` and `url.*.insteadOf`.
+    #[test]
+    fn the_seed_keeps_the_fetch_urls_with_git_fetch() {
+        let Some(git) = on_path("git") else {
+            eprintln!("skipped: no git on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-seed-urls-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        let clone = d.join("clone");
+        fs::create_dir_all(clone.join(".git")).unwrap();
+        fs::write(
+            clone.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/r.git\n\tpushurl = ssh://git@push.invalid/r\n\
+             [submodule \"a\"]\n\turl = https://example.invalid/a.git\n[url \"https://mirror.invalid/\"]\n\tinsteadOf = gh:\n",
+        )
+        .unwrap();
+        let mut p = empty_plan();
+        p.clone = clone.display().to_string();
+        p.keep_urls = true;
+        let configs = d.join("configs");
+        fs::create_dir(&configs).unwrap();
+        assert_eq!(seed_configs(&git, &p, &configs).unwrap(), ["./.git/config"]);
+        let top = fs::read_to_string(configs.join(".git/config")).unwrap();
+        assert!(top.contains("url = https://example.invalid/r.git"), "{top}");
+        assert!(top.contains("url = https://example.invalid/a.git"), "{top}");
+        assert!(
+            !top.contains("push.invalid") && !top.contains("mirror.invalid"),
+            "{top}"
+        );
+        remove_tree(&d).unwrap();
+    }
+
+    /// With git.fetch, a kept URL that still carries a credential (a clone pot made before it stripped
+    /// `submodule.*.url`, msb network review 1, finding 5) is dropped like the others, its submodule kept active; the
+    /// clean ones (pot's clone holds them so) stay.
+    #[test]
+    fn the_seed_drops_a_kept_url_with_a_credential() {
+        let Some(git) = on_path("git") else {
+            eprintln!("skipped: no git on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-seed-cred-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        let clone = d.join("clone");
+        fs::create_dir_all(clone.join(".git")).unwrap();
+        fs::write(
+            clone.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/r.git\n\
+             [submodule \"a\"]\n\turl = https://user:sekrit@example.invalid/a.git\n\
+             [submodule \"b\"]\n\turl = https://example.invalid/b.git?sig=sekrit\n\
+             [submodule \"c\"]\n\turl = ssh://git@example.invalid/c.git\n\
+             [submodule \"e\"]\n\turl = ../e.git\n",
+        )
+        .unwrap();
+        let mut p = empty_plan();
+        p.clone = clone.display().to_string();
+        p.keep_urls = true;
+        let configs = d.join("configs");
+        fs::create_dir(&configs).unwrap();
+        assert_eq!(seed_configs(&git, &p, &configs).unwrap(), ["./.git/config"]);
+        let top = fs::read_to_string(configs.join(".git/config")).unwrap();
+        assert!(!top.contains("sekrit"), "{top}");
+        assert!(top.contains("url = https://example.invalid/r.git"), "{top}");
+        assert!(top.contains("url = ssh://git@example.invalid/c.git"), "{top}");
+        assert!(top.contains("url = ../e.git"), "{top}");
+        assert!(top.contains("[submodule \"a\"]\n\tactive = true"), "{top}");
+        assert!(top.contains("[submodule \"b\"]\n\tactive = true"), "{top}");
+        remove_tree(&d).unwrap();
+    }
+
+    /// The URL forms clones.py's `without_credentials` changes: userinfo (an ssh user alone is kept), a query, a
+    /// fragment; scp-like and relative URLs are left.
+    #[test]
+    fn a_url_with_a_credential_is_known() {
+        for u in [
+            "https://u:p@h/x",
+            "https://tok@h/x",
+            "https://h/x?sig=1",
+            "https://h/x#f",
+            "ssh://u:p@h/x",
+            "ssh://u?x@h/x",
+        ] {
+            assert!(url_carries_credential(u), "{u}");
+        }
+        for u in [
+            "https://h/x",
+            "ssh://git@h/x",
+            "git@h:x.git",
+            "../x.git",
+            "/srv/x.git",
+            "file:///srv/x.git",
+        ] {
+            assert!(!url_carries_credential(u), "{u}");
+        }
     }
 
     /// An expected config that can't be read stops the seed, and the first archive leaves out every expected config

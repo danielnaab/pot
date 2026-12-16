@@ -4,8 +4,8 @@
 //! a script guest root runs.
 //!
 //! The order (design §2, run): [`SETUP`] (root) prints the guest's kernel and boot id, which the host checks before
-//! anything of the run's enters the VM; [`POLICY`] (root); the seed (`tar` as the user); [`PINS`] (root); [`ENV`]
-//! (the user); [`ENTRY`] (the user: the command); [`KILL`] (the user); the collect, [`STATUS`], [`GITS`], [`BUNDLE`]
+//! anything of the run's enters the VM; [`POLICY`] (root); the seed (`tar` as the user); [`PINS`] (root); with any
+//! vsock route, [`RELAYS`] (root); [`ENV`] (the user); [`ENTRY`] (the user: the command); [`KILL`] (the user); the collect, [`STATUS`], [`GITS`], [`BUNDLE`]
 //! (the user).
 
 /// Root, first: `PATH UID GID USER GROUP HOME SHELL CACERT SH ENV WORKSPACE…`. Prints the guest's kernel release and
@@ -72,6 +72,46 @@ pub const PINS: &str = concat!(
     r#"R) IFS= read -r -d '' p; ro "$p" ;; "#,
     r#"F) IFS= read -r -d '' t; IFS= read -r -d '' s; mkuser "${t%/*}"; (set -C; : >"$t"); mount --bind -- "$s" "$t"; mount -o remount,bind,ro -- "$t" ;; "#,
     r#"*) echo "pot: a pin record this script does not know" >&2; exit 2 ;; esac; done"#
+);
+
+/// Root, after [`PINS`] and before [`ENV`], with any vsock route (design §4): `PATH UID GID SOCAT PYTHON SHIM
+/// ROUTE…`, each ROUTE a guest end of [`crate::vsock::PORTS`]: `tcp:3128` (127.0.0.1:3128, pot's proxy) or
+/// `unix:NAME:PORT` (`/run/pot/NAME.sock`, NAME `relay`, `git` or `nix`). Every route is checked before anything
+/// starts. With status.relay or git.fetch, the shims (`workmux`, `pot-ssh`: bwrap's text, `exec PYTHON -I -S SHIM
+/// workmux|ssh "$@"`) are made in `/run/pot/bin` (refused if it is there), 0555 root's, the folder bound read-only
+/// onto itself. Then one socat per route, as guest root, detached (`start`: `setsid -f`, stdio `/dev/null`), relaying
+/// each connection to CID 2 (the host), PORT; a socket is the user's, 0600 (a convenience: any guest process can
+/// open `AF_VSOCK` to CID 2 itself, and every route is the run's). [`ENTRY`]'s and [`KILL`]'s `kill -1` are the
+/// user's and can't signal them; they live until the VM stops. It waits up to 3 s for each to listen (127.0.0.1:PORT
+/// in `/proc/net/tcp`, each socket), else exit 2: `the guest's relays did not start`.
+///
+/// Should a `setsid -f` relay not outlive its `msb exec`, `start` becomes `"$@" </dev/null >/dev/null 2>&1 &` and
+/// the script ends with `wait`, run by one long-lived root `msb exec` that the run keeps until the command ends.
+/// Only ever in the guest.
+pub const RELAYS: &str = concat!(
+    r#"set -eu; PATH=$1 u=$2 g=$3 socat=$4 py=$5 shim=$6; shift 6; umask 022; "#,
+    r#"bad() { echo "pot: $1" >&2; exit 2; }; "#,
+    r#"ro() { mount --bind -- "$1" "$1"; mount -o remount,bind,ro -- "$1"; }; "#,
+    r#"case $u in ''|*[!0-9]*) bad "the relays' uid is not a number" ;; esac; case $g in ''|*[!0-9]*) bad "the relays' gid is not a number" ;; esac; "#,
+    r#"shims=(); for r; do case $r in "#,
+    r#"tcp:*) p=${r#tcp:} ;; unix:relay:*|unix:git:*|unix:nix:*) p=${r#unix:*:} ;; *) bad "a relay this script does not know: $r" ;; esac; "#,
+    r#"case $p in ''|*[!0-9]*) bad "a relay this script does not know: $r" ;; esac; "#,
+    r#"case $r in unix:relay:*) shims+=(workmux:workmux) ;; unix:git:*) shims+=(pot-ssh:ssh) ;; esac; done; "#,
+    r#"chown 0:0 /run/pot; chmod 0755 /run/pot; "#,
+    r#"if [ "${#shims[@]}" != 0 ]; then mkdir -- /run/pot/bin || bad "/run/pot/bin is there already"; "#,
+    r#"for s in "${shims[@]}"; do printf '#!/bin/sh\nexec %s -I -S %s %s "$@"\n' "$py" "$shim" "${s#*:}" >"/run/pot/bin/${s%%:*}"; "#,
+    r#"chmod 0555 "/run/pot/bin/${s%%:*}"; done; ro /run/pot/bin; fi; "#,
+    r#"start() { setsid -f "$@" </dev/null >/dev/null 2>&1; }; "#,
+    r#"for r; do case $r in "#,
+    r#"tcp:*) p=${r#tcp:}; start "$socat" -lf /dev/null "TCP-LISTEN:$p,bind=127.0.0.1,fork,reuseaddr" "VSOCK-CONNECT:2:$p" ;; "#,
+    r#"unix:*) n=${r#unix:}; n=${n%%:*}; p=${r#unix:*:}; "#,
+    r#"start "$socat" -lf /dev/null "UNIX-LISTEN:/run/pot/$n.sock,fork,unlink-early,mode=600,user=$u,group=$g" "VSOCK-CONNECT:2:$p" ;; "#,
+    r#"esac; done; "#,
+    r#"listening() { local _ a st; while read -r _ a _ st _; do [ "$a $st" != "$1 0A" ] || return 0; done </proc/net/tcp; return 1; }; "#,
+    r#"up() { local r n; for r; do case $r in "#,
+    r#"tcp:*) listening "0100007F:$(printf %04X "${r#tcp:}")" || return 1 ;; "#,
+    r#"unix:*) n=${r#unix:}; [ -S "/run/pot/${n%%:*}.sock" ] || return 1 ;; esac; done; }; "#,
+    r#"i=0; until up "$@"; do i=$((i + 1)); [ "$i" -lt 300 ] || bad "the guest's relays did not start"; sleep 0.01; done"#
 );
 
 /// The user: `PATH`, stdin the run's variables as NUL-separated records, written to the user's tmpfs (never the VM's
@@ -149,6 +189,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("setup (root)", SETUP),
     ("policy (root)", POLICY),
     ("pins (root)", PINS),
+    ("relays (root)", RELAYS),
     ("env (the user)", ENV),
     ("entry (the user)", ENTRY),
     ("kill (the user)", KILL),
@@ -461,6 +502,53 @@ mod tests {
                 "{s}"
             );
         }
+    }
+
+    /// Design §4, by its text only (RELAYS is the guest's root and never runs here): every route checked first, the
+    /// shims bound read-only in a folder that must not be there, each relay detached as root with stdio /dev/null,
+    /// relaying to the host's CID 2, the wait, exit 2; nothing in it signals a process.
+    #[test]
+    fn the_relays_script_by_its_text() {
+        let s = RELAYS;
+        assert!(
+            s.starts_with("set -eu; PATH=$1 u=$2 g=$3 socat=$4 py=$5 shim=$6; shift 6;"),
+            "{s}"
+        );
+        let checked = s.find("bad \"a relay this script does not know").unwrap();
+        let started = s.find("start \"$socat\"").unwrap();
+        assert!(checked < s.find("mkdir").unwrap() && checked < started);
+        for want in [
+            "mkdir -- /run/pot/bin || bad",
+            r#"exec %s -I -S %s %s "$@"\n' "$py" "$shim" "${s#*:}""#,
+            "shims+=(workmux:workmux)",
+            "shims+=(pot-ssh:ssh)",
+            "chmod 0555",
+            "ro /run/pot/bin",
+            "chown 0:0 /run/pot; chmod 0755 /run/pot;",
+            r#"start() { setsid -f "$@" </dev/null >/dev/null 2>&1; }"#,
+            r#""TCP-LISTEN:$p,bind=127.0.0.1,fork,reuseaddr" "VSOCK-CONNECT:2:$p""#,
+            r#""UNIX-LISTEN:/run/pot/$n.sock,fork,unlink-early,mode=600,user=$u,group=$g" "VSOCK-CONNECT:2:$p""#,
+            "-lf /dev/null",
+            "</proc/net/tcp",
+            r#"listening "0100007F:$(printf %04X "${r#tcp:}")""#,
+            r#"[ -S "/run/pot/${n%%:*}.sock" ]"#,
+            r#"[ "$i" -lt 300 ] || bad "the guest's relays did not start"; sleep 0.01"#,
+            r#"bad() { echo "pot: $1" >&2; exit 2; }"#,
+        ] {
+            assert!(s.contains(want), "{want}");
+        }
+        assert!(!s.contains("kill"), "{s}");
+        assert!(!s.contains("mkdir -p"), "{s}");
+        // the guest ends it takes are the vsock table's
+        for p in crate::vsock::PORTS {
+            let name = p.guest.split(':').nth(1).unwrap();
+            if p.guest.starts_with("unix:") {
+                assert!(s.contains(&format!("unix:{name}:*")), "{name}");
+            }
+        }
+        let names: Vec<&str> = ALL.iter().map(|(n, _)| *n).collect();
+        let at = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert!(at("pins (root)") < at("relays (root)") && at("relays (root)") < at("env (the user)"));
     }
 
     /// The gits list: every `.git` under the workspace, relative, never through a link.

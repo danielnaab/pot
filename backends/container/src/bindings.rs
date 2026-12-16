@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use serde::{Deserialize, Serialize};
 
 use crate::policy::Policy;
+use pot_backend::helpers::expand_home;
 
 /// What `run` needs of a `credential` or `mcp` binding: references, never a value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,25 +116,6 @@ pub fn is_name(s: &str) -> bool {
     let mut c = s.chars();
     c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
         && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
-}
-
-/// Python's `os.path.expanduser` for `~` and `~/…` (HOME, as the host has it).
-pub fn expand_home(f: &str, getenv: &dyn Fn(&str) -> Option<OsString>) -> std::path::PathBuf {
-    use std::os::unix::ffi::OsStrExt as _;
-    match (f.strip_prefix('~'), getenv("HOME")) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            // posixpath: HOME without its trailing '/', then the rest; '/' when that is empty
-            let home = home.as_bytes();
-            let end = home.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
-            let mut p = home[..end].to_vec();
-            p.extend_from_slice(rest.as_bytes());
-            if p.is_empty() {
-                p.push(b'/');
-            }
-            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&p))
-        }
-        _ => std::path::PathBuf::from(f),
-    }
 }
 
 /// An I/O error as Python's `strerror` says it: without Rust's ` (os error N)`.

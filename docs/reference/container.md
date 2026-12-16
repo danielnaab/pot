@@ -543,6 +543,18 @@ never the host's.
   within a second or two); `cleanup` stops one still there.
 - **`after`** reads `proxy.log` (a regular file only) as bwrap's does: each `DENY host:port` counted in `denials`,
   each `LOOPBACK host:port address` in `loopback`.
+- **Bounds.** What a run can make the proxy keep or write on the host is bounded, however many destinations it tries
+  (msb network review 1, finding 4). The proxy remembers 256 refused destinations: past them it writes one line to
+  `denials`, `pot (CTX): the run tried more than 256 refused destinations: the rest are not listed here.`, and shows
+  nothing more for them. The pane shows at most 3 messages in 10 seconds; what it drops is said in one message when
+  the 10 seconds end, `pot (CTX): the run tried N more refused destinations · the exit line lists them`. A host name
+  longer than 253 characters is a malformed request. Its log stops at 4 MiB with one line, `LOGFULL`. The broker's
+  denials are each written once, at most 256, then one line; its log stops at 4 MiB with `broker: log full`. `after`
+  (bwrap's, the container's, msb's) reads the first 8 MiB of `proxy.log` and lists 256 destinations of each kind; the
+  rest are counted in one denial `{ "host": "(more)", "count": N }`, and a full log (`LOGFULL`, or one longer than
+  what is read) adds `{ "host": "(log full)", "count": 1 }`: the counts before it are exact, nothing after it is
+  counted. The exit line says each: `pot (CTX): the run tried N more refused destinations (not listed)`, `pot (CTX):
+  the proxy's log is full: later requests are not counted`; neither is a `net` event.
 
 ## Bindings
 
@@ -611,14 +623,21 @@ The `status.relay`, `git.fetch` and `nix` bindings are carried out as bwrap.py c
 - **What runs on the host,** started by `run` in the run folder, after the proxy and before the engine, each with an
   environment of its own and its stderr in `bindings.log` (made afresh, never through a link):
   - **pot's broker** (`status.relay`, `git.fetch`): `PYTHON -I -S BROKER --context CTX --denials RUNDIR/denials
-    [--status relay.sock --workmux WORKMUX [--pane PANE]] [--git git.sock --ssh SSH --remote PATTERN… [--key-file
-    FILE]]`, bwrap's command (`/bin/false` as workmux when the host has none; a key file's `~` is the caller's `HOME`,
-    expanded by `run`, as bwrap's `expanduser` and the credential bindings take it: A2).
+    [--status relay.sock --workmux WORKMUX [--pane PANE]] [--git git.sock --ssh SSH (--binding --remote PATTERN…
+    [--key-file FILE])…]`, bwrap's command: one `--binding` group per git.fetch binding, its remotes and its own key
+    file (`/bin/false` as workmux when the host has none; a key file's `~` is the caller's `HOME`, expanded by `run`,
+    as bwrap's `expanduser` and the credential bindings take it: A2).
     It relays only `set-window-status` and `register-agent` to host workmux, on the pane that launched the run, and
-    brokers only `git-upload-pack` to a bound remote, through host ssh with `BatchMode` (and the key file); a refused
+    brokers only `git-upload-pack` to a bound remote: what host ssh would reach (`ssh -F ~/.ssh/config -G`, the
+    caller's `HOME`'s config), run with a config of the fetch's own in the run folder (`BatchMode`, no connection
+    sharing, the key of the binding that allows it its only identity; [git.fetch](pot.md#capabilities)); a refused
     fetch is recorded in `denials`. Its environment is the proxy's list (`PATH HOME USER LOGNAME LANG TMUX TMUX_TMPDIR
-    XDG_RUNTIME_DIR`), `SSH_AUTH_SOCK` (for `key.agent`) and `KRB5CCNAME` (GSSAPI ssh), nothing else of the
-    caller's (bwrap passes the whole environment; what is dropped fails narrower: ssh lacks that credential). It stops itself once `run` is gone (`broker.py`'s `orphaned`).
+    XDG_RUNTIME_DIR`), `SSH_AUTH_SOCK` (for `key.agent`) and `KRB5CCNAME` (GSSAPI ssh, for `key.agent` only: a `key.file`
+    fetch's ssh never gets it, and its config turns GSSAPI off), nothing else of the
+    caller's (bwrap passes the whole environment; what is dropped fails narrower: ssh lacks that credential).
+    It stops itself once `run` is gone (`broker.py`'s `orphaned`), and on SIGTERM; either way it first kills and
+    reaps its workers (host ssh, its `ssh -G`, host workmux: each the leader of a process group of its own, in the
+    run folder, dying with the broker through `PR_SET_PDEATHSIG`, its whole group killed before it is reaped).
   - **the nix relay** (`nix`): `SOCAT -lf /dev/null UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600 EXEC:./nix-relay`,
     bwrap's, where `nix-relay` (written by `run`, mode 0500, never through a link) is `exec NIX daemon --stdio
     --force-untrusted --process-ops --extra-experimental-features 'daemon-trust-override mounted-ssh-store'`: the run
@@ -633,7 +652,12 @@ The `status.relay`, `git.fetch` and `nix` bindings are carried out as bwrap.py c
   is at a socket's or the script's name is removed first (a link is removed, never followed; a folder refuses); `run`
   waits up to 5 s for every socket, else refuses with `bindings.log`'s last line. A missing `hostTools.ssh` (git.fetch) or `hostTools.nix` stops `prepare` with bwrap's
   message (`git.fetch's broker needs ssh on the host's PATH`, `the nix capability's relay needs nix on the host's
-  PATH`); a missing workmux does not. `prepare --print` stops so too (A5).
+  PATH`); a missing workmux does not. `prepare --print` stops so too (A5). A daemon that builds without its sandbox,
+  or binds host paths into it, never gets here, nor one the root doesn't trust with the run's builds (`trustDaemon =
+  true` on the nix binding: the builds run with the daemon's authority and environment, a fixed-output build can read
+  that environment, a proxy's credentials say, and its `impure-env`, and its remote `builders` and hooks act on
+  them): pot's core refuses the nix binding before `prepare`, for every backend ([the nix
+  capability](pot.md#capabilities)).
 - **The run-folder files, checked as the pins are** (A1, QA 2026-11-22). The engine binds `bin/` and each socket by
   path, so a process that can write the run folder (the caller's uid: a process of the caller's, never the run, which
   can't write pot's state) could hand the run another file between a check and the engine's mount: the review won
@@ -851,10 +875,12 @@ write runs only.
   a pin the container does not see as recorded stops the entry (125) before the command, the command's environment
   gains nothing from the check, and the look's environment holds no caller variable but its own list
 - The relays slice's tests in `run.rs` (rootless podman 5.4.1 and docker 27.5.1 on platform-vm, nix 2.34.6,
-  2026-11-22), under both engines, with a fake host ssh (it runs `git-upload-pack` on the host for the path asked)
+  2026-11-22), under both engines, with a fake host ssh (it answers `ssh -G` from its arguments and `-F` config, and
+  runs `git-upload-pack` on the host for the path asked)
   and a fake workmux: the run's `workmux` reaches host workmux on the caller's pane through the broker, a verb not
   allowed is not relayed, and the pane is cleared when the command ends; `git clone` over ssh through the broker
-  fetches a local remote, with the binding's key file and `BatchMode`, and a remote not bound is refused and in
+  fetches a local remote, with a config of its own (`-F`: the binding's key file its one identity, `BatchMode`, no
+  connection sharing), and a remote not bound is refused and in
   `denials`; nix through the relay is untrusted (`Trusted: 0`), adds a file to the store and builds a derivation,
   each new path read in the run at once; no helper is left when `run` returns, after a SIGTERM (143), or after a
   SIGKILL then `cleanup` (the broker, the relay and a relay daemon serving a held connection); links planted after
@@ -872,6 +898,9 @@ write runs only.
   30 s)
 - [core/broker.py](../../core/broker.py) (status.relay's and git.fetch's broker), [core/shim.py](../../core/shim.py)
   (the run's shims)
+- [backends/common/src/helpers.rs](../../backends/common/src/helpers.rs) (`pot_backend::helpers`, shared with pot-msb):
+  the proxy's, broker's and nix relay's commands, starting them and `stop_helpers`; `proxy_refusals` (the after
+  event's denials and loopback)
 - [core/pins.py](../../core/pins.py): `Pins`, `resolve_workspace` (the pins), `before_look`, `look_after` (the look)
 - [core/bwrap.py](../../core/bwrap.py): `prepare`, `run_env`, `credentials`, `deliver`, `mcp_servers`, `write_own`,
   `start_bindings`, `stop_helpers`, `masked`, `Pins`, `cleanup`, `run` (the proxy, workmux's clear),

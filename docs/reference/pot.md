@@ -87,7 +87,8 @@ and:
   start), and `defaultInstance.claude-code = "personal"`;
 - a `credential` binding for it, by file: `~/.config/pot/claude-token-personal`, which you make with
   `claude setup-token`;
-- `status.relay."*"`, and `nix."*"` bound to the relay.
+- `status.relay."*"`, and `nix."*"` bound to the relay, without `trustDaemon = true`: a run with nix is refused until
+  a root of yours trusts the host's daemon ([the nix capability](#capabilities)).
 
 `pot.lib.mkRoot` builds a root's `pot`:
 
@@ -149,7 +150,7 @@ and no default root baked into a wrapper.
 | `limits.memoryMax`, `limits.tasksMax` | The [resource scope](#resource-limits)'s limits, in systemd's units (`"8G"`, `"50%"`, `"infinity"`). Default `"50%"` and `2048`. Another key: `pot.lib.mkRoot: limits is { memoryMax; tasksMax; } and clones { keepDays; maxSize; } (not X)`. |
 | `clones.keepDays`, `clones.maxSize` | How long a [dispatch](#dispatch) clone that needs no review is kept, and the clones' total size. Default `14` and `"20G"`. Neither removes unfetched commits. |
 | `container` | Linux (unreleased): the root offers the [container backend](container.md) too, beside bubblewrap: `{ engine = "podman"; }` or `"docker"`, with `program` (an absolute path, or a package with `bin/ENGINE`; podman's default is the root's `pkgs.podman`, docker's must be given, such as `pkgs.docker-client`: pot never runs an engine it finds on `PATH`, where a repository's `bin` or a run could put one) and `image` (docker's empty image, default `localhost/pot-empty:1`). The root builds the backend's config itself: bubblewrap's programs and closures, `pins`, the shims' closure and socat's real file. Checked when the root evaluates: `pot.lib.mkRoot: container.engine is "podman" or "docker" (not "lxc")`, `pot.lib.mkRoot: container is { engine; program; image; } (not X)`, `pot.lib.mkRoot: container.program: give docker's program (pkgs.docker-client, or an absolute path such as "/run/current-system/sw/bin/docker"): pot never runs an engine it finds on PATH`, `pot.lib.mkRoot: container.program = "podman": give an absolute path or a package (pot never runs an engine it finds on PATH)`, and on Darwin `pot.lib.mkRoot: container: the container backend binds the host's /nix/store, so it is Linux's (this root is aarch64-darwin's)`. |
-| `msb` | x86_64 Linux (0.12.0): the root offers the [msb backend](msb.md) too, a microVM per run under a pinned msb (microsandbox 0.8.5) and KVM: `{ }`, or with any of `cpus` (default `2`), `memory` (`"4G"`), `disk` (`"16G"`: the VM's disk, which holds the clone), `maxDuration` (`"12h"`) and `bundleMax` (`"2G"`: what the run's commits may weigh on their way back). A context names it (`contexts.vm = { extends = "dispatch"; backend = "msb"; };`): it runs dispatch clones only, offline. The root builds its config: the pinned msb, its guest image, bubblewrap, git, tar and mount for the guest, `pins` and `msblook`. Checked when the root evaluates: `pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; } (not X)`, `pot.lib.mkRoot: msb.memory, msb.disk and msb.bundleMax are sizes such as "4G" (a number, then K, M, G or T)`, `pot.lib.mkRoot: msb.maxDuration is a duration such as "12h" (a number, then s, m or h)`, `pot.lib.mkRoot: msb.cpus is a whole number of vCPUs, 1 or more (not 0)`, on Darwin `pot.lib.mkRoot: msb: the msb backend is Linux's in this release (this root is aarch64-darwin's)`, and on another Linux `pot.lib.mkRoot: msb: the msb backend's msb is pinned for x86_64-linux only in this release (this root is aarch64-linux's)`; when it builds, a context under it that is not a clone: `the root's contexts: vm: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")`. |
+| `msb` | x86_64 Linux (0.12.0): the root offers the [msb backend](msb.md) too, a microVM per run under a pinned msb (microsandbox 0.8.5) and KVM: `{ }`, or with any of `cpus` (default `2`), `memory` (`"4G"`), `disk` (`"16G"`: the VM's disk, which holds the clone), `maxDuration` (`"12h"`) and `bundleMax` (`"2G"`: what the run's commits may weigh on their way back). A context names it (`contexts.vm = { extends = "dispatch"; backend = "msb"; };`): it runs dispatch clones only, with the network through pot's proxy and the `status.relay`, `git.fetch` and `nix` bindings (unreleased; 0.12.0 was offline). The root builds its config: the pinned msb, its guest image, bubblewrap, git, tar and mount for the guest, `pins` and `msblook`, and the network's and relays' programs (`proxy`, `broker`, `shim`, `socat`, `setpriv`, `netClosure`, `shimClosure`). Checked when the root evaluates: `pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; } (not X)`, `pot.lib.mkRoot: msb.memory, msb.disk and msb.bundleMax are sizes such as "4G" (a number, then K, M, G or T)`, `pot.lib.mkRoot: msb.maxDuration is a duration such as "12h" (a number, then s, m or h)`, `pot.lib.mkRoot: msb.cpus is a whole number of vCPUs, 1 or more (not 0)`, on Darwin `pot.lib.mkRoot: msb: the msb backend is Linux's in this release (this root is aarch64-darwin's)`, and on another Linux `pot.lib.mkRoot: msb: the msb backend's msb is pinned for x86_64-linux only in this release (this root is aarch64-linux's)`; when it builds, a context under it that is not a clone: `the root's contexts: vm: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")`. |
 | `defaultBackend` | The backend of a context whose `backend` is `auto` (unreleased): `bubblewrap` (on Darwin `seatbelt`) unless `"container"`, with `container`. Never `"msb"`, which runs dispatch clones only: `pot.lib.mkRoot: defaultBackend = "msb": the msb backend runs dispatch clones only, and the default backend runs every context: name it in a context (contexts.vm = { extends = "dispatch"; backend = "msb"; })`. A backend the root does not offer, here or as a context's `backend`, is an evaluation error: `pot.lib.mkRoot: defaultBackend = "container": the root offers bubblewrap (container = { engine = "podman"; } offers the container backend)`, `pot.lib.mkRoot: contexts.ci: backend = "container": the root offers bubblewrap`. See [Which backend](#which-backend). |
 
 The other options are mkRoot's arguments. While `programs.pot.enable` is on, the module asserts that workmux's
@@ -358,7 +359,8 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   (in a URL with a scheme, its user and password, everything from the first `?` (the query) and from the first `#`
   (the fragment) are dropped: `https://user:token@host/x.git?X-Amz-Signature=…` becomes `https://host/x.git`; an ssh
   URL keeps a bare user, `ssh://git@host/x`; the scp form `git@host:x` and a local path are kept as they are), the
-  same for each submodule's, and `core.hooksPath` when it is a
+  same for each submodule's origin and for the `submodule.NAME.url` that `git submodule init` copies from
+  `.gitmodules` (the tracked `.gitmodules` itself is the run's content, as it is), and `core.hooksPath` when it is a
   relative path naming a tracked folder (`.githooks`); nothing else of your config. So commits the run makes in the
   clone run the repository's [hook commands](#hook-commands), as siblings, as in place. The host's git runs every command
   in a clone with no global or system config and hooks disabled, so no hook or filter of the clone's runs on the
@@ -740,6 +742,95 @@ does not know is an error.
   run's stderr and the denials file:
   `pot (work): the run tried ssh HOST git-receive-pack '…': only git-upload-pack (fetch) is brokered; push from the host`,
   and `pot (work): the run tried git fetch URL (not a bound git.fetch remote): pot why HOST`.
+  - **What a remote allows** is what host ssh will reach: the user, host name and port that ssh resolves through
+    your ssh config, and the path sent to `git-upload-pack`, never a folded identity key. For each fetch the broker
+    asks host ssh, `ssh -F ~/.ssh/config -G [-p PORT] DEST "git-upload-pack 'PATH'"` (your config given explicitly,
+    `/dev/null` when you have none; `/etc/ssh/ssh_config` is not read), what it would use. The fetch's own command is
+    given as git gives it, so a rule on the command (OpenSSH 10's `Match command` and `Match sessiontype`) resolves
+    as for an ordinary fetch; a `Match exec` runs then, once for each `-G` (the fetch's own config has no `Match`
+    left), and can't see the command (ssh has no token for it). A `remote` is an `ssh://` URL, the scp form
+    `user@host:path` or `host:path`, a key `host[:port]/path` (`host:2222/x`, a port of digits, is a key), or `*`
+    alone; `*` and `?` match. **`*`** allows any remote: it is the remote a `git.fetch` request that names none was
+    granted. **The user** is the one ssh will log in as (the URL's, else your config's `User`, else your name): a
+    remote's user must be it exactly; a remote with no user allows the user ssh resolves for its host alone (your
+    config's, or your name), and on github.com, gitlab.com, codeberg.org and bitbucket.org also `git`, their one ssh
+    user. **The port** is the one ssh will connect to: a remote's port must be it; a remote with none allows the port
+    ssh resolves for the host alone (your config's `Port`, else 22), so `ssh://git@host:22/…` does not allow a host
+    your config puts on 2222. **The host** is matched, case-insensitively, against the host as the run wrote it (an
+    alias of your ssh config included); a remote whose host has `*` or `?` must also match the host name ssh resolves
+    for it, so a glob never covers an alias that leads elsewhere, and `github.com` never covers an alias `gh` for
+    it: name the alias (`gh-work:o/*`), which reaches what your config makes of it. **The path** is the one git
+    sends: an `ssh://` URL's from its `/` (`/~…` as `~…`, git's rule), the scp form's as written, so
+    `alice@host:repos/*` (under alice's home) is not `ssh://alice@host/repos/*`. It must match exactly, but for a
+    trailing `/`; a path with a `.` or `..` part is refused, so `*` never climbs out of its folder. On those four
+    forges (the host name ssh resolves), where the key alone chooses the account, a leading `/`, a `.git` suffix and
+    case are ignored as well: `git@github.com:O/R.git` is `ssh://git@github.com/o/r`. A config ssh can't read refuses
+    the fetch: `pot (work): host ssh could not read your ssh config for DEST (ssh -G exited 255)`.
+  - **Each binding's key is its own.** A fetch runs with the key (`key.file`, or the agent's keys) of the binding
+    whose remote allows it, and only that key. When several bindings allow it and their keys differ, it is refused,
+    `pot (work): the run tried git fetch URL: it matches N git.fetch bindings with different keys, so its account
+    would be a guess: narrow their remotes`; bindings that agree on the key are one. `pot why URL` decides the same
+    way, from the same code.
+  - **Host ssh runs with a config of the fetch's own** (msb network review 2): what `ssh -G` resolved, written to a
+    private file in the run's helpers folder and removed with the fetch, then read back by `ssh -G` (the user, host
+    name and port must be the ones allowed, and every option carried as resolved) before
+    `ssh -F FILE HOST git-upload-pack 'PATH'` runs; `pot why` writes and reads back the same files the same way and
+    answers as the check does (review 4). **With `key.file`** the key is the destination's one identity and public
+    key its one method (review 3), read back as written: `PreferredAuthentications publickey`, `PubkeyAuthentication yes`, `IdentitiesOnly
+    yes`, every `IdentityFile`, `CertificateFile` and `PKCS11Provider` of your config replaced by the key, and
+    `GSSAPIAuthentication no`, so neither another key nor host Kerberos stands in for it; host ssh gets no
+    `KRB5CCNAME` either. **With `key.agent`** the binding is the host's ssh identity as your config chooses it: its
+    `IdentityFile`, `IdentitiesOnly` and `CertificateFile` choose among the agent's keys, and its
+    `PreferredAuthentications` and `GSSAPIAuthentication` stay, so a host you reach with Kerberos is fetched with
+    Kerberos (the broker keeps `KRB5CCNAME` for that). **Always:** `BatchMode yes`, no connection sharing
+    (`ControlMaster no`, `ControlPath none`, `ControlPersist no`), nothing forwarded or delegated
+    (`ClearAllForwardings yes`, `ForwardAgent no`, `GSSAPIDelegateCredentials no`, `ForwardX11 no`, no
+    `LocalForward`, `RemoteForward`, `DynamicForward`), no password, keyboard-interactive or host-based login
+    (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `HostbasedAuthentication no`), `AddKeysToAgent
+    no`, no terminal, `RemoteCommand`, `LocalCommand`, `SetEnv` or tunnel, and only `GIT_PROTOCOL` sent (an ssh built
+    without GSSAPI warns of its options and goes on), at the destination and at every jump host. **Only what `-G`
+    prints faithfully is carried**, a list of
+    options (`SSH_CARRIED` in `compose.py`, each with why): the user, host name and port; the host key's checks
+    (`HostKeyAlias`, `UserKnownHostsFile`, `GlobalKnownHostsFile`, `RevokedHostKeys`, `KnownHostsCommand`,
+    `StrictHostKeyChecking`, `CheckHostIP`, `VerifyHostKeyDNS`, `UpdateHostKeys`, `HashKnownHosts`); the
+    connection's (`ProxyCommand`, `AddressFamily`, `BindAddress`, `BindInterface`, timeouts, keepalives, the
+    algorithms, `RekeyLimit`, `IPQoS`, `Compression`); `LogLevel`, `IdentityAgent` and `SecurityKeyProvider`. Any
+    other option is left at ssh's default. Each value is judged as `-G` printed it, a space at its start or end
+    kept: such a value refuses the fetch (`… can't be carried to the fetch's own config (a space at its start or
+    end): …`), as does a binding's key file named so (review 4), since a list can't show it and a trimmed value
+    could name another file. `-G` prints a known hosts list as paths joined by one space, unquoted: the list is
+    carried only when each word is an absolute path and no two words could be one path (the folder of their join
+    exists); a path with a space in it refuses the fetch, never becomes two paths. One ambiguity remains, and
+    nothing in `-G`'s output resolves it: `/a /b` is read as two paths when no folder `/a ` exists when the fetch
+    starts, though your config could have named one path `"/a /b"`, a file that can't exist there; the fetch then
+    checks host keys against `/a` and `/b`. Name no known hosts file with a space before a `/`. A value that `-G`
+    prints expanded with a `%` or `$` left in it (`UserKnownHostsFile`, `RevokedHostKeys`, `IdentityAgent`), or a
+    quote, refuses it too: `pot (work): the run tried git fetch URL: your ssh config's userknownhostsfile can't be
+    carried to the fetch's own config (a path with a space, a quote, a % or a $): …`. **A `ProxyJump`** becomes the
+    `ProxyCommand` ssh would make of it, `ssh -F FILE.jump [-l USER] [-p PORT] [-J HOPS] -W '[%h]:%p' HOP`, through
+    a config of the jump's own (review 4): `BatchMode yes`, no connection sharing, nothing forwarded or delegated
+    (`ForwardAgent no`, `GSSAPIDelegateCredentials no`, `ClearAllForwardings yes`, `ForwardX11 no`,
+    `PermitLocalCommand no`, `AddKeysToAgent no`) and no password, keyboard-interactive or host-based login, then
+    your config as it is. ssh takes an option's first value, and OpenSSH gives each hop's ssh that file, so every
+    jump host, the ones `ProxyJump` lists and the ones a jump host's own `ProxyJump` adds, is reached as your config
+    says with nothing delegated to it. A jump host authenticates as your config says, your agent's keys, its
+    `IdentityFile`s or Kerberos (with `key.file` there is no `KRB5CCNAME`, as for the destination): the binding's
+    key is the destination's account, never a bastion's. Each hop the `ProxyJump` lists is read back by `ssh -G`
+    through that file before the fetch, and the destination's read back must name that `ProxyCommand`. A
+    `ProxyCommand` of yours, for the destination or a jump host, is your command and runs as written. A hop `-G`
+    prints in a form pot doesn't read, or a run folder whose path ssh can't name in a hop's command (a space or a
+    `%`), refuses the fetch: `… your ssh config's proxyjump can't be carried …`, `… the jump host's config can't be
+    named in ssh's command …`. A read back that differs refuses it: `pot (work): the run tried git fetch URL: your
+    ssh config for it can't be pinned to its binding`.
+  - **Host ssh lives only as long as its fetch.** It runs in a process group of its own; when the fetch ends, the
+    run's end of it is gone, or the broker stops (`run` gone, or SIGTERM), the broker kills the whole group, a
+    `ProxyCommand` ssh started there included, even once ssh has exited (ssh is reaped only after: its group's id
+    can't be reused meanwhile), and reaps ssh before it takes another fetch in its place (pot-msb's
+    `--max-fetches`); on Linux ssh dies with the broker even when the broker is killed (`PR_SET_PDEATHSIG`). Once ssh
+    has closed its output it has 3 seconds to exit. The status relay's host `workmux`, and each `ssh -G`, alike.
+    The broker sets `SIGCHLD` to its default before it starts any (review 3): inherited ignored, the kernel would
+    reap ssh at its exit, unseen, and its pid, its group's id, could name another group; a worker reaped by another
+    all the same is never signalled again, its place is freed, and the log says so once.
 - **`credential`:** `pot` reads the value on the host when the run starts. With `via = "env"` (the default) it
   sets the value as the request's `env` variables. With `via = "file"` (since 0.2.0) it writes the value to
   `/run/pot/secrets/NAME`, a file of the run's own (mode 400, your user's, read-only to the run and seen by no
@@ -766,6 +857,68 @@ does not know is an error.
   locked inputs work. The run sees the whole store read-only, so it loses the `closure-store` guarantee.
   Fixed-output derivations reach the network outside the proxy. `pot explain` says both. With the capability, `nix`
   is also a command the run can start: `pot work nix flake check` runs the host's nix through the relay.
+  The run's builds are the host daemon's, and `--force-untrusted` does not sandbox them: a daemon with `sandbox` off
+  or `relaxed`, or allowed to fall back to none (`sandbox-fallback = true`), lets a build the run asks for read
+  whatever the build user can. A sandbox does the same with the host paths it binds into every build
+  (`sandbox-paths`, which `extra-sandbox-paths` adds to), that a `pre-build-hook` binds into one, or that a build
+  asks for itself (`__impureHostDeps`) under a prefix of `allowed-impure-host-deps`, which nix honours on Linux too.
+  So on Linux, on every backend (bubblewrap, the container, msb), pot reads five settings once per start, before any
+  backend's `prepare`, with the host nix it relays to (`nix config show sandbox`, then `sandbox-fallback`,
+  `sandbox-paths`, `pre-build-hook` and `allowed-impure-host-deps`, one key at a time, never the whole
+  configuration): once as the daemon reads them (the system's
+  `nix.conf`, without `NIX_CONFIG`, `NIX_CONF_DIR` or a user's file) and once as the caller's nix sets them (a
+  trusted caller's relay passes its own settings on). Unless they say `sandbox = true` and `sandbox-fallback =
+  false`, `sandbox-paths` binds only store paths (`/nix/store/HASH-NAME…`, as nix's default `/bin/sh=` busybox
+  does; a host path, optional `?` ones such as `/dev/nvidiactl?` included, or a `..` refuses), and no
+  `pre-build-hook` or `allowed-impure-host-deps` is set, the run is refused before it starts, `pot explain --backend-command` too: `pot (work):
+  the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false): a build the run asks
+  for could read the host's files. Set sandbox = true and sandbox-fallback = false, bind only store paths in
+  sandbox-paths and set no pre-build-hook or allowed-impure-host-deps in the daemon's nix.conf (NixOS:
+  nix.settings), restart the daemon (pot reads nix.conf, not the running daemon), and start the run again`. The reason is one of `… builds without its
+  sandbox: sandbox = false`, `… lets a build out of its sandbox: sandbox = relaxed`, `… builds without its sandbox
+  where it can't make one: sandbox-fallback = true`, `… binds host paths into every build's sandbox: sandbox-paths
+  has /etc` (the first such entry), `… runs a pre-build hook, which can bind host paths into a build's sandbox:
+  pre-build-hook = PATH`, `… lets a build bind host paths into its sandbox: allowed-impure-host-deps = /usr/lib`
+  (each with `, in your nix configuration` when the caller's view is the one), or `pot can't
+  read the host nix's sandbox setting` (a setting that can't be read refuses: the gate fails closed; an empty
+  `sandbox-paths`, `pre-build-hook` or `allowed-impure-host-deps` is read as none). These hold with
+  `trustDaemon = true` or without it.
+  A store path is judged where nix's bind lands, not by its spelling: nix follows the links in a source's parent
+  folders and copies a link at its last component (the link itself, which resolves inside the build's sandbox), so
+  pot resolves the parents the same way. One whose links lead out of the store refuses, `… sandbox-paths has
+  /x=/nix/store/HASH-a/link/passwd, which leads to /etc/passwd`, and so does one pot can't follow, missing (a `?` one
+  too), unreadable or a loop: `pot can't check where the host nix's sandbox-paths entry ENTRY leads (No such file or
+  directory)`.
+  **The daemon trusted (`trustDaemon = true`).** A sandbox keeps a build from the host's files, not from the daemon's
+  authority: a run's builds run with the host daemon's authority and environment. A fixed-output build (a fetcher)
+  gets the daemon's own environment variables that it names in `impureEnvVars`, such as a proxy with credentials in
+  it, and the values of the daemon's `impure-env`; remote `builders` build it on other machines; a `post-build-hook`
+  runs as root on its outputs (signing or publishing them, say), and a `diff-hook` (with `run-diff-hook`) outside
+  the sandbox. pot can't read the daemon's environment, so it doesn't judge these: the relay starts only when every
+  nix binding of the run says the root trusts the daemon with all of it, `trustDaemon = true` (the binding that
+  matched, by its selector, such as `nix."*"`). Only set it for a daemon you trust with that. With it, `builders`,
+  `post-build-hook`, `diff-hook` and `impure-env` are the daemon's to set; the sandbox's settings above are checked
+  with it or without it, first. Without it, the run is refused before it starts, `pot explain --backend-command`
+  too: `pot (work): the nix binding is refused (bindings.nix."*" does not mark the host's nix daemon trusted
+  (trustDaemon = true)): the run's builds run with that daemon's authority and environment: a fixed-output build
+  can read the daemon's environment (a proxy's credentials, say) and its impure-env, remote builders build on other
+  machines, and a post-build-hook or diff-hook acts on the build's outputs. If you trust the daemon with that, set
+  trustDaemon = true on the nix binding (nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }) and start
+  the run again`. The opt-in lives in the root, not in policy.json: pot's core checks it before any backend's
+  `prepare`, for bubblewrap, the container and msb alike, and on macOS too, whether or not nix is on the `PATH`
+  (without it, a trusted binding's run stops on the relay's own message, `the nix capability's relay needs nix on
+  the host's PATH`). pot finds the host's nix once per start: the gate reads that nix's settings, and the relay runs
+  that same nix (launch.json's `hostTools.nix`), never one found again later.
+  `pot explain` adds `; refused, no run starts (REASON)` to the capability's row, and `pot why nix` says `nix is not
+  in a run here: the nix binding is refused (REASON)`. The gate reads nix's configuration files, not the running
+  daemon, which read them when it started: a daemon started before `nix.conf` last changed can still run under the
+  older settings the gate no longer sees, so after changing `nix.conf` restart the daemon (as root, `systemctl
+  restart nix-daemon`) before starting a run. What else the reading can't see: a daemon started with other
+  settings than its `nix.conf` (its command line, its own `NIX_CONFIG` or `NIX_CONF_DIR`), one restarted with
+  other settings after the start, a store other than the local daemon's (`NIX_REMOTE=ssh-ng://…`: the remote
+  machine's settings), and a policy handed to a backend's `prepare` by hand, not by pot. macOS reads none of the
+  sandbox's settings and keeps its note instead (`nix builds run unsandboxed`): its daemon builds unsandboxed by
+  default. It needs `trustDaemon = true` all the same.
 
 ### Bindings
 
@@ -778,7 +931,7 @@ no binding is inert: the startup line notes `CAPABILITY: no binding`, and `pot e
 programs.pot.bindings = {
   "status.relay"."*" = { workmux = true; };
   "git.fetch"."ssh://forgejo@platform-vm:2222/*" = { broker = "git"; key.agent = true; };
-  nix."*" = { via = "daemon-untrusted"; };
+  nix."*" = { via = "daemon-untrusted"; trustDaemon = true; };
   credential."api.anthropic.com kit=claude-code@personal" = {
     via = "env"; from.file = "~/.config/pot/claude-token-personal"; };
   mcp.metamcp = { url = "https://mcp.example.com/mcp"; via = "env"; env = "METAMCP_API_KEY";
@@ -790,7 +943,7 @@ programs.pot.bindings = {
 |---|---|
 | `status.relay` | `workmux = true` |
 | `git.fetch` | `broker = "git"`; `key.agent = true` or `key.file = "~/…"` |
-| `nix` | `via = "daemon-untrusted"` |
+| `nix` | `via = "daemon-untrusted"`; `trustDaemon = true`, which the relay needs: the root trusts the host's nix daemon with the run's builds, its environment, remote builders and hooks ([the nix capability](#capabilities)) |
 | `credential` | `via = "env"` (the default: the variables hold the value) or `"file"` (each variable names a file that holds it, in `/run/pot/secrets`); `from.file = "~/…"` or `from.envFile = "~/…"` (a [key file](#key-files)), or `from.env = "NAME"` (the host's variable); `refresh`, the host command that the startup line names when the variables are unset or expired. `via = "proxy"` is refused: `… 1a carries env and file (proxy comes in a later release)` (the message's `1a` is this release). |
 | `mcp` | `url`; `via = "env"` or `"file"`, as for `credential`; `env`, the variable that holds the key; `from.file` (a [key file](#key-files)) and the other `from` forms; `header` (default `"Authorization"`) and `scheme` (default `"Bearer"`; `""` sends the bare key) |
 
@@ -1207,9 +1360,10 @@ refused before any clone or run folder exists: `pot (work): the msb backend runs
 CMD, or pot --clone CMD` (exit 2). Its probe runs for every run, never from a cache, as KVM's and msb's state can
 change under one build; when it proves nothing (KVM can't be opened, the pinned msb is not there), the run stops
 as the container's does: `pot (vm): the msb backend (context vm (backend = "msb")) proves nothing here: /dev/kvm:
-…. No run starts under it, …`. In this release it is offline and carries out no binding: a context with network
-reach, a credential, MCP, state mounts or `read`/`write` items is refused by the backend's prepare
-([msb.md](msb.md)). The run's commits come back as git bundles, which the host validates and stages as it stages a
+…. No run starts under it, …`. Since the network slice (unreleased) its network goes through pot's proxy, as
+bubblewrap's does (denials on the exit line and in `pot runs`), and it carries out the `status.relay`, `git.fetch` and
+`nix` bindings over vsock; a credential, MCP, a secret variable, state mounts or `read`/`write` items are still refused
+by the backend's prepare ([msb.md](msb.md#the-network-and-the-relays)). The run's commits come back as git bundles, which the host validates and stages as it stages a
 bubblewrap clone's (`core/msblook.py`); what the run left uncommitted stays on the VM's disk and is discarded with
 it: the exit line and `pot runs ID` say `N uncommitted (discarded with the VM)`, not `they stay in the clone`.
 
@@ -1246,9 +1400,10 @@ scope. It lacks `separate-kernel` and `nest`. Every run gets `--disable-userns`.
 
 The msb backend proves `separate-kernel` (KVM and the pinned guest kernel; each run checks that the guest's boot and
 kernel are not the host's before the command starts), `own-netns`, `own-pidns`, `no-tiocsti`, `local-listen` and
-`same-path-clone`, and `closure-store` where its probe lists it ([msb.md](msb.md)). It lacks `in-place` (clones
+`same-path-clone`, `closure-store` where its probe lists it (a nix run drops it, as bubblewrap's does), and
+`private-proxy` where the root's network programs are there ([msb.md](msb.md#probe)). It lacks `in-place` (clones
 only), `protected-as-mounts` (protected paths are still read-only bind mounts in the guest, made by the guest's root,
-which the run's user can't undo), `private-proxy` (it has no proxy: offline), `root-files`, `resource-limits` (the
+which the run's user can't undo), `root-files`, `resource-limits` (the
 VM has its own `cpus`, `memory`, `disk` and `maxDuration` instead) and `nest`.
 
 Seatbelt (macOS) proves `closure-store`, `no-tiocsti`, `in-place` and `private-proxy`. It lacks `own-netns`,
@@ -1501,7 +1656,7 @@ every repository, and leaves that part out when the context includes none.
 | A program not in the run | `pot (work): no-such-tool-x is not in this run.` (on the host, `… is not in a run here, nor on the host's PATH.` when the host lacks it too, then `  install it (for a repository's own tools, its package manager), then:`), then the `one run:` and `permanent:` lines ([below](#pot-why-answers)) |
 | A kit command | `claude is claude-code@personal's command: pot claude`. A name that is also a workspace path (`nix`) gets both answers, command first. |
 | A variable that a binding carries | `CLAUDE_CODE_OAUTH_TOKEN is carried by claude-code@personal's credential (env ~/.config/pot/claude-token-personal (the run holds it)), in pot claude runs`. It never suggests `--env`. |
-| `nix`, in a run with the `nix` capability | `nix is in this run: the host's nix, through the nix capability's relay` |
+| `nix`, in a run with the `nix` capability | `nix is in this run: the host's nix, through the nix capability's relay`; on the host, where the daemon builds without its sandbox, `pot (work): nix is not in a run here: the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false)` ([the nix capability](#capabilities)) |
 | A file `pot` generates | `/etc/passwd is readable: pot generates it for each run` |
 | A store path | `… is readable: in the store, which this run sees as its closure (another path is absent)`; in a run with `nix`, `… which this run sees whole` |
 | A path a request reads | `~/src/agent-skills is readable: read ~/src/agent-skills (claude-code@personal)` |
@@ -1513,7 +1668,8 @@ every repository, and leaves that part out when the context includes none.
 `{ "version": 1, "target", "kind", "reach", "reached", "context", "text" }`. It exits 0 when the target is reached,
 1 when it is not. `kind` is `network` (a host, `HOST:PORT`, or an `https://`, `http://` or `git://` URL, reached
 when an effective network item matches), `git.fetch` (an `ssh://` URL or the scp form, reached when a `git.fetch`
-binding covers its remote) or `file` (a `file://` URL or a path, reached when the run sees it: in a workspace,
+binding's remote allows it as the broker would: [what ssh would reach, and the path](#capabilities), through your
+ssh config on the host) or `file` (a `file://` URL or a path, reached when the run sees it: in a workspace,
 granted, generated, in the store or under `/run/pot`; not when hidden, not in the run, or requested but not
 granted). pot classifies the target once, for the text answer and for `--json`, so a git URL never gets a path's
 answer. A bare word that names an existing path (`flake.nix`, a folder `nix`) is answered as a path only, in text
@@ -1524,7 +1680,15 @@ then as the path when one of that name exists; `--json` refuses it (so `pot why 
 usage error (exit 2):
 `pot why --json answers a host, HOST:PORT, a git URL or a path; X is none (pot why X explains it)`. The git.fetch answers
 in `text`: `KEY is a bound git.fetch remote: a fetch goes through the ssh broker`, and
-`pot (work): KEY is not a bound git.fetch remote, so a fetch from it is refused`. This is the contract
+`pot (work): KEY is not a bound git.fetch remote, so a fetch from it is refused`, and, when bindings with different
+keys allow it, `pot (work): KEY matches N git.fetch bindings with different keys, so a fetch from it is refused (its
+account would be a guess): narrow their remotes`. When it can't tell, it says so and the URL is not reached, as the
+broker would refuse it (msb network review 3): `pot (work): KEY: can't tell: ssh -G exited 255 reading your ssh
+config (PATH)`, `pot (work): KEY: can't tell: no ssh on this PATH to read your ssh config`, for a config the
+broker can't carry, `pot (work): KEY: refused: your ssh config's … can't be carried …`, and, since it writes the
+fetch's own config and reads it back as the broker does (msb network review 4), `pot (work): KEY: refused: your ssh
+config for it can't be pinned to its binding` and `pot (work): KEY: refused: ssh -G exited 255 reading the fetch's
+own ssh config back`. This is the contract
 [run-env/1](../../contracts/run-env-1.md#pot-why-target---json); `tuteur check` (graft's `graft check` before it) asks it inside a run.
 
 #### pot why answers
@@ -1899,7 +2063,7 @@ bindings   credential api.anthropic.com kit=claude-code@flexion: file ~/.config/
            credential llm.cloud.flexion.us kit=claude-code@flexion-gateway: file ~/.config/flexion-gateway/key (present, 0600)
            git.fetch ssh://forgejo@platform-vm:2222/*: ssh agent (SSH_AUTH_SOCK unset in this shell: a run started here can't fetch; one from a shell with an ssh agent can)
            mcp sessions: env from file ~/.config/pot/metamcp.env (present, 0600)
-           nix *: daemon-untrusted (nix on PATH)
+           nix *: daemon-untrusted, the daemon trusted (nix on PATH)
            status.relay *: workmux on PATH; this shell is not in tmux
 instances  claude-code: flexion, flexion-bedrock, flexion-gateway, personal (default)
            this shell's variables select claude-code@personal (the default: no instance matches)
@@ -1940,6 +2104,9 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   variable of the shell doctor runs in, not of the host: unset there (an agent's shell often has no agent), its row is a
   note naming the binding, `… ssh agent (SSH_AUTH_SOCK unset in this shell: …)`, not a mark, so doctor stays ok.
   One whose key is a file says so, `… key file ~/.ssh/KEY (not the ssh agent)`, and makes no `SSH_AUTH_SOCK` claim.
+  A `nix` binding without `trustDaemon = true` is marked, since every run with nix is refused: `… daemon-untrusted
+  (nix on PATH); the root doesn't trust the host's nix daemon (trustDaemon = true): runs with nix are refused`, its
+  fix `trustDaemon = true on the binding, if you trust the daemon with the runs' builds (pot.md: the nix capability)`.
 - `instances`: each agent kit's instances, and which one this shell's variables select; `none (no kit of this root
   has instances)`.
 - `workspace` appears only inside a repository (it builds the repo kit, cached): its name and identity, its repo
@@ -2297,7 +2464,10 @@ path:
 | Afterwards | The exit line lists the run's denials, each with its fix. |
 
 Under tmux, the live message is `tmux display-message -t <pane> -d 5000`, once for each new host and port:
-`pot (work): the run tried HOST:PORT (not in this run) · pot why HOST`.
+`pot (work): the run tried HOST:PORT (not in this run) · pot why HOST`. At most 3 show in 10 seconds; the rest are
+said in one message when the 10 seconds end. The proxy lists 256 refused destinations, in the denials file and on
+the exit line, and counts the rest; its log stops at 4 MiB ([the container backend's proxy](container.md#the-network)
+has the bounds).
 
 The proxy answers a refused request with `HTTP/1.1 403 Forbidden (pot: not in this run)`.
 `/run/pot/README.md` tells a reader inside that `CONNECT … 403`, `tunnel failed` or
@@ -2701,7 +2871,8 @@ Seatbelt has no mounts, so links and path rules stand in for them:
   is a host call.
 - **No resource limits:** `resources  none (Seatbelt has none)`, and a context that requires them exits 125.
 - **The nix capability** relays to the host's daemon, which on macOS builds unsandboxed by default; the startup
-  line says `nix builds run unsandboxed (the host's daemon, on macOS)`.
+  line says `nix builds run unsandboxed (the host's daemon, on macOS)`. The relay needs `trustDaemon = true`, as
+  on Linux ([the nix capability](#capabilities)).
 - **The claude-code kit** sets `CLAUDE_CODE_TMPDIR=~/.tmp` on macOS: Claude's own `/tmp/claude-UID` is the host's.
 - **A redirected output** (`pot CMD > out.txt`) is allowed by its path: some programs (GNU `cat`) write through a
   path check, not only the descriptor.

@@ -3981,6 +3981,45 @@ struct Relays {
 
 const RELAY_CAPS: &[&str] = &["status.relay", "git.fetch", "nix"];
 
+/// The fake host ssh's body (msb network review 2, finding 1): it answers the broker's `ssh -G` from its -F config and
+/// its arguments (user, hostname, port, the identities and methods), as host ssh would, with shell builtins only; for a fetch it
+/// logs its arguments and its config's batchmode, controlmaster and identities to `@LOG@` (`ARGS | KEY VALUE …`),
+/// leaving the remote command in `$1`.
+const FAKE_SSH: &str = r#"all=$*
+conf=/dev/null port= dest= g=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -F) conf=$2; shift 2 ;;
+    -p) port=$2; shift 2 ;;
+    -G) g=1; shift ;;
+    --) dest=$2; shift 2; break ;;
+    *) shift ;;
+  esac
+done
+u= h= p= only=no ids= seen= pa= pk=
+while read -r k v; do
+  case $k in
+    user) u=${u:-$v} ;;
+    hostname) h=${h:-$v} ;;
+    port) p=${p:-$v} ;;
+    identitiesonly) only=$v ;;
+    preferredauthentications) pa=${pa:-$v} ;;
+    pubkeyauthentication) pk=${pk:-$v} ;;
+    identityfile) ids="$ids
+identityfile $v" ;;
+  esac
+  case $k in batchmode|controlmaster|identityfile|identitiesonly) seen="$seen $k $v" ;; esac
+done < "$conf"
+case $dest in *@*) u=${dest%@*} ;; esac
+if [ -n "$g" ]; then
+  printf 'user %s\nhostname %s\nport %s\ncontrolmaster false\nidentitiesonly %s%s\n' "${u:-git}" "${h:-${dest#*@}}" "${port:-${p:-22}}" "$only" "$ids"
+  [ -z "$pa" ] || echo "preferredauthentications $pa"
+  [ -z "$pk" ] || echo "pubkeyauthentication $pk"
+  exit 0
+fi
+printf '%s |%s\n' "$all" "$seen" >> @LOG@
+"#;
+
 /// A run folder whose policy has the bindings CAPS (of `RELAY_CAPS`): the config names pot's broker and shim, with
 /// python, and the shim's closure; launch.json's hostTools a fake ssh (it runs git-upload-pack on this host for the
 /// path asked, and logs its arguments), a fake workmux (it logs its arguments and `TMUX_PANE`) and the host's real nix; its
@@ -4037,8 +4076,8 @@ fn relay_world(name: &str, engine: &str, program: &str, argv: &[&str], caps: &[&
     fs::write(
         &ssh,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nfor a; do last=$a; done\neval \"exec $last\"\n",
-            ssh_log.display()
+            "#!/bin/sh\n{}eval \"exec $1\"\n",
+            FAKE_SSH.replace("@LOG@", &ssh_log.display().to_string())
         ),
     )
     .unwrap();
@@ -4185,13 +4224,14 @@ o=$(nix build --no-link --print-out-paths --impure --expr 'derivation {{ name = 
     );
     let ssh = fs::read_to_string(&w.ssh_log).unwrap();
     let first = ssh.lines().next().unwrap_or_default();
+    // the request's own config (msb network review 2, finding 1): the binding's key alone, batch mode, no sharing
     assert!(
-        first.starts_with("-o BatchMode=yes -o SendEnv=GIT_PROTOCOL"),
+        first.starts_with("-F ") && first.contains(" -- fake.example git-upload-pack "),
         "{ssh}"
     );
     assert!(
-        first.contains(&format!(
-            "-i {} -o IdentitiesOnly=yes git@fake.example",
+        first.ends_with(&format!(
+            "| batchmode yes controlmaster no identityfile {} identitiesonly yes",
             w.key.display()
         )),
         "{ssh}"

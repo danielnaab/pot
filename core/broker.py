@@ -1,72 +1,348 @@
 """pot's host-side broker for one run: the status.relay and git.fetch bindings (design §6.3, §8).
 
-Usage: broker.py --context NAME --denials FILE [--status SOCK --workmux BIN [--pane PANE]]
-                 [--git SOCK --ssh BIN [--key-file F] --remote PATTERN...]
+Usage: broker.py --context NAME --denials FILE [--status SOCK --workmux BIN [--pane PANE] [--max-status N]]
+                 [--git SOCK --ssh BIN (--binding --remote PATTERN... [--key-file F])... [--max-fetches N]]
 
 status.relay: the run's `workmux` shim sends one JSON line, its argv. Only `set-window-status` and
   `register-agent` are forwarded, to host workmux, aimed at the pane that launched the run (its
   TMUX_PANE, read by pot at start, never from the run). Each argument is cut to printable text.
 git.fetch: the run's ssh shim (GIT_SSH_COMMAND) sends one JSON line, {argv, protocol}; the broker
-  parses ssh's arguments itself, allows only `git-upload-pack '<path>'` to a URL matching a bound
-  remote pattern, answers "OK" or "ERR <why>", then runs host ssh (the agent's keys, or the
-  binding's key file) and relays the stream. Push is from the host until phase 2.
-It exits when pot's backend, its parent, is gone. Sockets are relative paths in the run directory
-(AF_UNIX allows 108 bytes).
+  parses ssh's arguments itself, allows only `git-upload-pack '<path>'`, answers "OK" or "ERR <why>", then runs host
+  ssh and relays the stream. Push is from the host until phase 2. Each `--binding` opens one git.fetch binding: the
+  `--remote` patterns and the `--key-file` (none: the agent's keys) after it are that binding's.
+  What ssh would reach is what is allowed (msb network review 2, finding 1): the broker asks host ssh, `ssh -F CONFIG
+  -G [-p PORT] DEST`, CONFIG the caller's ~/.ssh/config given explicitly (its HOME's; /dev/null when there is none:
+  compose.ssh_user_config), for the user, host name and port it would use, and a binding allows the request when one
+  of its patterns allows those and the path (compose.fetch_allows). When bindings with different keys all allow it,
+  it is refused (`… matches N git.fetch bindings with different keys …`): which account a fetch uses is never a guess
+  (review 1, finding 1). Then ssh runs with a config of the request's own (compose.ssh_pin, a private file in the
+  working folder, removed with the request): what -G resolved, the binding's key its only identity (none: the
+  agent's, as the config chooses), no connection sharing, and checked by a second -G before ssh starts, as pot why
+  checks it (review 4, finding 7). A ProxyJump's hosts are reached through a config of the jump's own, your config
+  after pins that forward and delegate nothing, each hop read back by -G too (review 4, finding 4). With a key
+  file, public key is the one method (no GSSAPI, password, keyboard-interactive or host-based login) and ssh gets no
+  KRB5CCNAME; nothing is ever delegated; only the options compose.SSH_CARRIED lists are carried, and a value -G
+  can't print faithfully (a known hosts path with a space) refuses the fetch (review 3, findings 1 and 6). Each -G
+  is given the fetch's command, as git gives it (review 3).
+--max-status N, --max-fetches N (opt-in; pot-msb passes them, since each request starts a host process outside the
+  VM's memory cap): a request read and allowed while N of its kind run is answered "ERR busy: N … at once" and
+  closed, before workmux or ssh starts. Without them there is no limit. At most RESOLVE_MAX `ssh -G` run at once,
+  whatever the flags: a request waits for its turn.
+Workers (host ssh, its -G, host workmux; finding 2): each leads a process group of its own and, on Linux, dies with
+  the broker (PR_SET_PDEATHSIG). On every way out of its request (its end, the run's end of the socket gone, an error,
+  cancellation) its whole group is killed, then it is reaped, before its place is free, so a limit bounds live
+  processes. A worker is never reaped before its group is killed (review 2, finding 4): its exit is seen without
+  reaping it (a pidfd, or waitid with WNOWAIT), so its group's id, its pid, can't be reused while the group is
+  signalled, and what it started there (an ssh ProxyCommand) is killed with it, even after it exited. Once ssh has
+  closed its output, the broker waits POST_EOF seconds for it to exit, then kills its group. SIGCHLD is set to its
+  default first (review 3, finding 5); a worker reaped by another all the same (ECHILD) is never signalled again. On SIGTERM or SIGINT, or
+  once pot's backend, its parent, is gone, the broker kills and reaps every worker, then exits. Workers keep the
+  broker's working folder. Sockets are relative paths in the run directory (AF_UNIX allows 108 bytes).
+Bounded (msb network review 1, finding 4): each refusal is written to the denials once, at most DENIED_MAX of them,
+  then one line saying the rest are not listed; its log (stderr) stops at LOG_MAX bytes with one line, "log full".
+  An error at a request (a malformed one), or in the event loop, is one line of that log, never a traceback (review
+  2, finding 6).
 """
 import asyncio
-import fnmatch
 import json
 import os
 import re
+import select
+import signal
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from compose import normalise_origin, pattern_key  # noqa: E402
+import compose as C  # noqa: E402
 
-A = {"remote": []}
+
+def usage(why):
+    print(f"broker.py: {why}", file=sys.stderr)
+    sys.exit(2)
+
+
+A = {}
+BINDINGS = []  # git.fetch's, in order: {"remotes": [PATTERN], "key": FILE or None (the agent's keys)}
 args = sys.argv[1:]
 while args:
     k = args.pop(0)
+    if k == "--binding":
+        BINDINGS.append({"remotes": [], "key": None})
+        continue
+    if not args:
+        usage(f"{k} needs a value")
+    v = args.pop(0)
+    if k in ("--remote", "--key-file") and not BINDINGS:
+        usage("--remote and --key-file follow --binding (one git.fetch binding each)")
     if k == "--remote":
-        A["remote"].append(args.pop(0))
+        BINDINGS[-1]["remotes"].append(v)
+    elif k == "--key-file":
+        if BINDINGS[-1]["key"] is not None:
+            usage("one --key-file per binding")
+        BINDINGS[-1]["key"] = v
     else:
-        A[k[2:]] = args.pop(0)
+        A[k[2:]] = v
 STATUS_ALLOW = ("set-window-status", "register-agent")
 SSH_OPTS_WITH_VALUE = {"-p", "-o", "-l", "-i", "-F", "-J", "-c", "-m", "-b", "-E"}
+LIMITS = {"status": (A.get("max-status"), "status updates"), "git": (A.get("max-fetches"), "fetches")}
+PLACES = {}  # kind: asyncio.Semaphore, made in main() (inside the running loop)
+WORKERS = set()  # the live workers (Worker), each the leader of a process group of its own, unreaped
+BROKER = os.getpid()
+SSH_CONFIG = C.ssh_user_config(os.environ.get("HOME"))  # the caller's, given to ssh explicitly (-F)
+RESOLVE_MAX, RESOLVE_TIME = 2, 5    # `ssh -G` at once, and the seconds one may take
+POST_EOF = 3                        # the seconds ssh may live once it has closed its output
+RESOLVING = []                      # RESOLVE_MAX's asyncio.Semaphore, made in main()
+
+
+def _pdeathsig():
+    """A preexec function that has the worker killed when the broker dies: prctl(PR_SET_PDEATHSIG, SIGKILL) through
+    libc. None off Linux (macOS has no prctl: there the broker's own stopping, on SIGTERM or its parent gone, is all)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (OSError, AttributeError, ImportError):
+        return None
+
+    def preexec():
+        # In the child, between fork and exec. PR_SET_PDEATHSIG fires when the *thread* that forked the child ends,
+        # not the process: the broker forks only from its one asyncio thread, which lives as long as it does. The
+        # child calls nothing here but prctl and getppid. The broker already gone before prctl took effect: the
+        # child is init's, and exits at once.
+        prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        if os.getppid() != BROKER:
+            os._exit(1)
+    return preexec
+
+
+PREEXEC = _pdeathsig()
+
+
+class Worker:
+    """A worker process (spawn's), never reaped before stop(): its exit is watched through a pidfd (Linux), else by
+    waitid with WNOWAIT, and both leave it a zombie, so its pid, its group's id, is not reused until stop() has killed
+    the group and reaped it (msb network review 2, finding 4). stdin and stdout are asyncio streams when PIPE."""
+
+    def __init__(self, popen):
+        self.popen, self.pid = popen, popen.pid
+        self.stdin = self.stdout = None
+        self.transports = []
+        self.returncode = None
+        self.exited = asyncio.Event()
+        self.reaped = False
+        self.lost = False   # reaped by another (ECHILD): its pid, the group's id, is no longer ours to signal
+        self.watch = asyncio.ensure_future(self._watch())
+
+    async def _watch(self):
+        try:
+            fd = os.pidfd_open(self.pid)
+        except (AttributeError, OSError):
+            fd = None
+        if fd is not None:
+            loop = asyncio.get_running_loop()
+            ready = loop.create_future()
+            loop.add_reader(fd, lambda: ready.done() or ready.set_result(None))
+            try:
+                await ready
+            finally:
+                loop.remove_reader(fd)
+                os.close(fd)
+        try:
+            if fd is None:
+                while not os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    await asyncio.sleep(0.05)
+            info = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+            self.returncode = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+        except ChildProcessError:
+            # ECHILD: reaped by another (the kernel, were SIGCHLD ignored; main() resets it): ended, and its group's
+            # id may already name another group, so it is never signalled (msb network review 3, finding 5)
+            self.lost = True
+            lost_worker()
+        self.exited.set()
+
+    async def wait(self):
+        await self.exited.wait()
+        return self.returncode
+
+
+async def spawn(*cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=None):
+    """A worker: CMD as the leader of a process group of its own (it and whatever it starts are killed together),
+    dying with the broker, its stderr discarded. Every worker is ended with stop()."""
+    p = subprocess.Popen(cmd, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL, env=env,
+                         start_new_session=True, preexec_fn=PREEXEC)
+    w = Worker(p)
+    WORKERS.add(w)
+    try:
+        loop = asyncio.get_running_loop()
+        if p.stdout is not None:
+            w.stdout = asyncio.StreamReader()
+            t, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(w.stdout), p.stdout)
+            w.transports.append(t)
+        if p.stdin is not None:
+            t, proto = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, p.stdin)
+            w.transports.append(t)
+            w.stdin = asyncio.StreamWriter(t, proto, None, loop)
+    except BaseException:
+        await stop(w)
+        raise
+    return w
+
+
+async def stop(p):
+    """A worker's whole group killed, whether or not the worker has exited (it is unreaped, so the group's id is still
+    its own), then the worker reaped and its pipes closed."""
+    if p is None or p.reaped:
+        return
+    if not p.lost:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    await p.wait()
+    if not p.lost:
+        try:
+            os.waitpid(p.pid, 0)
+        except ChildProcessError:
+            p.lost = True
+            lost_worker()
+    p.reaped = True
+    p.popen.returncode = -1 if p.returncode is None else p.returncode  # reaped: subprocess never waits for it
+    for t in p.transports:
+        t.close()
+    WORKERS.discard(p)
+
+
+class Busy(Exception):
+    pass
+
+
+async def take(kind):
+    """A place for one request of this kind (None without a limit), never waited for: Busy when all are taken.
+    Release it with free(), after the request's worker is stopped."""
+    sem = PLACES.get(kind)
+    if sem is None:
+        return None
+    if sem.locked():
+        raise Busy(f"busy: {LIMITS[kind][0]} {LIMITS[kind][1]} at once")
+    await sem.acquire()  # free, so it returns at once: nothing else ran since locked()
+    return sem
+
+
+def free(sem):
+    if sem is not None:
+        sem.release()
 
 
 def clean(s, n=200):
     return "".join(c for c in str(s) if c.isprintable())[:n]
 
 
+DENIED, DENIED_MAX = set(), 256     # the refusals written to the denials: proxy.py's bound
+LOG_MAX = 4 << 20                   # the log's bytes
+LOGGED = [0, False]                 # bytes written, full
+
+
 def note(what):
-    """The broker's log (the run directory's bindings.log, host-written)."""
-    print(clean(what, 500), file=sys.stderr, flush=True)
+    """The broker's log (the run directory's bindings.log, host-written): up to LOG_MAX bytes, then "log full"."""
+    if LOGGED[1]:
+        return
+    line = clean(what, 500)
+    n = len(line.encode()) + 1
+    if LOGGED[0] + n > LOG_MAX - len("broker: log full\n"):
+        LOGGED[1], line = True, "broker: log full"
+    LOGGED[0] += n
+    print(line, file=sys.stderr, flush=True)
+
+
+def lost_worker():
+    """A worker reaped by another (ECHILD), said once in the log: its group was not signalled."""
+    if not LOST[0]:
+        LOST[0] = True
+        note("broker: a worker was reaped by another process (SIGCHLD ignored?): its group is not signalled")
+
+
+LOST = [False]
 
 
 def denied(what):
     note(f"refused: {what}")
-    if A.get("denials"):
-        with open(A["denials"], "a") as f:
-            f.write(clean(f"pot ({A.get('context')}): {what}", 500) + "\n")
+    text = clean(f"pot ({A.get('context')}): {what}", 500)
+    if not A.get("denials") or text in DENIED or len(DENIED) > DENIED_MAX:
+        return
+    if len(DENIED) == DENIED_MAX:
+        DENIED.add(None)    # past the bound: said once
+        text = f"pot ({A.get('context')}): the run was refused more than {DENIED_MAX} times: the rest are not listed here."
+    else:
+        DENIED.add(text)
+    with open(A["denials"], "a") as f:
+        f.write(text + "\n")
+
+
+def guarded(kind, handler):
+    """HANDLER (a request's) with whatever it did not expect caught at the request's boundary: one line of the log,
+    its type (never the run's bytes), and the run's end closed (msb network review 2, finding 6)."""
+    async def run(r, w):
+        try:
+            await handler(r, w)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 (the boundary)
+            note(f"{kind}: error: {type(e).__name__}")
+        finally:
+            w.close()
+    return run
+
+
+def loop_error(loop, context):
+    """The event loop's errors (a callback's, a transport's): one line of the capped log, never a traceback."""
+    e = context.get("exception")
+    note(f"broker: error: {type(e).__name__ if e else 'loop'}: {clean(context.get('message'), 120)}")
+
+
+async def until_exit(p, r):
+    """True once worker P exits; False if R (the shim, which sent its one line and waits for the answer) ends
+    first: the shim is gone."""
+    done = asyncio.ensure_future(p.wait())
+    try:
+        while True:
+            more = asyncio.ensure_future(r.read(1))
+            await asyncio.wait({done, more}, return_when=asyncio.FIRST_COMPLETED)
+            if done.done():
+                more.cancel()
+                return True
+            if not more.result():
+                return False
+    finally:
+        done.cancel()
 
 
 async def status(r, w):
+    place = p = None
     try:
         argv = json.loads(await r.readline())
         ok = isinstance(argv, list) and argv and argv[0] in STATUS_ALLOW and len(argv) <= 8
-        note(f"status.relay {'relayed' if ok else 'refused'}: {' '.join(clean(a, 40) for a in (argv or [])[:3])}")
+        if ok:
+            place = await take("status")
+        said = argv[:3] if isinstance(argv, list) else ["(not a list)"]
+        note(f"status.relay {'relayed' if ok else 'refused'}: {' '.join(clean(a, 40) for a in said)}")
         if ok and A.get("pane"):
-            p = await asyncio.create_subprocess_exec(A["workmux"], *[clean(a) for a in argv],
-                                                     env={**os.environ, "TMUX_PANE": A["pane"]},
-                                                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                                                     stderr=asyncio.subprocess.DEVNULL)
-            await p.wait()
+            p = await spawn(A["workmux"], *[clean(a) for a in argv], env={**os.environ, "TMUX_PANE": A["pane"]})
+            if not await until_exit(p, r):
+                return  # the shim is gone: workmux is stopped below
         w.write(b"OK\n" if ok else b"ERR only set-window-status and register-agent are relayed\n")
+        await w.drain()
+    except Busy as e:
+        note(f"status.relay {e}")
+        w.write(f"ERR {e}\n".encode())
         await w.drain()
     except (ValueError, OSError):
         pass
-    w.close()
+    finally:
+        await stop(p)
+        free(place)
+        w.close()
 
 
 def parse_ssh(argv):
@@ -90,58 +366,161 @@ def parse_ssh(argv):
     raise ValueError("no command")
 
 
-async def pipe(r, w, eof=None):
+async def pipe(r, w):
+    """R into W until R ends, then W closed. False when writing W failed (its reader is gone)."""
+    ok = True
     try:
         while data := await r.read(65536):
             w.write(data)
             await w.drain()
     except (OSError, ConnectionError):
-        pass
+        ok = False
     finally:
-        if eof:
-            eof()
-        else:
-            w.close()
+        w.close()
+    return ok
+
+
+async def hangup(w):
+    """Returns once the run's end has closed the socket entirely (POLLHUP; a half-close, the shim's EOF once git is
+    done sending, is not one), polled: so a run gone while ssh sends nothing is found too. Never returns where the
+    socket has no fd to ask."""
+    sock = w.get_extra_info("socket")
+    fd = sock.fileno() if sock is not None else -1
+    if fd < 0:
+        await asyncio.Event().wait()
+    poll = select.poll()
+    poll.register(fd, 0)
+    while not any(ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL) for _, ev in poll.poll(0)):
+        await asyncio.sleep(0.2)
+
+
+def shown(dest, port, path):
+    """A request as a URL: ssh:// for an absolute path (or with a port), the scp form for a relative one."""
+    if path.startswith("/"):
+        return f"ssh://{dest}{':' + port if port else ''}{path}"
+    return f"ssh://{dest}:{port}/{path}" if port else f"{dest}:{path}"
+
+
+async def resolve(dest, port=None, conf=None, command=None):
+    """`ssh -G` for DEST (and PORT) and the fetch's COMMAND through CONF (default: the caller's config),
+    compose.ssh_g_parse's dict, from a worker stopped before this returns. PermissionError when ssh fails or takes
+    longer than RESOLVE_TIME."""
+    p = None
+    async with RESOLVING[0]:
+        try:
+            p = await spawn(*C.ssh_g_argv(A["ssh"], conf or SSH_CONFIG, dest, port, command), stdout=subprocess.PIPE)
+            out = await asyncio.wait_for(p.stdout.read(), RESOLVE_TIME)
+            rc = await asyncio.wait_for(p.wait(), RESOLVE_TIME)
+        except asyncio.TimeoutError:
+            raise PermissionError(f"host ssh took over {RESOLVE_TIME} s to read your ssh config for {clean(dest)}") from None
+        finally:
+            await stop(p)
+    if rc != 0:
+        how = f"ssh -G exited {rc}" if rc is not None else "ssh -G's exit was lost"
+        raise PermissionError(f"host ssh could not read your ssh config for {clean(dest)} ({how})")
+    return C.ssh_g_parse(out.decode("utf-8", "replace"))
+
+
+def key_for(req, url):
+    """The key (a file, or None: the agent's keys) of the git.fetch bindings that allow this request, which must
+    agree on it (compose.fetch_select, as pot why decides)."""
+    allow, keys = C.fetch_select(BINDINGS, req)
+    if not allow:
+        raise PermissionError(f"the run tried git fetch {clean(url)} (not a bound git.fetch remote): pot why {clean(req['host'])}")
+    if len(keys) > 1:
+        raise PermissionError(f"the run tried git fetch {clean(url)}: it matches {len(allow)} git.fetch bindings with "
+                              "different keys, so its account would be a guess: narrow their remotes")
+    return keys.pop()
 
 
 async def git(r, w):
+    place = p = conf = None
+    url = "?"
     try:
         head = json.loads(await r.readline())
         dest, port, command = parse_ssh([str(a) for a in head["argv"]])
         m = re.fullmatch(r"git-upload-pack '([^']+)'", command)
         if not m:
             raise PermissionError(f"the run tried ssh {clean(dest)} {clean(command)}: only git-upload-pack (fetch) is brokered; push from the host")
-        path = m.group(1) if m.group(1).startswith("/") else "/" + m.group(1)
-        if not re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+|[A-Za-z0-9.-]+", dest) or (port and not port.isdigit()):
+        path = m.group(1)
+        d = re.fullmatch(r"(?:([A-Za-z0-9._][A-Za-z0-9._-]*)@)?([A-Za-z0-9.][A-Za-z0-9.-]*)", dest)
+        if not d or (port and not port.isdigit()) or not path.isprintable():
             raise PermissionError(f"the run tried ssh to {clean(dest)}: not a host")
-        url = f"ssh://{dest}{':' + port if port else ''}{path}"
-        key = normalise_origin(url)
-        if not any(fnmatch.fnmatchcase(key, pattern_key(p)) for p in A["remote"]):
-            raise PermissionError(f"the run tried git fetch {clean(url)} (not a bound git.fetch remote): pot why {clean(dest.split('@')[-1])}")
+        url = shown(dest, port, path)
+        host = d.group(2)
+        if not any(C.fetch_could_allow(pat, host) for b in BINDINGS for pat in b["remotes"]):
+            raise PermissionError(f"the run tried git fetch {clean(url)} (not a bound git.fetch remote): pot why {clean(host.lower())}")
+        # what ssh would reach (review 2, finding 1): the request's settings, and the host's alone (what a pattern
+        # that leaves out the user or the port allows)
+        g = await resolve(dest, port, command=command)
+        alone = g if dest == host and not port else await resolve(host, command=command)
+        key = key_for(C.fetch_request(host, path, C.ssh_settings(g), C.ssh_settings(alone)), url)
+        # the request's own config (and a ProxyJump's, review 4, finding 4), private, removed with the request, and
+        # read back by ssh before ssh runs, as pot why reads them back (compose.ssh_pin, review 4, finding 7)
+        fd, conf = tempfile.mkstemp(prefix="ssh-config.", dir=os.getcwd())
+        os.close(fd)
+        try:
+            plan = C.ssh_pin(g, key, A["ssh"], SSH_CONFIG, conf)
+        except ValueError as e:     # what -G printed can't be written back as ssh read it (review 3, finding 6)
+            raise PermissionError(f"the run tried git fetch {clean(url)}: {e}") from None
+        place = await take("git")
+        C.ssh_pin_write(plan)
+        pinned = await resolve(host, conf=conf, command=command)
+        hops = [await resolve(hop, n, conf=plan["jump"]) for hop, n in plan["hops"]]
+        if not C.ssh_pin_ok(plan, g, key, pinned, hops):
+            raise PermissionError(f"the run tried git fetch {clean(url)}: your ssh config for it can't be pinned to its binding")
         proto = head.get("protocol") or ""
         env = dict(os.environ)
+        if key:
+            env.pop("KRB5CCNAME", None)     # a key file's fetch is that key's (review 3, finding 1)
         if re.fullmatch(r"version=[0-9]", proto):
             env["GIT_PROTOCOL"] = proto
-        cmd = [A["ssh"], "-o", "BatchMode=yes", "-o", "SendEnv=GIT_PROTOCOL"]
-        if port:
-            cmd += ["-p", port]
-        if A.get("key-file"):
-            cmd += ["-i", A["key-file"], "-o", "IdentitiesOnly=yes"]
-        cmd += [dest, f"git-upload-pack '{path}'"]
-        p = await asyncio.create_subprocess_exec(*cmd, env=env, stdin=asyncio.subprocess.PIPE,
-                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        p = await spawn(A["ssh"], "-F", conf, "--", host, f"git-upload-pack '{path}'",  # what was allowed
+                        env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         note(f"fetch {url}")
         w.write(b"OK\n")
         await w.drain()
-        await asyncio.gather(pipe(r, p.stdin), pipe(p.stdout, w))
-        note(f"fetch {url}: ssh exited {await p.wait()}")
+        # the run to ssh until the run's EOF (ssh's stdin closed; the fetch goes on), ssh to the run until ssh's end.
+        # The run's end gone (a write to it fails, or it hung up) ends the fetch: ssh is stopped below.
+        up = asyncio.ensure_future(pipe(r, p.stdin))
+        down = asyncio.ensure_future(pipe(p.stdout, w))
+        hup = asyncio.ensure_future(hangup(w))
+        try:
+            await asyncio.wait({down, hup}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            up.cancel()
+            hup.cancel()
+            if not down.done():
+                down.cancel()
+        if down.cancelled() or not down.result():
+            note(f"fetch {url}: the run's end is gone; ssh stopped")
+        else:
+            # ssh's output ended: it has POST_EOF seconds to exit (nothing watches the run's end now), then its group
+            # is stopped below
+            try:
+                note(f"fetch {url}: ssh exited {await asyncio.wait_for(p.wait(), POST_EOF)}")
+            except asyncio.TimeoutError:
+                note(f"fetch {url}: ssh still ran {POST_EOF} s after its output ended; stopped")
+    except Busy as e:
+        note(f"fetch {url}: {e}")
+        w.write(f"ERR {e}\n".encode())
+        await w.drain()
     except PermissionError as e:
         denied(str(e))
         w.write(f"ERR {e}\n".encode())
         await w.drain()
-        w.close()
-    except (ValueError, KeyError, TypeError, OSError):
+    except (ValueError, KeyError, TypeError, IndexError):
         w.write(b"ERR malformed request\n")
+    except OSError:
+        pass
+    finally:
+        await stop(p)
+        free(place)
+        for f in C.ssh_pin_paths(conf) if conf else ():
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
         w.close()
 
 
@@ -151,14 +530,31 @@ async def orphaned(parent):
 
 
 async def main():
+    # SIGCHLD at its default before any worker starts (msb network review 3, finding 5): inherited ignored, the kernel
+    # would reap each worker at its exit, its exit unseen and its pid, its group's id, free for another while its
+    # group is signalled; msblook.run_bounded's rule. Workers start with it at the default too.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     parent = os.getppid()
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(loop_error)
+    RESOLVING.append(asyncio.Semaphore(RESOLVE_MAX))
+    for kind, (n, _) in LIMITS.items():
+        if n is not None:
+            PLACES[kind] = asyncio.Semaphore(int(n))
     servers = []
     if A.get("status"):
-        servers.append(await asyncio.start_unix_server(status, A["status"]))
+        servers.append(await asyncio.start_unix_server(guarded("status.relay", status), A["status"]))
     if A.get("git"):
-        servers.append(await asyncio.start_unix_server(git, A["git"]))
+        servers.append(await asyncio.start_unix_server(guarded("git.fetch", git), A["git"]))
+    ended = asyncio.Event()
+    for s in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(s, ended.set)
     print("LISTENING", flush=True)
-    await orphaned(parent)
+    await asyncio.wait({asyncio.ensure_future(orphaned(parent)), asyncio.ensure_future(ended.wait())},
+                       return_when=asyncio.FIRST_COMPLETED)
+    for s in servers:
+        s.close()
+    await asyncio.gather(*(stop(p) for p in list(WORKERS)))  # then asyncio.run cancels the requests: no new worker
 
 
 asyncio.run(main())

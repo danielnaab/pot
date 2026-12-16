@@ -916,6 +916,14 @@ def wait_for(paths, procs, what):
         raise Stop(f"{what} did not start")
 
 
+def nix_relay_script(nix):
+    """The nix relay's script: host NIX's daemon on stdio, the run an untrusted client. NIX is one word however it is
+    spelled (msb network review 7: a nix under a folder with spaces); helpers.rs's nix_script writes the same."""
+    # verified on Nix 2.34.6: both features, every time (first checks, item 10)
+    return (f"#!/bin/sh\nexec {shlex.quote(nix)} daemon --stdio --force-untrusted --process-ops "
+            "--extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n")
+
+
 def start_bindings(cfg, rundir, policy, launch):
     """The host side of the run's bindings: the broker (status.relay, git.fetch) and the nix relay.
     Sockets are relative to the run directory (AF_UNIX allows 108 bytes; socat truncates silently)."""
@@ -936,7 +944,8 @@ def start_bindings(cfg, rundir, policy, launch):
             raise Stop("git.fetch's broker needs ssh on the host's PATH")
         cmd += ["--git", "git.sock", "--ssh", tools["ssh"]]
         for b in gf:
-            cmd += [x for r in b.get("remotes") or [] for x in ("--remote", r)]
+            # one group per binding, its remotes and its own key file (msb network review 1, finding 1)
+            cmd += ["--binding"] + [x for r in b.get("remotes") or [] for x in ("--remote", r)]
             kf = (b.get("key") or {}).get("file")
             if kf:
                 cmd += ["--key-file", os.path.expanduser(kf)]
@@ -962,9 +971,7 @@ def start_bindings(cfg, rundir, policy, launch):
             raise Stop("the nix capability's relay needs nix on the host's PATH")
         relay = os.path.join(rundir, "nix-relay")
         with open(relay, "w") as f:
-            # verified on Nix 2.34.6: both features, every time (first checks, item 10)
-            f.write(f"#!/bin/sh\nexec {nix} daemon --stdio --force-untrusted --process-ops "
-                    "--extra-experimental-features 'daemon-trust-override mounted-ssh-store'\n")
+            f.write(nix_relay_script(nix))
         os.chmod(relay, 0o500)
         procs.append(subprocess.Popen([cfg["socat"], "-lf", "/dev/null", "UNIX-LISTEN:nix.sock,fork,unlink-early,mode=600",
                                        "EXEC:./nix-relay"], cwd=rundir, stdout=subprocess.DEVNULL, stderr=log))
@@ -1115,22 +1122,49 @@ def after(cfg, rundir):
         except OSError:
             pass
     P.look_after(cfg, policy, before, ev, launch.get("hiddenTracked") or {}, launch.get("repoKitPaths") or {})
-    try:
-        with open(os.path.join(rundir, "proxy.log")) as f:
-            counts, local = {}, {}
-            for l in f:
-                parts = l.split()
-                if parts and parts[0] == "DENY":
-                    k = " ".join(parts[1:])
-                    counts[k] = counts.get(k, 0) + 1
-                elif parts[:1] == ["LOOPBACK"] and len(parts) == 3:
-                    # v2.19.0: a host that resolved to the host's loopback (proxy.py)
-                    local[(parts[1], parts[2])] = local.get((parts[1], parts[2]), 0) + 1
-            ev["denials"] = [{"host": visible(k), "count": n} for k, n in sorted(counts.items())]
-            ev["loopback"] = [{"host": visible(h), "address": visible(a), "count": n} for (h, a), n in sorted(local.items())]
-    except OSError:
-        pass
+    proxy_refusals(os.path.join(rundir, "proxy.log"), ev)
     print(json.dumps(ev))
+
+
+PROXY_LOG_READ = 8 << 20    # the bytes of proxy.log the after event reads (the proxy stops at 4 MiB): pot_backend's
+PROXY_LIST_MAX = 256        # the destinations it lists, each of denials and loopback (proxy.py's DENIED_MAX)
+
+
+def proxy_refusals(path, ev):
+    """EV's denials and loopback from the proxy's log at PATH: each DENY host:port counted, each LOOPBACK host:port
+    address (v2.19.0: a host that resolved to the host's loopback), sorted. Bounded (msb network review 1, finding
+    4): the first PROXY_LOG_READ bytes are read and PROXY_LIST_MAX destinations of each kind listed; the rest are
+    counted as denial (more), and a log the proxy stopped (LOGFULL), or one longer than what is read, adds the denial
+    (log full). No log, nothing refused. pot_backend::helpers::proxy_refusals is the same."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(PROXY_LOG_READ + 1)
+    except OSError:
+        return
+    full = len(data) > PROXY_LOG_READ
+    if full:
+        data = data[:PROXY_LOG_READ].rpartition(b"\n")[0]
+    counts, local, more = {}, {}, 0
+    for l in data.decode("utf-8", "replace").split("\n"):
+        parts = l.split()
+        if parts and parts[0] == "DENY":
+            k = " ".join(parts[1:])
+            if k in counts or len(counts) < PROXY_LIST_MAX:
+                counts[k] = counts.get(k, 0) + 1
+            else:
+                more += 1
+        elif parts[:1] == ["LOOPBACK"] and len(parts) == 3:
+            k = (parts[1], parts[2])
+            if k in local or len(local) < PROXY_LIST_MAX:
+                local[k] = local.get(k, 0) + 1
+            else:
+                more += 1
+        elif parts == ["LOGFULL"]:
+            full = True
+    ev["denials"] = [{"host": visible(k), "count": n} for k, n in sorted(counts.items())]
+    ev["denials"] += [{"host": "(more)", "count": more}] if more else []
+    ev["denials"] += [{"host": "(log full)", "count": 1}] if full else []
+    ev["loopback"] = [{"host": visible(h), "address": visible(a), "count": n} for (h, a), n in sorted(local.items())]
 
 
 # ---------------------------------------------------------------- clone mode: staging and its after event

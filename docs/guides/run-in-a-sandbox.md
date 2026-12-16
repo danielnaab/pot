@@ -221,8 +221,10 @@ A repository's own needs are its repo kit: the packages its work needs, paths to
    ```
 
    A repository whose tools evaluate Nix inside a run (`tuteur check` evaluates each submodule's provider file)
-   needs the `nix` capability. The capability needs your root to bind it (`nix."*" = { via = "daemon-untrusted"; };`),
-   which pot's default root and `pot init`'s root do.
+   needs the `nix` capability. The capability needs your root to bind it (`nix."*" = { via = "daemon-untrusted"; trustDaemon = true; };`).
+   pot's default root and `pot init`'s root bind it without `trustDaemon = true`, which says you trust the host's
+   nix daemon with the run's builds (its environment, its remote builders and hooks): until a root of yours says so,
+   a run with nix is refused ([the nix capability](../reference/pot.md#capabilities)).
 
    pot finds this flake from `.gitmodules`: the nearest `flake.nix` at or above the folder that holds the
    submodules. A repository with no submodules has no repo kit from its flake, and pot never evaluates it: give it
@@ -279,7 +281,7 @@ A home-manager root:
     contexts.work.include = [ "standing" ];
     bindings = {
       "status.relay"."*" = { workmux = true; };
-      nix."*" = { via = "daemon-untrusted"; };
+      nix."*" = { via = "daemon-untrusted"; trustDaemon = true; };
       credential."api.anthropic.com kit=claude-code@personal" = {
         via = "env"; from.file = "~/.config/pot/claude-token-personal"; };
     };

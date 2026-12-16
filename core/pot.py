@@ -1849,6 +1849,12 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
     if sys.platform == "darwin" and any(b["capability"] == "nix" for b in policy.get("bindings") or []):
         # §11: the nix capability's builds run in the host's daemon, which on macOS builds unsandboxed by default
         report["notes"].append("nix builds run unsandboxed (the host's daemon, on macOS)")
+    # msb network review 3, finding 3: every Linux backend's relay, gated on the host daemon's sandbox; review 5,
+    # finding 2: every relay, macOS's too, on the root's trust in that daemon. Review 6: the host's programs are found
+    # here, once: the gate reads this nix and launch_facts carries the same one into launch.json (the relay's argv)
+    report["hostTools"] = tools = host_tools()
+    report["nixGate"] = nix_gate(policy, tools.get("nix"), os.environ, root.get("bindings"),
+                                 sandbox=sys.platform != "darwin")
     credential_notes(report)
     agent = command_agent(root, report)
     report["agentHooks"] = list(agent.get("hooks") or [])
@@ -2118,6 +2124,13 @@ def exit_lines(ev, policy, report, root):
     for d in ev.get("denials") or []:
         if d["host"] == "(malformed)":
             out.append(f"pot ({ctxn}): the run sent the proxy a malformed request ({d['count']}x)")
+            continue
+        if d["host"] == "(more)":
+            # the after event's readers list PROXY_LIST_MAX destinations (msb network review 1, finding 4)
+            out.append(f"pot ({ctxn}): the run tried {d['count']} more refused destinations (not listed)")
+            continue
+        if d["host"] == "(log full)":
+            out.append(f"pot ({ctxn}): the proxy's log is full: later requests are not counted")
             continue
         out.append(C.denial_text(ctxn, d["host"], fix, d["count"]))
     for d in ev.get("loopback") or []:
@@ -2793,7 +2806,9 @@ def run(host, root, context, flags, cmd):
             show("error", f"run {rid} · stopped: "
                  + (f"pot grant {' '.join(names)}" if names else "a kit is not a verified release"))
             return C.EXIT_GRANT
-        launch = launch_facts(host, root, policy, ws, flags, report["argv"])
+        if report.get("nixGate"):
+            raise C.Refusal(nix_gate_text(ctx["name"], report["nixGate"]))
+        launch = launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])
         launch["netFix"] = C.permanent_fix("--net", "", report, root)
         launch["pkgFix"] = C.permanent_fix("--package", "", report, root)
         launch["toolsFix"] = "{}tools ({})".format(*C.root_paths(root))
@@ -3410,6 +3425,8 @@ def net_events(ev):
         if d.get("host") == "(malformed)":
             out.append({"ev": "net", "by": "host", "host": None, "port": None, "verdict": "malformed", "count": d["count"]})
             continue
+        if d.get("host") in ("(more)", "(log full)"):
+            continue    # what went past the readers' bounds: no host, no verdict (the exit line says it)
         h, _, p = d["host"].rpartition(":")
         out.append({"ev": "net", "by": "host", "host": h, "port": int(p) if p.isdigit() else None,
                     "verdict": "deny", "count": d["count"]})
@@ -3515,7 +3532,9 @@ def mirror_lines(host, policy, report, rundir):
     return out
 
 
-def launch_facts(host, root, policy, ws, flags, argv):
+def launch_facts(host, root, policy, ws, flags, argv, tools):
+    """launch.json's facts. TOOLS is gather's host_tools, the nix the gate read among them (msb network review 6):
+    never found again here."""
     closure = set(read_lines(root["closure"])) if root.get("closure") and not root.get("export") else set()
     for w in ws:
         closure |= set(read_lines(w.get("closure") or ""))
@@ -3544,7 +3563,7 @@ def launch_facts(host, root, policy, ws, flags, argv):
     return {"argv": argv, "cwd": os.path.realpath(os.getcwd()), "home": host.home, "user": host.user,
             "uid": host.uid, "gid": host.gid, "group": host.group, "closure": sorted(closure), "git": g,
             "xdgRuntime": f"/run/user/{host.uid}", "potBin": root.get("potBin"), "resolve": {},
-            "pane": os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None, "hostTools": host_tools()}
+            "pane": os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None, "hostTools": dict(tools)}
 
 
 def workspace_pins(gitbin, policy):
@@ -3567,6 +3586,169 @@ def host_tools():
         if p:
             out[n] = os.path.realpath(p) if n == "nix" else p
     return out
+
+
+# the nix binding's gate (msb network review 3, finding 3): the relay hands a run's builds to the host's daemon, which
+# `--force-untrusted` does not sandbox. A daemon with `sandbox` off or relaxed, or allowed to fall back to none, lets a
+# build the run asks for read what the build user can, so pot refuses the binding there, for every Linux backend. A
+# sandbox that binds host paths into every build (`sandbox-paths`, `extra-sandbox-paths` folded in) or runs a
+# pre-build hook (which can bind more, per build) lets a build read them too (msb network review 4, finding 2). So does
+# allowed-impure-host-deps: a derivation's own __impureHostDeps under one of its prefixes is bound into its sandbox, on
+# Linux too (nix 2.34.6 src/libstore/unix/build/derivation-builder.cc:897-925, getPathsInSandbox), so the run's builds
+# would choose host paths (msb network review 5).
+NIX_SANDBOX_KEYS = ("sandbox", "sandbox-fallback", "sandbox-paths", "pre-build-hook", "allowed-impure-host-deps")
+# the settings whose empty value is a value (none), not one pot couldn't read
+NIX_EMPTY_KEYS = ("sandbox-paths", "pre-build-hook", "allowed-impure-host-deps")
+# a sandbox-paths source pot accepts: in a store path (nix's default /bin/sh is busybox's), which every build may read
+# anyway. Anything else, a `?` optional host path or `..` included, is the host's. The production store; a test passes
+# its own (store=).
+NIX_STORE = "/nix/store"
+
+
+def nix_store_source(store):
+    """The spelling of a store path's source under STORE (/nix/store/HASH-NAME, then more components)."""
+    return re.compile(re.escape(store) + r"/[0-9a-df-np-sv-z]{32}-[^/]+(/[^/]+)*")
+
+
+# what only the caller's nix reads: the daemon reads the system's nix.conf (its compiled default) alone
+NIX_CALLER_CONF = ("NIX_CONFIG", "NIX_CONF_DIR")
+
+
+def nix_settings(nix, env):
+    """KEY -> value of NIX's sandbox settings as ENV sees them (`nix config show KEY`, one key at a time: never the
+    whole configuration, which can hold access-tokens); None where one can't be read."""
+    out = {}
+    for k in NIX_SANDBOX_KEYS:
+        try:
+            r = subprocess.run([nix, "--extra-experimental-features", "nix-command", "config", "show", k], env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            v = r.stdout.strip()
+            out[k] = v if r.returncode == 0 and (v or k in NIX_EMPTY_KEYS) and "\n" not in v else None
+        except (OSError, subprocess.SubprocessError):
+            out[k] = None
+    return out
+
+
+def nix_daemon_env(env):
+    """ENV as the host's daemon reads its configuration: the system's nix.conf, no user's file, no NIX_CONFIG."""
+    return {**{k: v for k, v in env.items() if k not in NIX_CALLER_CONF}, "NIX_USER_CONF_FILES": ""}
+
+
+def nix_bind_source(source):
+    """Where nix's bind of SOURCE (a store-shaped sandbox-paths source) lands: (path, None), or (None, why pot can't
+    follow it). nix 2.34.6 takes the source as written (src/libstore/globals.cc, BaseSetting<PathsInChroot>::parse)
+    and its Linux sandbox's doBind (src/libstore/unix/build/linux-derivation-builder.cc:210-243) lstat()s it, then
+    bind-mounts it, or copies it when it is a link (copyFile, copy_symlinks: the link itself, which resolves in the
+    sandbox): the kernel follows every link in its parent components, not the last. So the parents are resolved, as
+    the kernel does (realpath: `..` after a link is physical), and the last component is taken as it is. Missing
+    (even a `?` one, which nix skips), unreadable or a loop: pot can't say where it leads, and refuses."""
+    head, name = os.path.split(source)
+    try:
+        path = os.path.join(os.path.realpath(head, strict=True), name)
+        os.lstat(path)
+    except OSError as e:
+        return None, e.strerror or str(e)
+    return path, None
+
+
+def nix_host_path(entry, store=NIX_STORE):
+    """ENTRY of sandbox-paths (`PATH`, `TARGET=SOURCE`, either with a trailing `?`) when its source is not in a store
+    path, as spelled or where nix's bind lands (msb network review 5, finding 1), else None: (ENTRY, why), why None for
+    a source spelled outside the store, ("leads", PATH) for one whose links lead out to PATH, ("error", ERROR) for one
+    pot can't follow."""
+    source = entry.removesuffix("?").partition("=")[2] or entry.removesuffix("?")
+    spelled = nix_store_source(store)
+    if not (spelled.fullmatch(source) and not {".", ".."} & set(source.split("/"))):
+        return entry, None
+    path, err = nix_bind_source(source)
+    if err:
+        return entry, ("error", err)
+    if not nix_store_source(os.path.realpath(store)).fullmatch(path):
+        return entry, ("leads", path)
+    return None
+
+
+def nix_sandbox_gap(views, store=NIX_STORE):
+    """Why the nix binding is refused, or None: VIEWS is [(suffix, settings)], the daemon's view then the caller's
+    (a trusted caller's relay passes its own settings on). A setting that can't be read refuses (fail closed); so does
+    a sandbox-paths source pot can't follow. STORE is /nix/store, but in a test."""
+    for suffix, s in views:
+        for k in NIX_SANDBOX_KEYS:
+            if s.get(k) is None:
+                return f"pot can't read the host nix's {k} setting{suffix}"
+        if s["sandbox"] == "relaxed":
+            return f"the host's nix daemon lets a build out of its sandbox: sandbox = relaxed{suffix}"
+        if s["sandbox"] != "true":
+            return f"the host's nix daemon builds without its sandbox: sandbox = {s['sandbox']}{suffix}"
+        if s["sandbox-fallback"] != "false":
+            return ("the host's nix daemon builds without its sandbox where it can't make one: "
+                    f"sandbox-fallback = {s['sandbox-fallback']}{suffix}")
+        host = next(filter(None, (nix_host_path(e, store) for e in s["sandbox-paths"].split())), None)
+        if host:
+            entry, why = host
+            if why and why[0] == "error":
+                return f"pot can't check where the host nix's sandbox-paths entry {entry} leads ({why[1]}){suffix}"
+            return (f"the host's nix daemon binds host paths into every build's sandbox: sandbox-paths has {entry}"
+                    + (f", which leads to {why[1]}" if why else "") + suffix)
+        if s["pre-build-hook"]:
+            return ("the host's nix daemon runs a pre-build hook, which can bind host paths into a build's sandbox: "
+                    f"pre-build-hook = {s['pre-build-hook']}{suffix}")
+        if s["allowed-impure-host-deps"]:
+            return ("the host's nix daemon lets a build bind host paths into its sandbox: "
+                    f"allowed-impure-host-deps = {s['allowed-impure-host-deps']}{suffix}")
+    return None
+
+
+# the opt-in that turns the relay on (msb network review 5, finding 2; Daniel's decision): a run's builds are the host
+# daemon's, with its authority and its environment. A fixed-output build gets the daemon's own environment values
+# (impureEnvVars: nix 2.34.6 src/libstore/unix/build/derivation-builder.cc:1121-1143) and impure-env's, such as an
+# authenticated proxy, which pot can't read; remote `builders` hand it to another machine, a `post-build-hook` runs as
+# root on its outputs (signing, publishing them), a `diff-hook` (with run-diff-hook) outside the sandbox. pot reads
+# none of those: the root says, on each nix binding, that it trusts the daemon with all of it.
+NIX_TRUST_KEY = "trustDaemon"
+NIX_UNTRUSTED = "does not mark the host's nix daemon trusted"
+
+
+def nix_untrusted(policy, bindings):
+    """Why the run's nix bindings lack the opt-in (the first that does), or None. BINDINGS is the root's `bindings`,
+    as written: policy.json names the binding that matched by its selector and never carries the opt-in."""
+    for b in policy.get("bindings") or []:
+        if b["capability"] != "nix":
+            continue
+        cfg = ((bindings or {}).get("nix") or {}).get(b["selector"])
+        if not (isinstance(cfg, dict) and cfg.get(NIX_TRUST_KEY) is True):
+            return f'bindings.nix.{json.dumps(b["selector"])} {NIX_UNTRUSTED} ({NIX_TRUST_KEY} = true)'
+    return None
+
+
+def nix_gate(policy, nix, environ, bindings=None, store=NIX_STORE, sandbox=True):
+    """The nix binding's gate, read once per start: None (no nix binding, or a sandboxed daemon the root trusts, or no
+    host nix where the root trusts it), else why it is refused. NIX is gather's host_tools nix, which launch.json's
+    hostTools carries to the relay (review 6); without it a trusted binding's run stops on the relay's own message.
+    BINDINGS is the root's (the opt-in); STORE is /nix/store, but in a test. The sandbox goes first: it holds with
+    the opt-in or without it. SANDBOX false (macOS, whose daemon builds unsandboxed by default, said in a note of its
+    own) reads no setting: the opt-in alone."""
+    if not any(b["capability"] == "nix" for b in policy.get("bindings") or []):
+        return None
+    if not nix:
+        # msb network review 6: the opt-in, whether nix is found or not
+        return nix_untrusted(policy, bindings)
+    return ((sandbox and nix_sandbox_gap([("", nix_settings(nix, nix_daemon_env(environ))),
+                                          (", in your nix configuration", nix_settings(nix, dict(environ)))], store))
+            or nix_untrusted(policy, bindings))
+
+
+def nix_gate_text(ctxname, reason):
+    if NIX_UNTRUSTED in reason:
+        return (f"pot ({ctxname}): the nix binding is refused ({reason}): the run's builds run with that daemon's "
+                "authority and environment: a fixed-output build can read the daemon's environment (a proxy's "
+                "credentials, say) and its impure-env, remote builders build on other machines, and a post-build-hook "
+                "or diff-hook acts on the build's outputs. If you trust the daemon with that, set trustDaemon = true on "
+                'the nix binding (nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }) and start the run again')
+    return (f"pot ({ctxname}): the nix binding is refused ({reason}): a build the run asks for could read the host's "
+            "files. Set sandbox = true and sandbox-fallback = false, bind only store paths in sandbox-paths and set no "
+            "pre-build-hook or allowed-impure-host-deps in the daemon's nix.conf (NixOS: nix.settings), restart the "
+            "daemon (pot reads nix.conf, not the running daemon), and start the run again")
 
 
 def store_root(p):
@@ -3969,7 +4151,9 @@ def explain(host, root, context, flags, cmd):
         if flags.get("json"):
             print(json.dumps(policy, indent=1))
         elif flags.get("backend-command"):
-            launch = launch_facts(host, root, policy, ws, flags, report["argv"])
+            if report.get("nixGate"):
+                raise C.Refusal(nix_gate_text(ctx["name"], report["nixGate"]))
+            launch = launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])
             pins = workspace_pins(host.git, policy)
             if pins is not None:
                 launch["pins"] = pins
@@ -4017,7 +4201,7 @@ def why_facts(policy, report, root):
                     carried[e] = f"{e} is carried by {n}'s {cap['name']} ({how}), in pot {cname} runs"
     return {"netFix": C.permanent_fix("--net", "", report, root), "envFix": C.permanent_fix("--env", "", report, root),
             "pkgFix": C.permanent_fix("--package", "", report, root), "readFix": C.permanent_fix("--read", "", report, root),
-            "commands": cmds, "carried": carried}
+            "commands": cmds, "carried": carried, "nixGate": report.get("nixGate")}
 
 
 def why_args(flags, args):
@@ -4067,10 +4251,74 @@ def no_such_path(x):
     return f"{x}: no such path here (pot why PATH answers paths{host})"
 
 
-def reach_of(policy, target):
+def fetch_answer(policy, target, home):
+    """Whether the broker would run a fetch from the ssh URL TARGET (git.fetch), decided as it decides
+    (compose.fetch_select over what `ssh -G` resolves through HOME's ssh config, msb network review 2, finding 8):
+    (reached, N, WHY), N the bindings that allow it with different keys (0 unless that refused it). WHY, when not
+    None, is why it can't be told or is refused all the same (review 3, finding 8): no host ssh here, a config ssh
+    can't read (`ssh -G exited 255`), or one the broker can't carry to the fetch's own config or read back pinned
+    (compose.ssh_pin's plan, written and read back as the broker does: review 4, finding 7). Never ssh's defaults in
+    their place: the broker refuses what it can't resolve."""
+    import shutil
+    import tempfile
+    sent = C.ssh_remote(target)
+    if not sent:
+        return False, 0, None
+    user, host, port, path = sent
+    bindings = [{"remotes": b.get("remotes") or [], "key": (b.get("key") or {}).get("file")}
+                for b in policy.get("bindings") or [] if b.get("capability") == "git.fetch"]
+    if not any(C.fetch_could_allow(p, host) for b in bindings for p in b["remotes"]):
+        return False, 0, None
+    ssh, conf = shutil.which("ssh"), C.ssh_user_config(home)
+    if not ssh:
+        return False, 0, "can't tell: no ssh on this PATH to read your ssh config"
+    command = f"git-upload-pack '{path}'"   # as the broker asks
+    try:
+        g = C.ssh_resolve(ssh, conf, f"{user}@{host}" if user else host, port, command=command)
+        eff = C.ssh_settings(g)
+        alone = eff if not user and not port else C.ssh_settings(C.ssh_resolve(ssh, conf, host, command=command))
+    except (ValueError, OSError) as e:
+        return False, 0, f"can't tell: {e} reading your ssh config ({conf})"
+    allow, keys = C.fetch_select(bindings, C.fetch_request(host, path, eff, alone))
+    if len(keys) != 1:
+        return False, len(allow) if len(keys) > 1 else 0, None
+    # the broker's own config for the fetch, written and read back as the broker does (msb network review 4,
+    # finding 7): what it can't carry, or ssh reads back otherwise, it refuses
+    key = next(iter(keys))
+    with tempfile.TemporaryDirectory(prefix="pot-why-ssh.") as d:
+        try:
+            plan = C.ssh_pin(g, key, ssh, conf, os.path.join(d, "ssh-config"))
+        except ValueError as e:
+            return False, 0, f"refused: {e}"
+        try:
+            C.ssh_pin_write(plan)
+            pinned = C.ssh_resolve(ssh, plan["conf"], host, command=command)
+            hops = [C.ssh_resolve(ssh, plan["jump"], hop, n) for hop, n in plan["hops"]]
+        except (ValueError, OSError) as e:
+            return False, 0, f"refused: {e} reading the fetch's own ssh config back"
+    if not C.ssh_pin_ok(plan, g, key, pinned, hops):
+        return False, 0, "refused: your ssh config for it can't be pinned to its binding"
+    return True, 0, None
+
+
+def fetch_text(policy, target, reach, home):
+    """pot why's answer for a git URL (text and --json's text), from fetch_answer."""
+    reached, n, why = fetch_answer(policy, target, home)
+    if reached:
+        return f"{reach} is a bound git.fetch remote: a fetch goes through the ssh broker"
+    if why:
+        return f"pot ({policy['context']}): {reach}: {why}"
+    if n:
+        return (f"pot ({policy['context']}): {reach} matches {n} git.fetch bindings with different keys, so a fetch "
+                "from it is refused (its account would be a guess): narrow their remotes")
+    return f"pot ({policy['context']}): {reach} is not a bound git.fetch remote, so a fetch from it is refused"
+
+
+def reach_of(policy, target, home=None):
     """What TARGET reaches (contract run-env/1, pot why --json): a host, host:port or git URL, as
     (kind, reach, reached); None for anything else. https/http: the network reach of the run;
-    ssh (and scp-style user@host:path): a git.fetch binding whose remote covers it; file: a path."""
+    ssh (and scp-style user@host:path): a git.fetch binding whose remote allows it, as the broker decides
+    (fetch_answer, through HOME's ssh config); file: a path."""
     import fnmatch
     t = target
 
@@ -4100,12 +4348,13 @@ def reach_of(policy, target):
         if hp is None:
             return None
         return "network", f"{hp[0]}:{hp[1]}", net(*hp)
-    if m or re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^/].*", t):
+    if m or re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+:(?![0-9]*$)[^/].*", t):
         key = C.normalise_origin(t)
         if not key:
             return None
-        remotes = [r for b in policy.get("bindings") or [] if b.get("capability") == "git.fetch" for r in b.get("remotes") or []]
-        return "git.fetch", key, any(fnmatch.fnmatchcase(key, C.pattern_key(r)) for r in remotes)
+        # reached as the broker allows it (fetch_answer: what ssh would reach, and the path git would send), never by
+        # the folded key, which drops the user (msb network review 1, finding 1)
+        return "git.fetch", key, fetch_answer(policy, t, home)[0]
     if "/" not in t and ("." in t or ":" in t):
         hp = hostport(t, 443)
         if hp is None:
@@ -4120,7 +4369,7 @@ def why_json(policy, target, text, home, facts=None):
     kind = classify(target, (facts or {}).get("commands") or {})
     r = None
     if kind in ("url", "host"):
-        r = reach_of(policy, target)
+        r = reach_of(policy, target, home)
     elif kind == "path":
         p = os.path.realpath(C.expand(target, home)) if target.startswith(("~", "/")) else os.path.realpath(target)
         r = ("file", p, None)
@@ -4139,8 +4388,7 @@ def why_json(policy, target, text, home, facts=None):
         reach = target
         msg = text(target)
     elif kind == "git.fetch":
-        msg = (f"{reach} is a bound git.fetch remote: a fetch goes through the ssh broker" if reached else
-               f"pot ({policy['context']}): {reach} is not a bound git.fetch remote, so a fetch from it is refused")
+        msg = fetch_text(policy, target, reach, home)
     else:
         msg = text(reach)
     print(json.dumps({"version": 1, "target": target, "kind": kind, "reach": reach, "reached": reached,
@@ -4182,12 +4430,11 @@ def answer_why(policy, x, home, facts, on_host=False):
     # one decision, shared with --json (why_json): url, command (a root kit's), var, path, host, else a program
     kind = classify(x, facts.get("commands") or {})
     if kind == "url":
-        r = reach_of(policy, x)
+        r = reach_of(policy, x, home)
         if r and r[0] == "network":
             return answer_why(policy, r[1], home, facts, on_host)
         if r and r[0] == "git.fetch":
-            return (f"{r[1]} is a bound git.fetch remote: a fetch goes through the ssh broker" if r[2] else
-                    f"{pre} {r[1]} is not a bound git.fetch remote, so a fetch from it is refused")
+            return fetch_text(policy, x, r[1], home)
         if r and r[0] == "file":
             p = os.path.realpath(r[1])
             return path_answer(policy, p, C.canon_path(p, home), pre, home, facts, srcs)[0]
@@ -4253,6 +4500,8 @@ def command_answer(policy, x, pre, facts, srcs, on_host):
         if i["kind"] == "package" and i["effective"] and os.access(os.path.join(i["value"], "bin", x), os.X_OK):
             return f"{x} is in {'a run here' if on_host else 'this run'}: {i['value']}/bin/{x} ({srcs(i)})"
     if x == "nix" and any(b["capability"] == "nix" for b in policy.get("bindings") or []):
+        if facts.get("nixGate"):
+            return f"{pre} nix is not in {'a run here' if on_host else 'this run'}: the nix binding is refused ({facts['nixGate']})"
         return "nix is in this run: the host's nix, through the nix capability's relay"
     import shutil
     if on_host and not shutil.which(x):
@@ -5555,7 +5804,15 @@ def doctor(host, root, rootjson, as_json=False):
                 blines.append((False, f"{name}: {t}", bj))
             elif cap == "nix":
                 nx = shutil.which("nix")
-                blines.append((not nx, f"{name}: {cfg.get('via')} " + (f"(nix on PATH)" if nx else "(no nix on PATH: runs with nix fail)"), bj))
+                # msb network review 5, finding 2: the relay needs the root's opt-in (nix_untrusted)
+                trusted = cfg.get(NIX_TRUST_KEY) is True
+                if not trusted:
+                    bj["fix"] = ("trustDaemon = true on the binding, if you trust the daemon with the runs' builds "
+                                 "(pot.md: the nix capability)")
+                blines.append((not nx or not trusted, f"{name}: {cfg.get('via')}" + (", the daemon trusted" if trusted else "")
+                               + (" (nix on PATH)" if nx else " (no nix on PATH: runs with nix fail)")
+                               + ("" if trusted else "; the root doesn't trust the host's nix daemon (trustDaemon = true): "
+                                  "runs with nix are refused"), bj))
             elif cap == "status.relay":
                 wm = shutil.which("workmux")
                 pane = os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None
@@ -5748,6 +6005,8 @@ INIT_FLAKE = """{
           bindings = {
             "status.relay"."*" = { workmux = true; };
             credential."api.anthropic.com kit=claude-code@personal" = { via = "file"; from.file = "~/.config/pot/claude-token-personal"; refresh = "claude setup-token"; };
+            # add trustDaemon = true once you trust the host's nix daemon with the runs' builds: its environment, its
+            # remote builders and hooks (pot.md: the nix capability); until then a run with nix is refused
             nix."*" = { via = "daemon-untrusted"; };
           };
         };

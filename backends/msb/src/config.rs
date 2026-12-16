@@ -44,6 +44,18 @@ pub struct Config {
     pub python: Option<String>,
     pub pins: Option<String>,
     pub msblook: Option<String>,
+    /// The network and the relays (bwrap's names): pot's proxy and broker (`python -I -S PROXY|BROKER …`, on the host),
+    /// the shims' `shim.py` (in the guest, with python, both under `shimClosure`), socat (the guest's relays, a real
+    /// file under a path of `netClosure`; and the host's nix relay) and util-linux's setpriv (the nix relay's
+    /// `--pdeathsig`; `setsid` beside it starts the guest's relays). `netClosure` joins the guest's store with any
+    /// route, `shimClosure` with status.relay or git.fetch.
+    pub proxy: Option<String>,
+    pub broker: Option<String>,
+    pub shim: Option<String>,
+    pub socat: Option<String>,
+    pub setpriv: Option<String>,
+    pub net_closure: Option<String>,
+    pub shim_closure: Option<String>,
     /// The VM's limits: vCPUs, memory, disk (`4G`, `512M`), the command's time (`12h`, `30m`, `90s`) and the bundles'
     /// total size.
     pub cpus: Option<u32>,
@@ -233,6 +245,13 @@ pub fn read(path: Option<&Path>) -> Result<Config, String> {
         &mut cfg.git,
         &mut cfg.tar,
         &mut cfg.mount,
+        &mut cfg.proxy,
+        &mut cfg.broker,
+        &mut cfg.shim,
+        &mut cfg.socat,
+        &mut cfg.setpriv,
+        &mut cfg.net_closure,
+        &mut cfg.shim_closure,
     ]
     .into_iter()
     .flatten()
@@ -306,9 +325,26 @@ mod tests {
         std::fs::write(d.join("c.json"), r#"{"msb": "./bin/msb", "other": 1}"#).unwrap();
         let e = read(Some(&d.join("c.json"))).unwrap_err();
         assert!(e.ends_with("unknown field `other`"), "{e}");
-        std::fs::write(d.join("c.json"), r#"{"msb": "./bin/msb", "cpus": 4}"#).unwrap();
+        std::fs::write(
+            d.join("c.json"),
+            r#"{"msb": "./bin/msb", "cpus": 4, "proxy": "./proxy.py", "broker": "./broker.py", "shim": "./shim.py",
+                "socat": "./socat", "setpriv": "./setpriv", "netClosure": "./net.txt", "shimClosure": "./shim.txt"}"#,
+        )
+        .unwrap();
         let c = read(Some(&d.join("c.json"))).unwrap();
         assert_eq!(c.msb.unwrap(), d.join("bin/msb").to_string_lossy());
+        // the network's and the relays' keys, bwrap's names
+        for (got, want) in [
+            (&c.proxy, "proxy.py"),
+            (&c.broker, "broker.py"),
+            (&c.shim, "shim.py"),
+            (&c.socat, "socat"),
+            (&c.setpriv, "setpriv"),
+            (&c.net_closure, "net.txt"),
+            (&c.shim_closure, "shim.txt"),
+        ] {
+            assert_eq!(got.as_deref().unwrap(), d.join(want).to_string_lossy(), "{want}");
+        }
         pot_backend::files::remove_tree(&d).unwrap();
     }
 
