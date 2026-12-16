@@ -13,7 +13,9 @@ import json
 import os
 import stat
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 import compose as C
 import pot
@@ -328,8 +330,18 @@ class Read(unittest.TestCase):
     def test_no_binding_no_reading(self):
         self.assertIsNone(self.gate(self.env, policy={"items": [], "bindings": []}))
         self.assertFalse(os.path.exists(self.log))
-        # no host nix: the relay's own message (needs nix on the host's PATH) stops the run
-        self.assertIsNone(pot.nix_gate(NIXPOL, None, self.env, {}, store=self.store))
+        # no host nix: the relay's own message (needs nix on the host's PATH) stops a trusted binding's run
+        self.assertIsNone(pot.nix_gate(NIXPOL, None, self.env, TRUSTED, store=self.store))
+        self.assertFalse(os.path.exists(self.log))
+
+    def test_the_opt_in_without_a_host_nix(self):
+        # msb network review 6: the opt-in never depends on finding nix: a nix found later (a profile switch between
+        # the gate and the launch) must not start a relay the root never trusted
+        self.assertEqual(pot.nix_gate(NIXPOL, None, self.env, {}, store=self.store),
+                         'bindings.nix."*" does not mark the host\'s nix daemon trusted (trustDaemon = true)')
+        self.assertEqual(pot.nix_gate(NIXPOL, None, self.env, {}, store=self.store, sandbox=False),
+                         'bindings.nix."*" does not mark the host\'s nix daemon trusted (trustDaemon = true)')
+
 
     def test_through_compose(self):
         # the opt-in as a root writes it, through compose's policy: the binding that matched names it
@@ -343,6 +355,27 @@ class Read(unittest.TestCase):
             self.assertEqual([b["selector"] for b in p["bindings"] if b["capability"] == "nix"], ["*"])
             self.assertNotIn("trustDaemon", json.dumps(p))     # policy.json/1 is unchanged: the gate reads the root
             self.assertEqual(self.gate(self.env, r["bindings"], p), want)
+
+
+class OneDiscovery(unittest.TestCase):
+    """msb network review 6: the host's nix is found once per start, in gather: the gate reads that path's settings and
+    launch.json's hostTools (the relay's argv, every backend) carries that same path, never a second look."""
+
+    def test_launch_facts_takes_the_gated_tools(self):
+        host = types.SimpleNamespace(home="/h", user="u", uid=1000, gid=1000, group="u", git="git")
+        gated = {"nix": "/gated/bin/nix", "ssh": "/gated/bin/ssh"}
+        with mock.patch.object(pot, "host_tools", side_effect=AssertionError("a second discovery")), \
+                mock.patch.object(pot, "run_git", return_value=types.SimpleNamespace(stdout="")):
+            launch = pot.launch_facts(host, {}, {"items": []}, [], {}, ["x"], gated)
+        self.assertEqual(launch["hostTools"], gated)
+
+    def test_found_once(self):
+        # host_tools() has one caller, gather, whose result both the gate and launch_facts use
+        with open(pot.__file__) as f:
+            src = f.read()
+        self.assertEqual(src.count("host_tools()") - src.count("def host_tools()"), 1)
+        self.assertIn('report["hostTools"] = tools = host_tools()', src)
+        self.assertEqual(src.count('launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])'), 2)
 
 
 class Why(unittest.TestCase):

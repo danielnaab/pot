@@ -905,7 +905,10 @@ does not know is an error.
   machines, and a post-build-hook or diff-hook acts on the build's outputs. If you trust the daemon with that, set
   trustDaemon = true on the nix binding (nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }) and start
   the run again`. The opt-in lives in the root, not in policy.json: pot's core checks it before any backend's
-  `prepare`, for bubblewrap, the container and msb alike, and on macOS too.
+  `prepare`, for bubblewrap, the container and msb alike, and on macOS too, whether or not nix is on the `PATH`
+  (without it, a trusted binding's run stops on the relay's own message, `the nix capability's relay needs nix on
+  the host's PATH`). pot finds the host's nix once per start: the gate reads that nix's settings, and the relay runs
+  that same nix (launch.json's `hostTools.nix`), never one found again later.
   `pot explain` adds `; refused, no run starts (REASON)` to the capability's row, and `pot why nix` says `nix is not
   in a run here: the nix binding is refused (REASON)`. The gate reads nix's configuration files, not the running
   daemon, which read them when it started: a daemon started before `nix.conf` last changed can still run under the

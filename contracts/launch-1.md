@@ -70,7 +70,7 @@ backend leaves it as written and need not read it. **Backend**: added by a backe
 | `potBin` | absolute path, or `null` | MUST | This pot's `bin/`: bound read-only at `mounts.launcher` (policy.json/1), on the run's `PATH`, and the `pot trailer` hook in `~/.gitconfig` (when it is in the store). `null`: no launcher in the run. |
 | `resolve` | `{}` | Info | Always empty, never read. |
 | `pane` | `%<n>`, or `null` | MUST | The caller's tmux pane, when it runs in tmux: the `status.relay` broker's target, and where the proxy shows a denial. |
-| `hostTools` | `{ nix?, ssh?, workmux?, tmux? }` | MUST | The host programs the bindings' helpers run, on the host, never in the run: `ssh` for `git.fetch`, `nix` for the `nix` relay (and its `bin/` on the run's `PATH`), `workmux` for `status.relay`, `tmux` for the proxy's notices. Each when it is on the caller's `PATH`. A binding whose program is missing stops the run before the command starts. |
+| `hostTools` | `{ nix?, ssh?, workmux?, tmux? }` | MUST | The host programs the bindings' helpers run, on the host, never in the run: `ssh` for `git.fetch`, `nix` for the `nix` relay (and its `bin/` on the run's `PATH`), `workmux` for `status.relay`, `tmux` for the proxy's notices. Each when it is on the caller's `PATH`, found once per start: the `nix` pot's core gated the nix binding on (its sandbox settings) is this one. A binding whose program is missing stops the run before the command starts. |
 
 ### A run's
 

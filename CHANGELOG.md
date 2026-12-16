@@ -66,7 +66,9 @@ v2.14.0's `sandbox` on).
   any backend's `prepare`: `the nix binding is refused (bindings.nix."*" does not mark the host's nix daemon trusted
   (trustDaemon = true)): the run's builds run with that daemon's authority and environment: …`. With it, those four
   settings are the daemon's to set; the sandbox's checks hold either way. pot's default root and `pot init`'s root
-  leave it out, and `pot doctor` marks a nix binding without it. **Upgrading:** a root whose runs use nix adds
+  leave it out, and `pot doctor` marks a nix binding without it. The opt-in is checked whether or not nix is on the
+  `PATH`, and the nix the gate reads is the one the relay runs: found once per start, so a profile switch between
+  the gate and the launch can't start a relay that was never gated (review 6). **Upgrading:** a root whose runs use nix adds
   `trustDaemon = true` to its nix binding, for a daemon it trusts with that.
   [The nix capability](docs/reference/pot.md#capabilities).
 - **git.fetch allows what host ssh reaches, with its own binding's key and only that** (every backend: bubblewrap,

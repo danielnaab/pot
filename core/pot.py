@@ -1850,8 +1850,10 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
         # §11: the nix capability's builds run in the host's daemon, which on macOS builds unsandboxed by default
         report["notes"].append("nix builds run unsandboxed (the host's daemon, on macOS)")
     # msb network review 3, finding 3: every Linux backend's relay, gated on the host daemon's sandbox; review 5,
-    # finding 2: every relay, macOS's too, on the root's trust in that daemon
-    report["nixGate"] = nix_gate(policy, host_tools().get("nix"), os.environ, root.get("bindings"),
+    # finding 2: every relay, macOS's too, on the root's trust in that daemon. Review 6: the host's programs are found
+    # here, once: the gate reads this nix and launch_facts carries the same one into launch.json (the relay's argv)
+    report["hostTools"] = tools = host_tools()
+    report["nixGate"] = nix_gate(policy, tools.get("nix"), os.environ, root.get("bindings"),
                                  sandbox=sys.platform != "darwin")
     credential_notes(report)
     agent = command_agent(root, report)
@@ -2806,7 +2808,7 @@ def run(host, root, context, flags, cmd):
             return C.EXIT_GRANT
         if report.get("nixGate"):
             raise C.Refusal(nix_gate_text(ctx["name"], report["nixGate"]))
-        launch = launch_facts(host, root, policy, ws, flags, report["argv"])
+        launch = launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])
         launch["netFix"] = C.permanent_fix("--net", "", report, root)
         launch["pkgFix"] = C.permanent_fix("--package", "", report, root)
         launch["toolsFix"] = "{}tools ({})".format(*C.root_paths(root))
@@ -3530,7 +3532,9 @@ def mirror_lines(host, policy, report, rundir):
     return out
 
 
-def launch_facts(host, root, policy, ws, flags, argv):
+def launch_facts(host, root, policy, ws, flags, argv, tools):
+    """launch.json's facts. TOOLS is gather's host_tools, the nix the gate read among them (msb network review 6):
+    never found again here."""
     closure = set(read_lines(root["closure"])) if root.get("closure") and not root.get("export") else set()
     for w in ws:
         closure |= set(read_lines(w.get("closure") or ""))
@@ -3559,7 +3563,7 @@ def launch_facts(host, root, policy, ws, flags, argv):
     return {"argv": argv, "cwd": os.path.realpath(os.getcwd()), "home": host.home, "user": host.user,
             "uid": host.uid, "gid": host.gid, "group": host.group, "closure": sorted(closure), "git": g,
             "xdgRuntime": f"/run/user/{host.uid}", "potBin": root.get("potBin"), "resolve": {},
-            "pane": os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None, "hostTools": host_tools()}
+            "pane": os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None, "hostTools": dict(tools)}
 
 
 def workspace_pins(gitbin, policy):
@@ -3718,13 +3722,17 @@ def nix_untrusted(policy, bindings):
 
 
 def nix_gate(policy, nix, environ, bindings=None, store=NIX_STORE, sandbox=True):
-    """The nix binding's gate, read once per start: None (no nix binding, no host nix, or a sandboxed daemon the root
-    trusts), else why it is refused. NIX is launch.json's hostTools.nix; without it the relay's own message stops the
-    run. BINDINGS is the root's (the opt-in); STORE is /nix/store, but in a test. The sandbox goes first: it holds with
+    """The nix binding's gate, read once per start: None (no nix binding, or a sandboxed daemon the root trusts, or no
+    host nix where the root trusts it), else why it is refused. NIX is gather's host_tools nix, which launch.json's
+    hostTools carries to the relay (review 6); without it a trusted binding's run stops on the relay's own message.
+    BINDINGS is the root's (the opt-in); STORE is /nix/store, but in a test. The sandbox goes first: it holds with
     the opt-in or without it. SANDBOX false (macOS, whose daemon builds unsandboxed by default, said in a note of its
     own) reads no setting: the opt-in alone."""
-    if not nix or not any(b["capability"] == "nix" for b in policy.get("bindings") or []):
+    if not any(b["capability"] == "nix" for b in policy.get("bindings") or []):
         return None
+    if not nix:
+        # msb network review 6: the opt-in, whether nix is found or not
+        return nix_untrusted(policy, bindings)
     return ((sandbox and nix_sandbox_gap([("", nix_settings(nix, nix_daemon_env(environ))),
                                           (", in your nix configuration", nix_settings(nix, dict(environ)))], store))
             or nix_untrusted(policy, bindings))
@@ -4145,7 +4153,7 @@ def explain(host, root, context, flags, cmd):
         elif flags.get("backend-command"):
             if report.get("nixGate"):
                 raise C.Refusal(nix_gate_text(ctx["name"], report["nixGate"]))
-            launch = launch_facts(host, root, policy, ws, flags, report["argv"])
+            launch = launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])
             pins = workspace_pins(host.git, policy)
             if pins is not None:
                 launch["pins"] = pins
