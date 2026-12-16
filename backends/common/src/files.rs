@@ -73,6 +73,32 @@ pub fn read_own(path: &Path) -> std::io::Result<Vec<u8>> {
     fs::read(path).map_err(at(path))
 }
 
+/// At most MAX bytes of a file of the run's, as [`read_own`] reads it, and whether there was more.
+///
+/// # Errors
+///
+/// The I/O error, naming PATH.
+pub fn read_own_head(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Read as _;
+    let m = path.symlink_metadata().map_err(at(path))?;
+    if !m.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ))
+        .map_err(at(path));
+    }
+    let mut b = vec![];
+    fs::File::open(path)
+        .map_err(at(path))?
+        .take(max.saturating_add(1))
+        .read_to_end(&mut b)
+        .map_err(at(path))?;
+    let more = b.len() as u64 > max;
+    b.truncate(usize::try_from(max).unwrap_or(usize::MAX).min(b.len()));
+    Ok((b, more))
+}
+
 /// Remove PATH: a folder with what is in it, or a file or link (never followed). Missing is done.
 ///
 /// # Errors

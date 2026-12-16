@@ -135,7 +135,7 @@ def without_credentials(url):
 def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks=None):
     """runs/<id>/clone: a full clone of TOP at BASE (no hard links), its submodules from the source's own
     module directories, carrying user.* and the origin URLs only (§9.1, §9.2), each without its credentials
-    (without_credentials)."""
+    (without_credentials), as are the submodule.*.url that `git submodule init` writes."""
     r = git(gitbin, os.path.dirname(dest), "clone", "-q", "--no-hardlinks", "--no-checkout", top, dest)
     if r.returncode != 0:
         raise CloneError(f"git clone failed: {r.stderr.strip()}")
@@ -158,6 +158,13 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
     subs = submodules_at(gitbin, dest, base)
     if subs:
         git(gitbin, dest, "submodule", "--quiet", "init")
+        # init copies each URL of the tracked .gitmodules into .git/config: each without its credentials too (msb
+        # network review 1, finding 5); .gitmodules itself is the run's content and stays as it is
+        r = git(gitbin, dest, "config", "--local", "-z", "--get-regexp", r"^submodule\..*\.url$")
+        for kv in r.stdout.split("\0"):
+            k, _, v = kv.partition("\n")
+            if k and without_credentials(v) != v:
+                git(gitbin, dest, "config", "--local", "--replace-all", k, without_credentials(v), check=True)
     for s in subs:
         src = os.path.join(common, "modules", s["name"])
         if not os.path.isdir(src):

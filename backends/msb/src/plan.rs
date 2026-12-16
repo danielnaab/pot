@@ -183,7 +183,9 @@ fn is_proxy_var(n: &str) -> bool {
 
 /// The git config keys the seed removes with a git.fetch binding (lead decision 1): `remote.*.pushurl` and the
 /// mirrors (`url.*.insteadOf`, `pushInsteadOf`), never `remote.*.url` or `submodule.*.url` (pot's clone holds them
-/// with no credential, query or fragment since 0.12.0). Without git.fetch, `lifecycle::URL_KEYS`: every URL.
+/// with no credential, query or fragment: the origin's since 0.12.0, `submodule.*.url` since msb network review 1;
+/// the seed drops one that still has, main.rs's `url_carries_credential`). Without git.fetch, `lifecycle::URL_KEYS`:
+/// every URL.
 pub const FETCH_URL_KEYS: &str = r"^(remote\..*\.pushurl|url\..*\.(insteadof|pushinsteadof))$";
 
 /// What the gaps' list says of each binding's capability, given what probe.rs found of the programs (NET) and

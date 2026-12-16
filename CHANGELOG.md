@@ -47,6 +47,19 @@ v2.14.0's `sandbox` on).
   is free, so `--max-fetches` and `--max-status` bound live processes. On SIGTERM, or when its parent is gone, the
   broker kills and reaps every worker first, and on Linux a worker dies with the broker even when the broker is killed
   (`PR_SET_PDEATHSIG`). A guest's EOF while ssh is still sending still ends nothing early.
+- **A run that refuses without end no longer grows the host's memory, disk or processes.** The proxy remembers 256
+  refused destinations (then one line in the denials file says the rest are not listed), shows at most 3 pane
+  messages in 10 seconds (the rest in one message when they end), treats a host name over 253 characters as
+  malformed, and stops its log at 4 MiB (`LOGFULL`). The broker writes each refusal to the denials once, at most 256,
+  and stops its log at 4 MiB. Every `after` (bubblewrap's, the container's, msb's) reads the first 8 MiB of
+  `proxy.log` and lists 256 destinations of each kind, counting the rest in the denial `(more)`; a full log adds
+  `(log full)`. The exit line says both.
+  [Bounds](docs/reference/container.md#the-network).
+- **A clone's `submodule.*.url` carries no credential.** `git submodule init` copied each `.gitmodules` URL into the
+  clone's `.git/config` as it was, a userinfo, query or fragment included; pot now strips them as it strips the
+  origin's, for every backend. With `git.fetch`, the msb seed also drops a kept URL that still carries one. The
+  tracked `.gitmodules` itself is the run's content and is not changed.
+  [The clone round trip](docs/reference/msb.md#the-clone-round-trip).
 
 ## v0.12.0 - 2026-12-15
 

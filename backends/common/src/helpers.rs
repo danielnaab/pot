@@ -22,6 +22,9 @@
 //! pub fn nix_relay_argv(socat: &str, max_children: Option<u32>) -> Vec<String>;
 //! pub fn nix_script(nix: &str) -> String;
 //!
+//! pub const PROXY_LOG_READ: u64;
+//! pub const PROXY_LIST_MAX: usize;
+//! pub fn read_proxy_log(path: &Path, max: u64) -> std::io::Result<String>;
 //! pub fn proxy_refusals(log: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>);
 //! pub fn names_proxy(cmdline: &[u8], rundir: &str) -> bool;
 //! pub fn helper_program(cmdline: &[u8], rundir: &str) -> Option<Helper>;
@@ -52,7 +55,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
-use crate::files::{read_own, write_new};
+use crate::files::{read_own, read_own_head, write_new};
 use crate::launch::Launch;
 use crate::policy::{Binding, Policy};
 
@@ -264,31 +267,76 @@ pub fn nix_script(nix: &str) -> String {
     )
 }
 
+/// The bytes of `proxy.log` an after event reads (the proxy stops its log at 4 MiB: proxy.py's `LOG_MAX`); bwrap's
+/// `PROXY_LOG_READ`.
+pub const PROXY_LOG_READ: u64 = 8 << 20;
+
+/// The destinations an after event lists, each of `denials` and `loopback` (proxy.py's `DENIED_MAX`); bwrap's
+/// `PROXY_LIST_MAX`.
+pub const PROXY_LIST_MAX: usize = 256;
+
+/// The proxy's log for the after event, a regular file only ([`read_own`]): at most MAX bytes (msb network review 1,
+/// finding 4). A longer one is cut at its last whole line within them and ends `LOGFULL`, as a log the proxy stopped
+/// does, so [`proxy_refusals`] says it was full.
+///
+/// # Errors
+///
+/// The I/O error, naming PATH.
+pub fn read_proxy_log(path: &Path, max: u64) -> std::io::Result<String> {
+    let (mut b, more) = read_own_head(path, max)?;
+    if more {
+        b.truncate(b.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1));
+        b.extend_from_slice(b"LOGFULL\n");
+    }
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
 /// What the proxy refused, from its log (bwrap's `after`): each `DENY host:port` (or `DENY (malformed)`) counted, and
 /// each `LOOPBACK host:port address` (a host that resolved to the host's own loopback), sorted. Run-chosen text is
-/// made safe for a terminal.
+/// made safe for a terminal. Bounded (msb network review 1, finding 4): [`PROXY_LIST_MAX`] destinations of each kind,
+/// in the order they came; the rest counted in one denial `(more)`, after the sorted ones; a log the proxy stopped
+/// (`LOGFULL`) adds the denial `(log full)`, last.
 #[must_use]
 pub fn proxy_refusals(log: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     use std::collections::BTreeMap;
     let mut denied: BTreeMap<String, u64> = BTreeMap::new();
     let mut local: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let (mut more, mut full) = (0u64, false);
     for line in log.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.first() {
-            Some(&"DENY") => *denied.entry(parts[1..].join(" ")).or_default() += 1,
-            Some(&"LOOPBACK") if parts.len() == 3 => {
-                *local
-                    .entry((parts[1].to_string(), parts[2].to_string()))
-                    .or_default() += 1;
+            Some(&"DENY") => {
+                let k = parts[1..].join(" ");
+                if denied.contains_key(&k) || denied.len() < PROXY_LIST_MAX {
+                    *denied.entry(k).or_default() += 1;
+                } else {
+                    more += 1;
+                }
             }
+            Some(&"LOOPBACK") if parts.len() == 3 => {
+                let k = (parts[1].to_string(), parts[2].to_string());
+                if local.contains_key(&k) || local.len() < PROXY_LIST_MAX {
+                    *local.entry(k).or_default() += 1;
+                } else {
+                    more += 1;
+                }
+            }
+            Some(&"LOGFULL") if parts.len() == 1 => full = true,
             _ => {}
         }
     }
+    let mut d: Vec<serde_json::Value> = denied
+        .into_iter()
+        .map(|(h, n)| serde_json::json!({ "host": crate::visible(&h), "count": n }))
+        .collect();
+    if more > 0 {
+        d.push(serde_json::json!({ "host": "(more)", "count": more }));
+    }
+    if full {
+        d.push(serde_json::json!({ "host": "(log full)", "count": 1 }));
+    }
     (
-        denied
-            .into_iter()
-            .map(|(h, n)| serde_json::json!({ "host": crate::visible(&h), "count": n }))
-            .collect(),
+        d,
         local
             .into_iter()
             .map(|((h, a), n)| serde_json::json!({ "host": crate::visible(&h), "address": crate::visible(&a), "count": n }))
@@ -851,6 +899,59 @@ mod tests {
             [serde_json::json!({ "host": "localhost:8080", "address": "127.0.0.1", "count": 2 })]
         );
         assert_eq!(proxy_refusals(""), (vec![], vec![]));
+    }
+
+    /// Bounded (msb network review 1, finding 4): `PROXY_LIST_MAX` destinations of each kind, the rest counted as
+    /// `(more)`; the proxy's `LOGFULL` is `(log full)`.
+    #[test]
+    fn the_proxy_logs_lists_are_bounded() {
+        use std::fmt::Write as _;
+        let mut log = String::new();
+        for i in 0..PROXY_LIST_MAX + 44 {
+            let _ = writeln!(log, "DENY d{i:04}.example:443");
+        }
+        for i in 0..PROXY_LIST_MAX + 3 {
+            let _ = writeln!(log, "LOOPBACK l{i:04}:1 127.0.0.1");
+        }
+        log.push_str("DENY d0000.example:443\nLOGFULL\n");
+        let (d, l) = proxy_refusals(&log);
+        assert_eq!(d.len(), PROXY_LIST_MAX + 2);
+        assert_eq!(
+            d[0],
+            serde_json::json!({ "host": "d0000.example:443", "count": 2 })
+        );
+        assert_eq!(
+            d[PROXY_LIST_MAX],
+            serde_json::json!({ "host": "(more)", "count": 47 })
+        );
+        assert_eq!(
+            d[PROXY_LIST_MAX + 1],
+            serde_json::json!({ "host": "(log full)", "count": 1 })
+        );
+        assert_eq!(l.len(), PROXY_LIST_MAX);
+    }
+
+    /// The after event reads at most `max` bytes of proxy.log, up to its last whole line, and says the log was full;
+    /// a log within the bound is read whole; a link is refused.
+    #[test]
+    fn the_proxy_log_read_is_capped() {
+        let d = std::env::temp_dir().join(format!("pot-backend-proxylog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("proxy.log");
+        fs::write(&path, "DENY a.example:443\n".repeat(100)).unwrap();
+        let got = read_proxy_log(&path, 100).unwrap();
+        assert_eq!(got, format!("{}LOGFULL\n", "DENY a.example:443\n".repeat(5)));
+        let (d0, _) = proxy_refusals(&got);
+        assert_eq!(d0[0], serde_json::json!({ "host": "a.example:443", "count": 5 }));
+        assert_eq!(d0[1], serde_json::json!({ "host": "(log full)", "count": 1 }));
+        assert_eq!(
+            read_proxy_log(&path, 1900).unwrap(),
+            "DENY a.example:443\n".repeat(100)
+        );
+        std::os::unix::fs::symlink(&path, d.join("link")).unwrap();
+        assert!(read_proxy_log(&d.join("link"), 100).is_err());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

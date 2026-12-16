@@ -1528,7 +1528,8 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
 /// `.git/modules/NAME/config`), copied into DIR at the same paths with every URL removed: `remote.*.url` and
 /// `pushurl`, `submodule.*.url` and `url.*.insteadOf` (a remote's or a mirror's URL can hold a credential or a signed
 /// query, and the guest is offline); with a git.fetch binding the clone's `remote.*.url` and `submodule.*.url` stay
-/// (`Plan::seed_url_keys`). A submodule whose URL went stays active (`submodule.NAME.active`), as its URL
+/// (`Plan::seed_url_keys`), unless one still carries a credential ([`url_carries_credential`]: then it goes too). A
+/// submodule whose URL went stays active (`submodule.NAME.active`), as its URL
 /// made it. Host git, on pot's own copies only, reading no config but the file; no value is ever an argument.
 /// The paths written, relative (`./.git/config`, …).
 /// A config that is not there is not carried; any other read error (an unreadable file, one that is not a regular
@@ -1574,8 +1575,25 @@ fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> 
                 )
             ));
         }
-        let names = String::from_utf8_lossy(&names.stdout).into_owned();
-        for name in names.split('\0').filter(|n| !n.is_empty()) {
+        let mut names: Vec<String> = String::from_utf8_lossy(&names.stdout)
+            .split('\0')
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .collect();
+        if p.keep_urls {
+            // the kept URLs too, when one still carries a credential (msb network review 1, finding 5): pot's clone
+            // strips them, so only an older clone's would; the values come on git's stdout, never as an argument
+            let kept = cfg(&["-z", "--get-regexp", KEPT_URL_KEYS])?;
+            names.extend(
+                String::from_utf8_lossy(&kept.stdout)
+                    .split('\0')
+                    .filter_map(|kv| kv.split_once('\n'))
+                    .filter(|(_, v)| url_carries_credential(v))
+                    .map(|(k, _)| k.to_string()),
+            );
+            names.dedup();
+        }
+        for name in names.iter().map(String::as_str) {
             let o = cfg(&["--unset-all", name])?;
             if !o.status.success() {
                 return Err(format!("the seed's {rel}: git config --unset-all failed"));
@@ -1590,6 +1608,28 @@ fn seed_configs(git: &str, p: &Plan, dir: &Path) -> Result<Vec<String>, String> 
         made.push(rel);
     }
     Ok(made)
+}
+
+/// The URL keys the seed keeps with a git.fetch binding ([`plan::FETCH_URL_KEYS`] removes the others).
+const KEPT_URL_KEYS: &str = r"^(remote\..*\.url|submodule\..*\.url)$";
+
+/// Whether core/clones.py's `without_credentials` would change URL: in a URL with a scheme, a userinfo (an ssh user
+/// name alone is kept), a query or a fragment. A URL with no scheme (scp-like, a path) is never changed.
+fn url_carries_credential(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let auth = rest.split('/').next().unwrap_or("");
+    if let Some((user, _)) = auth.rsplit_once('@') {
+        let ssh = matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "ssh" | "git+ssh" | "ssh+git"
+        );
+        if !ssh || user.contains([':', '?', '#']) {
+            return true;
+        }
+    }
+    rest.contains(['?', '#'])
 }
 
 /// The git configs the seed carries only as copies with no URL: the top's and each scion's, relative to the clone.
@@ -2065,10 +2105,11 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         .clone()
         .ok_or_else(|| refuse(format!("the backend's --config names no {}", probe::CLONE_TOOLS)))?;
     let looked = look(cfg, &msblook, None, &abs).map_err(refuse)?;
-    // what pot's proxy refused, from its log: a regular file only, never through a link; none, nothing refused
+    // what pot's proxy refused, from its log: a regular file only, never through a link, at most PROXY_LOG_READ bytes;
+    // none, nothing refused
     let log = abs.join("proxy.log");
-    let log = match read_own(&log) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+    let log = match pot_backend::helpers::read_proxy_log(&log, pot_backend::helpers::PROXY_LOG_READ) {
+        Ok(s) => s,
         Err(_) if log.symlink_metadata().is_err() => String::new(),
         Err(e) => return Err(refuse(e.to_string())),
     };
@@ -2497,6 +2538,70 @@ mod tests {
             "{top}"
         );
         remove_tree(&d).unwrap();
+    }
+
+    /// With git.fetch, a kept URL that still carries a credential (a clone pot made before it stripped
+    /// `submodule.*.url`, msb network review 1, finding 5) is dropped like the others, its submodule kept active; the
+    /// clean ones (pot's clone holds them so) stay.
+    #[test]
+    fn the_seed_drops_a_kept_url_with_a_credential() {
+        let Some(git) = on_path("git") else {
+            eprintln!("skipped: no git on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-seed-cred-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        let clone = d.join("clone");
+        fs::create_dir_all(clone.join(".git")).unwrap();
+        fs::write(
+            clone.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://example.invalid/r.git\n\
+             [submodule \"a\"]\n\turl = https://user:sekrit@example.invalid/a.git\n\
+             [submodule \"b\"]\n\turl = https://example.invalid/b.git?sig=sekrit\n\
+             [submodule \"c\"]\n\turl = ssh://git@example.invalid/c.git\n\
+             [submodule \"e\"]\n\turl = ../e.git\n",
+        )
+        .unwrap();
+        let mut p = empty_plan();
+        p.clone = clone.display().to_string();
+        p.keep_urls = true;
+        let configs = d.join("configs");
+        fs::create_dir(&configs).unwrap();
+        assert_eq!(seed_configs(&git, &p, &configs).unwrap(), ["./.git/config"]);
+        let top = fs::read_to_string(configs.join(".git/config")).unwrap();
+        assert!(!top.contains("sekrit"), "{top}");
+        assert!(top.contains("url = https://example.invalid/r.git"), "{top}");
+        assert!(top.contains("url = ssh://git@example.invalid/c.git"), "{top}");
+        assert!(top.contains("url = ../e.git"), "{top}");
+        assert!(top.contains("[submodule \"a\"]\n\tactive = true"), "{top}");
+        assert!(top.contains("[submodule \"b\"]\n\tactive = true"), "{top}");
+        remove_tree(&d).unwrap();
+    }
+
+    /// The URL forms clones.py's `without_credentials` changes: userinfo (an ssh user alone is kept), a query, a
+    /// fragment; scp-like and relative URLs are left.
+    #[test]
+    fn a_url_with_a_credential_is_known() {
+        for u in [
+            "https://u:p@h/x",
+            "https://tok@h/x",
+            "https://h/x?sig=1",
+            "https://h/x#f",
+            "ssh://u:p@h/x",
+            "ssh://u?x@h/x",
+        ] {
+            assert!(url_carries_credential(u), "{u}");
+        }
+        for u in [
+            "https://h/x",
+            "ssh://git@h/x",
+            "git@h:x.git",
+            "../x.git",
+            "/srv/x.git",
+            "file:///srv/x.git",
+        ] {
+            assert!(!url_carries_credential(u), "{u}");
+        }
     }
 
     /// An expected config that can't be read stops the seed, and the first archive leaves out every expected config

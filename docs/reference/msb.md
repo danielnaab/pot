@@ -229,8 +229,11 @@ scion's `.git/modules/NAME/config` are left out of that tar and follow it in a s
 (`tar --ignore-zeros` in the guest unpacks both), as copies with every `remote.*.url` and `pushurl`,
 `submodule.*.url` and `url.*.insteadOf` removed (host git, `git config --file` on pot's copies, no value an
 argument). With `git.fetch` the copies keep `remote.*.url` and `submodule.*.url` as pot's clone holds them (with no
-credential, query or fragment since 0.12.0), so git in the guest fetches through the broker; `pushurl` and
-`url.*.insteadOf` still go. The first archive leaves out every expected
+credential, query or fragment: the origin's since 0.12.0, and the `submodule.*.url` that `git submodule init` copies
+from `.gitmodules` since this release), so git in the guest fetches through the broker; `pushurl` and
+`url.*.insteadOf` still go, and so does a kept URL that still carries a credential, a query or a fragment (an older
+clone's; its submodule stays active). These guarantees are the generated configs': the tracked `.gitmodules` is the
+run's content and enters the guest as it is, a credential in it included. The first archive leaves out every expected
 config whatever was read; a config that is not there is not carried, and one that can't be read (unreadable, not a
 regular file) stops the seed: `the seed's git config can't be read: …`, a refusal before the command. A remote's or a mirror's URL can carry a
 credential or a signed query; without git.fetch nothing in the guest fetches or pushes, and the collect reads only
@@ -364,7 +367,8 @@ same), or msb listing the VMs without it (`gone: msb has no such VM`, what was c
 is exit 1. Then it runs
 `msblook.py` (stdin null, the look's environment) and prints the event: bwrap's keys, the clone's fields from the
 look, `denials` and `loopback` counted from `RUNDIR/proxy.log` (`DENY HOST:PORT` and `LOOPBACK HOST:PORT ADDRESS`
-lines, as the container's are; a regular file read never through a link; none, both `[]`), `sealed_left: []`. pot's existing recovery calls it: the next `pot runs` or `pot
+lines, as the container's are; a regular file read never through a link, its first 8 MiB only; none, both `[]`;
+bounded as the container's: [the proxy](container.md#the-network)), `sealed_left: []`. pot's existing recovery calls it: the next `pot runs` or `pot
 review` for a clone run whose pot died.
 
 ## Cleanup
