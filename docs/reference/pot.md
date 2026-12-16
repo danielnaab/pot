@@ -811,6 +811,26 @@ does not know is an error.
   locked inputs work. The run sees the whole store read-only, so it loses the `closure-store` guarantee.
   Fixed-output derivations reach the network outside the proxy. `pot explain` says both. With the capability, `nix`
   is also a command the run can start: `pot work nix flake check` runs the host's nix through the relay.
+  The run's builds are the host daemon's, and `--force-untrusted` does not sandbox them: a daemon with `sandbox` off
+  or `relaxed`, or allowed to fall back to none (`sandbox-fallback = true`), lets a build the run asks for read
+  whatever the build user can. So on Linux, on every backend (bubblewrap, the container, msb), pot reads both settings
+  once per start, before any backend's `prepare`, with the host nix it relays to (`nix config show sandbox`, then
+  `sandbox-fallback`, one key at a time, never the whole configuration): once as the daemon reads them (the
+  system's `nix.conf`, without `NIX_CONFIG`, `NIX_CONF_DIR` or a user's file) and once as the caller's nix sets
+  them (a trusted caller's relay passes its own settings on). Unless both say `sandbox = true` and
+  `sandbox-fallback = false`, the run is refused before it starts, `pot explain --backend-command` too: `pot (work):
+  the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false): a build the run asks
+  for could read the host's files. Set sandbox = true and sandbox-fallback = false in the daemon's nix.conf (NixOS:
+  nix.settings), restart it, and start the run again`. The reason is one of `… builds without its sandbox: sandbox =
+  false`, `… lets a build out of its sandbox: sandbox = relaxed`, `… builds without its sandbox where it can't make
+  one: sandbox-fallback = true` (each with `, in your nix configuration` when the caller's view is the one), or
+  `pot can't read the host nix's sandbox setting` (a setting that can't be read refuses: the gate fails closed).
+  `pot explain` adds `; refused, no run starts (REASON)` to the capability's row, and `pot why nix` says `nix is not
+  in a run here: the nix binding is refused (REASON)`. What the reading can't see: a daemon started with other
+  settings than its `nix.conf` (its command line, its own `NIX_CONFIG` or `NIX_CONF_DIR`), one restarted with
+  other settings after the start, a store other than the local daemon's (`NIX_REMOTE=ssh-ng://…`: the remote
+  machine's settings), and a policy handed to a backend's `prepare` by hand, not by pot. macOS keeps its note
+  instead (`nix builds run unsandboxed`): its daemon builds unsandboxed by default.
 
 ### Bindings
 
@@ -1548,7 +1568,7 @@ every repository, and leaves that part out when the context includes none.
 | A program not in the run | `pot (work): no-such-tool-x is not in this run.` (on the host, `… is not in a run here, nor on the host's PATH.` when the host lacks it too, then `  install it (for a repository's own tools, its package manager), then:`), then the `one run:` and `permanent:` lines ([below](#pot-why-answers)) |
 | A kit command | `claude is claude-code@personal's command: pot claude`. A name that is also a workspace path (`nix`) gets both answers, command first. |
 | A variable that a binding carries | `CLAUDE_CODE_OAUTH_TOKEN is carried by claude-code@personal's credential (env ~/.config/pot/claude-token-personal (the run holds it)), in pot claude runs`. It never suggests `--env`. |
-| `nix`, in a run with the `nix` capability | `nix is in this run: the host's nix, through the nix capability's relay` |
+| `nix`, in a run with the `nix` capability | `nix is in this run: the host's nix, through the nix capability's relay`; on the host, where the daemon builds without its sandbox, `pot (work): nix is not in a run here: the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false)` ([the nix capability](#capabilities)) |
 | A file `pot` generates | `/etc/passwd is readable: pot generates it for each run` |
 | A store path | `… is readable: in the store, which this run sees as its closure (another path is absent)`; in a run with `nix`, `… which this run sees whole` |
 | A path a request reads | `~/src/agent-skills is readable: read ~/src/agent-skills (claude-code@personal)` |

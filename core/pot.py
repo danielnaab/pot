@@ -1849,6 +1849,9 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
     if sys.platform == "darwin" and any(b["capability"] == "nix" for b in policy.get("bindings") or []):
         # §11: the nix capability's builds run in the host's daemon, which on macOS builds unsandboxed by default
         report["notes"].append("nix builds run unsandboxed (the host's daemon, on macOS)")
+    elif sys.platform != "darwin":
+        # msb network review 3, finding 3: every Linux backend's relay, gated on the host daemon's sandbox
+        report["nixGate"] = nix_gate(policy, host_tools().get("nix"), os.environ)
     credential_notes(report)
     agent = command_agent(root, report)
     report["agentHooks"] = list(agent.get("hooks") or [])
@@ -2800,6 +2803,8 @@ def run(host, root, context, flags, cmd):
             show("error", f"run {rid} · stopped: "
                  + (f"pot grant {' '.join(names)}" if names else "a kit is not a verified release"))
             return C.EXIT_GRANT
+        if report.get("nixGate"):
+            raise C.Refusal(nix_gate_text(ctx["name"], report["nixGate"]))
         launch = launch_facts(host, root, policy, ws, flags, report["argv"])
         launch["netFix"] = C.permanent_fix("--net", "", report, root)
         launch["pkgFix"] = C.permanent_fix("--package", "", report, root)
@@ -3578,6 +3583,66 @@ def host_tools():
     return out
 
 
+# the nix binding's gate (msb network review 3, finding 3): the relay hands a run's builds to the host's daemon, which
+# `--force-untrusted` does not sandbox. A daemon with `sandbox` off or relaxed, or allowed to fall back to none, lets a
+# build the run asks for read what the build user can, so pot refuses the binding there, for every Linux backend.
+NIX_SANDBOX_KEYS = ("sandbox", "sandbox-fallback")
+# what only the caller's nix reads: the daemon reads the system's nix.conf (its compiled default) alone
+NIX_CALLER_CONF = ("NIX_CONFIG", "NIX_CONF_DIR")
+
+
+def nix_settings(nix, env):
+    """KEY -> value of NIX's sandbox settings as ENV sees them (`nix config show KEY`, one key at a time: never the
+    whole configuration, which can hold access-tokens); None where one can't be read."""
+    out = {}
+    for k in NIX_SANDBOX_KEYS:
+        try:
+            r = subprocess.run([nix, "--extra-experimental-features", "nix-command", "config", "show", k], env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            v = r.stdout.strip()
+            out[k] = v if r.returncode == 0 and v and "\n" not in v else None
+        except (OSError, subprocess.SubprocessError):
+            out[k] = None
+    return out
+
+
+def nix_daemon_env(env):
+    """ENV as the host's daemon reads its configuration: the system's nix.conf, no user's file, no NIX_CONFIG."""
+    return {**{k: v for k, v in env.items() if k not in NIX_CALLER_CONF}, "NIX_USER_CONF_FILES": ""}
+
+
+def nix_sandbox_gap(views):
+    """Why the nix binding is refused, or None: VIEWS is [(suffix, settings)], the daemon's view then the caller's
+    (a trusted caller's relay passes its own settings on). A setting that can't be read refuses (fail closed)."""
+    for suffix, s in views:
+        for k in NIX_SANDBOX_KEYS:
+            if s.get(k) is None:
+                return f"pot can't read the host nix's {k} setting{suffix}"
+        if s["sandbox"] == "relaxed":
+            return f"the host's nix daemon lets a build out of its sandbox: sandbox = relaxed{suffix}"
+        if s["sandbox"] != "true":
+            return f"the host's nix daemon builds without its sandbox: sandbox = {s['sandbox']}{suffix}"
+        if s["sandbox-fallback"] != "false":
+            return ("the host's nix daemon builds without its sandbox where it can't make one: "
+                    f"sandbox-fallback = {s['sandbox-fallback']}{suffix}")
+    return None
+
+
+def nix_gate(policy, nix, environ):
+    """The nix binding's gate, read once per start: None (no nix binding, no host nix, or a sandboxed daemon), else
+    why it is refused. NIX is launch.json's hostTools.nix; without it the relay's own message stops the run."""
+    if not nix or not any(b["capability"] == "nix" for b in policy.get("bindings") or []):
+        return None
+    return nix_sandbox_gap([("", nix_settings(nix, nix_daemon_env(environ))),
+                            (", in your nix configuration", nix_settings(nix, dict(environ)))])
+
+
+def nix_gate_text(ctxname, reason):
+    return (f"pot ({ctxname}): the nix binding is refused ({reason}): a build the run asks for could read the host's "
+            "files. Set sandbox = true and sandbox-fallback = false in the daemon's nix.conf (NixOS: nix.settings), "
+            "restart it, and start the run again")
+
+
 def store_root(p):
     parts = p.split("/")
     return "/".join(parts[:4])
@@ -3978,6 +4043,8 @@ def explain(host, root, context, flags, cmd):
         if flags.get("json"):
             print(json.dumps(policy, indent=1))
         elif flags.get("backend-command"):
+            if report.get("nixGate"):
+                raise C.Refusal(nix_gate_text(ctx["name"], report["nixGate"]))
             launch = launch_facts(host, root, policy, ws, flags, report["argv"])
             pins = workspace_pins(host.git, policy)
             if pins is not None:
@@ -4026,7 +4093,7 @@ def why_facts(policy, report, root):
                     carried[e] = f"{e} is carried by {n}'s {cap['name']} ({how}), in pot {cname} runs"
     return {"netFix": C.permanent_fix("--net", "", report, root), "envFix": C.permanent_fix("--env", "", report, root),
             "pkgFix": C.permanent_fix("--package", "", report, root), "readFix": C.permanent_fix("--read", "", report, root),
-            "commands": cmds, "carried": carried}
+            "commands": cmds, "carried": carried, "nixGate": report.get("nixGate")}
 
 
 def why_args(flags, args):
@@ -4305,6 +4372,8 @@ def command_answer(policy, x, pre, facts, srcs, on_host):
         if i["kind"] == "package" and i["effective"] and os.access(os.path.join(i["value"], "bin", x), os.X_OK):
             return f"{x} is in {'a run here' if on_host else 'this run'}: {i['value']}/bin/{x} ({srcs(i)})"
     if x == "nix" and any(b["capability"] == "nix" for b in policy.get("bindings") or []):
+        if facts.get("nixGate"):
+            return f"{pre} nix is not in {'a run here' if on_host else 'this run'}: the nix binding is refused ({facts['nixGate']})"
         return "nix is in this run: the host's nix, through the nix capability's relay"
     import shutil
     if on_host and not shutil.which(x):
