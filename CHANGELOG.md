@@ -19,8 +19,12 @@ v2.14.0's `sandbox` on).
   `/run/pot/*.sock`, and the run's command can't end them. A nix run's VM shares the host's whole store read-only.
   With `git.fetch`, the seed keeps the clone's `remote.*.url` and `submodule.*.url` (without one, it holds no URL, as
   before). mkRoot's msb config gains `proxy`, `broker`, `shim`, `socat`, `setpriv`, `netClosure` and `shimClosure`.
-  `after` and `cleanup` stop the helpers a killed run left; cleanup's exit 0 also means no helper runs. Credentials,
-  MCP, secret variables and siblings are still refused, and the guest has no `/run/pot/denials` yet.
+  Each helper leads a session of its own and is recorded in `msb/helpers.json` (pid, start time, boot; versioned) as
+  it starts, so `run`'s teardown, `after` and `cleanup` stop it and its workers (a broker's ssh, a relay's daemons)
+  whatever the config, after an upgrade too, and wherever they run, and confirm them gone: until then `after` stays
+  pending (75) and recovers nothing, and `cleanup` exits 1 keeping the folder; a `/proc` entry that can't be read
+  counts as unknown, never absent (msb network review 1, finding 3). Credentials, MCP, secret variables and siblings
+  are still refused, and the guest has no `/run/pot/denials` yet.
   [The network and the relays](docs/reference/msb.md#the-network-and-the-relays).
 - **The broker's opt-in limits:** `broker.py --max-fetches N` and `--max-status N` answer a request read and allowed
   while N of its kind run `ERR busy: N fetches at once` (`… status updates at once`) and close it, before ssh or

@@ -4,12 +4,14 @@
 //! - [`launch`]: launch.json's models, read leniently as pot writes them
 //! - [`files`]: the run folder's files, never through a link
 //! - [`helpers`]: the host helpers (proxy, broker, nix relay): their commands, starting and stopping them
+//! - [`sessions`]: the record of the helpers a run started, and their teardown, confirmed from it
 //! - [`visible`]: run-chosen text made safe for a terminal
 
 pub mod files;
 pub mod helpers;
 pub mod launch;
 pub mod policy;
+pub mod sessions;
 
 use std::fmt::Write as _;
 
