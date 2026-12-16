@@ -3448,7 +3448,8 @@ PROBE
 
 # rollback (a release check, not in the default run): pot 0.1.0 writes nothing that graft v2.21.0's pot can't read.
 # Two roots with the same arguments, one from this pot and one from POT_ROLLBACK_FROM (default
-# github:danielnaab/graft/v2.21.0), share one grants file (grants/1) and one state folder (runs/1, the cache):
+# github:danielnaab/graft/v2.21.0), share one grants file (grants/1) and one state folder (runs/1, the cache);
+# the old pot's runs --json is checked against the runs/N it prints (its "version"):
 # this pot grants and runs, then the old one runs on the same state without asking again, lists and fetches this
 # pot's runs, and leaves the grants as they were; then this pot reads what the old one wrote. Both pots' state is
 # in the work directory, never the person's own.
@@ -3533,7 +3534,9 @@ EOF
   expect "it ran" has "rbk-tool ran"
   ran "rollback: the old pot lists this pot's runs" old_ runs --json --all
   expect "the dispatch, in review" test "$(jq -r --arg id "$nid" '.runs[] | select(.id == $id) | .state' <<<"$out")" = review
-  expect "valid runs/1" valid contracts/runs-1.schema.json
+  # the schema the old pot prints, by its version: runs/1 for graft's pot, runs/2 for pot since v0.10.0
+  local rv && rv=$(jq -r '.version' <<<"$out")
+  expect "valid runs/$rv (the old pot's own)" valid "contracts/runs-$rv.schema.json"
   ran "rollback: the old pot fetches this pot's dispatch" old_ review "$nid" --fetch
   expect "its commit is here" test "$(git_ log -1 --format=%s "refs/remotes/pot-$nid/main")" = from-new
   expect "rollback: the old pot left the grants as they were" cmp -s "$work/rbgrants.before" "$work/rbgrants/grants.json"
