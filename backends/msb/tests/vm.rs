@@ -1788,7 +1788,7 @@ fn left_in_vsock(run: &Path) -> Vec<String> {
 }
 
 /// RUN's helpers' holder as its record names it (`msb/helpers-holder`, pot-msb's holder line: `PID1 SLEEP USER USER
-/// PIDNS`): PID 1's host pid and the PID namespace's inode.
+/// PIDNS BOOT START`): PID 1's host pid and the PID namespace's inode.
 fn helpers_holder(run: &Path) -> Option<(i32, u64)> {
     let t = fs::read_to_string(run.join("msb/helpers-holder")).ok()?;
     let f: Vec<&str> = t.split_whitespace().collect();
@@ -1863,7 +1863,20 @@ fn hold_helpers(s: &Setup, run: &Path) -> (Child, i32, u64) {
     let pidns = ino(&format!("/proc/{pid1}/ns/pid")).unwrap();
     let record = run.join("msb/helpers-holder");
     let _ = fs::remove_file(&record);
-    fs::write(&record, format!("{pid1} {sl} {user} {user} {pidns}\n")).unwrap();
+    // this pot's record: the boot id and PID 1's start time last (a v0.12.0 record, five fields, is never trusted
+    // without the run's VM in its command line: msb network review 4, finding 1)
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let proc_stat = fs::read_to_string(format!("/proc/{pid1}/stat")).unwrap();
+    let start = proc_stat[proc_stat.rfind(')').unwrap() + 1..]
+        .split_whitespace()
+        .nth(22 - 3)
+        .unwrap()
+        .to_owned();
+    fs::write(
+        &record,
+        format!("{pid1} {sl} {user} {user} {pidns} {} {start}\n", boot.trim()),
+    )
+    .unwrap();
     (child, i32::try_from(pid1).unwrap(), pidns)
 }
 

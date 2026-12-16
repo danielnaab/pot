@@ -401,6 +401,11 @@ class Fetch(unittest.TestCase):
         self.assertEqual(jump, self.calls()[0]["argv"][1] + ".jump")
         self.assertIn(["-F", jump, "-G", "-p", "2022", "--", "hop@jump.example"],
                       [a[:7] for a in self.g_calls()])
+        # the broker removes them once ssh is stopped, after the run has seen its output end: wait for that
+        end = time.monotonic() + 10
+        while (os.path.exists(jump) or any(f.startswith("ssh-config.") for f in os.listdir(self.dir))) \
+                and time.monotonic() < end:
+            time.sleep(0.02)
         self.assertFalse(os.path.exists(jump))
         self.assertEqual([f for f in os.listdir(self.dir) if f.startswith("ssh-config.")], [])
 
