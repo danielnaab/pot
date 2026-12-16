@@ -358,9 +358,11 @@ def ssh_user_config(home):
     return p if p and os.path.isfile(p) else "/dev/null"
 
 
-def ssh_g_argv(ssh, conf, dest, port=None):
-    """`ssh -G` for DEST (USER@HOST or HOST) and PORT through the ssh config CONF: what ssh would use."""
-    return [ssh, "-F", conf, "-G", *(["-p", port] if port else []), "--", dest]
+def ssh_g_argv(ssh, conf, dest, port=None, command=None):
+    """`ssh -G` for DEST (USER@HOST or HOST) and PORT through the ssh config CONF: what ssh would use. COMMAND, the
+    fetch's own (`git-upload-pack 'PATH'`), follows as an ordinary git fetch gives it, so a rule that depends on the
+    command (OpenSSH 10's `Match command` and `Match sessiontype`) resolves as for that fetch (msb network review 3)."""
+    return [ssh, "-F", conf, "-G", *(["-p", port] if port else []), "--", dest, *([command] if command else [])]
 
 
 def ssh_g_parse(text):
@@ -382,12 +384,12 @@ def ssh_settings(g):
         raise ValueError("ssh -G gave no user, hostname or port") from None
 
 
-def ssh_resolve(ssh, conf, dest, port=None, timeout=5):
+def ssh_resolve(ssh, conf, dest, port=None, timeout=5, command=None):
     """ssh_g_parse of `ssh -G` (ssh_g_argv), run here and now (pot why; the broker runs its own as a worker).
     ValueError when ssh fails or takes longer than TIMEOUT seconds."""
     import signal
     import subprocess
-    p = subprocess.Popen(ssh_g_argv(ssh, conf, dest, port), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    p = subprocess.Popen(ssh_g_argv(ssh, conf, dest, port, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         out, _ = p.communicate(timeout=timeout)
@@ -401,25 +403,106 @@ def ssh_resolve(ssh, conf, dest, port=None, timeout=5):
 
 
 # The request's own ssh config (ssh_pinned_config), msb network review 2, finding 1. First its pinned options (ssh
-# takes an option's first value): no connection sharing, nothing forwarded, no terminal, no local command, batch mode,
-# only GIT_PROTOCOL sent. Then the resolved ones, but for those, the ones a fetch must not have (forwardings, a
-# remote command: the broker gives git-upload-pack) and `host` (-G's own; in a config it opens a block).
+# takes an option's first value): no connection sharing, nothing forwarded or delegated (an agent, Kerberos
+# credentials), no terminal, no local command, batch mode, only GIT_PROTOCOL sent, and no password, keyboard-interactive
+# or host-based login (review 3, finding 1: the host's key is not the caller's). Then the resolved options that
+# SSH_CARRIED lists, and only those (review 3, finding 6): -G prints a value as text, unquoted, and only what can be
+# written back as ssh read it is carried; an option -G prints that is not listed is left at ssh's default.
 SSH_PINNED = ("batchmode yes", "controlmaster no", "controlpath none", "controlpersist no", "canonicalizehostname no",
               "clearallforwardings yes", "forwardagent no", "forwardx11 no", "forwardx11trusted no",
-              "permitlocalcommand no", "requesttty no", "sessiontype default", "stdinnull no",
-              "forkafterauthentication no", "tunnel no", "sendenv GIT_PROTOCOL")
-SSH_DROPPED = {"host", "localforward", "remoteforward", "dynamicforward", "permitremoteopen", "remotecommand",
-               "localcommand", "proxyjump", "setenv"} | {o.split()[0] for o in SSH_PINNED}
-SSH_IDENTITY = {"identityfile", "identitiesonly", "certificatefile", "pkcs11provider"}  # replaced by a key file
-SSH_ONE_WORD = {"user", "hostname", "hostkeyalias", "identityfile", "certificatefile", "identityagent",
-                "pkcs11provider", "securitykeyprovider", "revokedhostkeys", "xauthlocation"}
+              "gssapidelegatecredentials no", "permitlocalcommand no", "requesttty no", "sessiontype default",
+              "stdinnull no", "forkafterauthentication no", "tunnel no", "sendenv GIT_PROTOCOL",
+              "passwordauthentication no", "kbdinteractiveauthentication no", "hostbasedauthentication no",
+              "addkeystoagent no")
+# With a key file (key.file), that key by public key alone: no other identity (IdentitiesOnly, no PKCS#11 token) and
+# no other method, GSSAPI's Kerberos login among them (review 3, finding 1). An ssh built without GSSAPI warns of the
+# option and goes on.
+SSH_PINNED_KEY = ("preferredauthentications publickey", "pubkeyauthentication yes", "gssapiauthentication no",
+                  "identitiesonly yes", "pkcs11provider none")
+# What is carried, by how -G prints it (OpenSSH 9.x's dump_client_config):
+#   word   one token as ssh reads it (a name, a number, yes/no, an algorithm list): no space, quote, backslash or %
+#   words  tokens (IPQoS's two classes, RekeyLimit's size and time), each a word
+#   path   one value a line, as written (-G expands it later, at connect): quoted when it holds a space
+#   expanded one path, which -G prints with ~ and its %-tokens expanded and ssh would expand again: quoted, with
+#          no % or $ left (ssh's own tokens and variables, which can't be told from a path's own)
+#   files  a list of paths on one line, expanded and joined by spaces with no quotes: carried only when each word is
+#          an absolute path (or none) and no two words could be one path (the folder of their join exists)
+#   line   the rest of the line, as ssh stores it (a command: ssh reads it verbatim)
+# Why each: the user, host name and port are what was allowed; the host key's checks (alias, known hosts, revoked
+# keys, the known hosts command, strictness, DNS, CheckHostIP) so the host is verified as you verify it; the
+# connection's (address family and bind, timeouts, keepalives, algorithms, rekeying, QoS, compression, the proxy
+# command) so it reaches the host as yours does; the log level; and the agent's socket and the security key
+# provider, which a key may need. With the agent's keys (key.agent, no key file) also your identities and your
+# choice of methods: IdentityFile, IdentitiesOnly, CertificateFile and PKCS11Provider choose among the agent's keys,
+# and GSSAPI login stays as your config has it (the host's ssh identity, Kerberos included; never delegated).
+# Left out: what the pins replace, forwardings, a remote or local command, SetEnv, ProxyJump (a ProxyCommand,
+# _ssh_jump), canonicalisation (off), and what a fetch with no terminal never uses (escape characters, X11, tunnels,
+# channel timeouts, password prompts, keystroke timing, visual host keys).
+SSH_CARRIED = {
+    **dict.fromkeys(("user", "hostname", "port", "hostkeyalias", "addressfamily", "bindaddress", "bindinterface",
+                     "checkhostip", "compression", "connectionattempts", "connecttimeout", "ciphers", "macs",
+                     "kexalgorithms", "hostkeyalgorithms", "casignaturealgorithms", "pubkeyacceptedalgorithms",
+                     "requiredrsasize", "fingerprinthash", "hashknownhosts", "stricthostkeychecking",
+                     "updatehostkeys", "verifyhostkeydns", "nohostauthenticationforlocalhost", "tcpkeepalive",
+                     "serveraliveinterval", "serveralivecountmax", "proxyusefdpass", "loglevel"), "word"),
+    "ipqos": "words", "rekeylimit": "words",
+    "securitykeyprovider": "path", "identityagent": "expanded", "revokedhostkeys": "expanded",
+    "userknownhostsfile": "files", "globalknownhostsfile": "files",
+    "proxycommand": "line", "knownhostscommand": "line",
+}
+SSH_AGENT_CARRIED = {   # with the agent's keys only (a key file pins its own)
+    **dict.fromkeys(("identitiesonly", "preferredauthentications", "pubkeyauthentication", "gssapiauthentication",
+                     "gssapikeyexchange", "gssapitrustdns", "gssapirenewalforcesrekey", "gssapiclientidentity",
+                     "gssapiserveridentity", "gssapikexalgorithms"), "word"),
+    "identityfile": "path", "certificatefile": "path", "pkcs11provider": "path",
+}
 
 
-def _ssh_word(v, k):
-    """V as one word of an ssh config line, quoted when it holds a space; ValueError for what a line can't carry."""
+def _ssh_word(v, what):
+    """V as one word of an ssh config line, quoted when it holds a space; ValueError (WHAT can't be carried) for what a
+    line can't carry."""
     if any(c in v for c in '"\\\n') or not v:
-        raise ValueError(f"the ssh config's {k} can't be carried")
+        raise ValueError(f"{what} can't be carried to the fetch's own config (a quote or a backslash)")
     return f'"{v}"' if re.search(r"\s", v) or v.startswith("#") else v
+
+
+def _ssh_value(k, kind, v):
+    """V, -G's text for K, as a config line carries it (SSH_CARRIED's KIND); ValueError when it can't be told apart
+    (review 3, finding 6)."""
+    def bad(why):
+        return ValueError(f"your ssh config's {k} can't be carried to the fetch's own config ({why}): {clean_text(v)}")
+
+    def word(w):
+        if not w or re.search(r'[\s"\'\\%]', w) or w.startswith("#"):
+            raise bad("a space, a quote or a %")
+        return w
+    if kind == "word":
+        return word(v)
+    if kind == "words":
+        return " ".join(word(w) for w in v.split())
+    if kind == "path":
+        return _ssh_word(v, f"your ssh config's {k}")
+    if kind == "expanded":
+        if "%" in v or "$" in v or v.startswith("~"):
+            raise bad("a % or a $ ssh would read as its own")
+        return _ssh_word(v, f"your ssh config's {k}")
+    if kind == "files":
+        ws = v.split()
+        if ws == ["none"]:
+            return v
+        if not ws or any(not w.startswith("/") or re.search(r'["\'\\%$]', w) for w in ws):
+            raise bad("a path with a space, a quote, a % or a $")
+        for i in range(len(ws)):
+            for j in range(i + 1, len(ws)):
+                joined = " ".join(ws[i:j + 1])
+                if os.path.lexists(joined) or os.path.isdir(os.path.dirname(joined)):
+                    raise bad("a path with a space")
+        return " ".join(ws)
+    return v    # line
+
+
+def clean_text(v, n=80):
+    return "".join(c for c in str(v) if c.isprintable())[:n]
 
 
 def _ssh_jump(jump, ssh, conf):
@@ -429,7 +512,7 @@ def _ssh_jump(jump, ssh, conf):
     hops = jump.split(",")
     m = re.fullmatch(r"(?:ssh://)?(?:([^@/]+)@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::([0-9]+))?/?", hops[-1])
     if not m:
-        raise ValueError("the ssh config's proxyjump can't be carried")
+        raise ValueError("your ssh config's proxyjump can't be carried to the fetch's own config")
     user, host, port = m.groups()
     argv = [ssh, "-F", conf, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"]
@@ -440,18 +523,19 @@ def _ssh_jump(jump, ssh, conf):
 
 def ssh_pinned_config(g, key, ssh, conf):
     """The request's own ssh config (msb network review 2, finding 1), from G, `ssh -G` of the request through the
-    caller's config CONF: SSH_PINNED, then what ssh resolved, but for SSH_DROPPED. With KEY (a binding's key file)
-    every identity is replaced by it, IdentitiesOnly, and no PKCS#11 token: no other identity is offered. With none
-    (the agent's keys), the identities stay as the caller's config gives them (its IdentityFile and IdentitiesOnly
-    choose among the agent's keys). A ProxyJump becomes its ProxyCommand (_ssh_jump). ValueError for a value that a
-    config line can't carry."""
+    caller's config CONF: SSH_PINNED, then what ssh resolved that SSH_CARRIED lists (review 3, finding 6). With KEY (a
+    binding's key file) it is the one identity, offered by public key alone (SSH_PINNED_KEY: review 3, finding 1).
+    With none (the agent's keys), the identities and methods stay as the caller's config gives them
+    (SSH_AGENT_CARRIED), with nothing delegated. A ProxyJump becomes its ProxyCommand (_ssh_jump). ValueError for a
+    value that a config line can't carry as ssh read it."""
     lines = list(SSH_PINNED)
     if key:
-        lines += [f"identityfile {_ssh_word(key.replace('%', '%%'), 'key')}", "identitiesonly yes", "pkcs11provider none"]
+        one = _ssh_word(key.replace("%", "%%"), "the binding's key file")
+        lines += [f"identityfile {one}", *SSH_PINNED_KEY]
+    carried = SSH_CARRIED if key else {**SSH_CARRIED, **SSH_AGENT_CARRIED}
     for k, vs in g.items():
-        if k in SSH_DROPPED or (key and k in SSH_IDENTITY):
-            continue
-        lines += [f"{k} {_ssh_word(v, k) if k in SSH_ONE_WORD else v}" for v in vs]
+        if k in carried:
+            lines += [f"{k} {_ssh_value(k, carried[k], v)}" for v in vs]
     if g.get("proxyjump") and not g.get("proxycommand"):
         lines.append("proxycommand " + _ssh_jump(g["proxyjump"][0], ssh, conf))
     return "\n".join(lines) + "\n"
@@ -459,14 +543,29 @@ def ssh_pinned_config(g, key, ssh, conf):
 
 def ssh_pinned_ok(g, pinned, key):
     """Whether PINNED, `ssh -G` through the request's own config, is what G (through the caller's) was allowed as: the
-    same user, host name and port, no connection sharing, no ProxyJump left, and with KEY one identity, only."""
+    same user, host name and port, no connection sharing, no ProxyJump left, every carried option as G has it (review
+    3, finding 6), nothing delegated and no password, keyboard-interactive or host-based login, and with KEY one
+    identity, only, by public key alone (review 3, finding 1). An option -G does not print (GSSAPI's, in an ssh built
+    without it) is off."""
     if ssh_settings(g) != ssh_settings(pinned):
         return False
     if pinned.get("controlmaster") != ["false"] or pinned.get("controlpath", ["none"]) != ["none"]:
         return False
     if pinned.get("proxyjump") or (g.get("proxyjump") and not pinned.get("proxycommand")):
         return False
-    return not key or (pinned.get("identitiesonly") == ["yes"] and len(pinned.get("identityfile") or []) == 1)
+    carried = SSH_CARRIED if key else {**SSH_CARRIED, **SSH_AGENT_CARRIED}
+    if any(pinned.get(k) != vs for k, vs in g.items() if k in carried):
+        return False
+    off = {"forwardagent": ["no"], "passwordauthentication": ["no"], "kbdinteractiveauthentication": ["no"],
+           "hostbasedauthentication": ["no"], "gssapidelegatecredentials": ["no"]}
+    if any(pinned.get(k, ["no"]) != v for k, v in off.items()):
+        return False
+    if not key:
+        return True
+    return (pinned.get("identitiesonly") == ["yes"] and len(pinned.get("identityfile") or []) == 1
+            and pinned.get("preferredauthentications") == ["publickey"]
+            and pinned.get("pubkeyauthentication") in (["yes"], ["true"])
+            and pinned.get("gssapiauthentication", ["no"]) == ["no"])
 
 
 def repo_identity(origin, machine, common):

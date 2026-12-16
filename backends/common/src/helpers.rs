@@ -86,7 +86,8 @@ pub const BROKER_KEEP: &[&str] = &[
     "TMUX_TMPDIR",
     "XDG_RUNTIME_DIR",
     "SSH_AUTH_SOCK",
-    // A4: GSSAPI ssh's credential cache
+    // A4: GSSAPI ssh's credential cache, for `key.agent`'s fetches (msb network review 3, finding 1: broker.py drops
+    // it from a key file's ssh, whose config turns GSSAPI off)
     "KRB5CCNAME",
 ];
 

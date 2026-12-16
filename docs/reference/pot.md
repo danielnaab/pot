@@ -743,8 +743,11 @@ does not know is an error.
   and `pot (work): the run tried git fetch URL (not a bound git.fetch remote): pot why HOST`.
   - **What a remote allows** is what host ssh will reach: the user, host name and port that ssh resolves through
     your ssh config, and the path sent to `git-upload-pack`, never a folded identity key. For each fetch the broker
-    asks host ssh, `ssh -F ~/.ssh/config -G [-p PORT] DEST` (your config given explicitly, `/dev/null` when you have
-    none; `/etc/ssh/ssh_config` is not read), what it would use. A `remote` is an `ssh://` URL, the scp form
+    asks host ssh, `ssh -F ~/.ssh/config -G [-p PORT] DEST "git-upload-pack 'PATH'"` (your config given explicitly,
+    `/dev/null` when you have none; `/etc/ssh/ssh_config` is not read), what it would use. The fetch's own command is
+    given as git gives it, so a rule on the command (OpenSSH 10's `Match command` and `Match sessiontype`) resolves
+    as for an ordinary fetch; a `Match exec` runs then, once for each `-G` (the fetch's own config has no `Match`
+    left), and can't see the command (ssh has no token for it). A `remote` is an `ssh://` URL, the scp form
     `user@host:path` or `host:path`, a key `host[:port]/path` (`host:2222/x`, a port of digits, is a key), or `*`
     alone; `*` and `?` match. **`*`** allows any remote: it is the remote a `git.fetch` request that names none was
     granted. **The user** is the one ssh will log in as (the URL's, else your config's `User`, else your name): a
@@ -769,22 +772,43 @@ does not know is an error.
     way, from the same code.
   - **Host ssh runs with a config of the fetch's own** (msb network review 2): what `ssh -G` resolved, written to a
     private file in the run's helpers folder and removed with the fetch, then read back by `ssh -G` (the user, host
-    name and port must be the ones allowed) before `ssh -F FILE HOST git-upload-pack 'PATH'` runs. With `key.file`,
-    every `IdentityFile`, `CertificateFile` and `PKCS11Provider` of your config is replaced by the key, with
-    `IdentitiesOnly yes`: no other identity is offered. With `key.agent`, the identities are your config's for that
-    host (its `IdentityFile` and `IdentitiesOnly` choose among the agent's keys), as ssh would offer them. Always:
-    `BatchMode yes`, no connection sharing (`ControlMaster no`, `ControlPath none`, `ControlPersist no`), no
-    forwarding (`ClearAllForwardings yes`, `ForwardAgent no`, `ForwardX11 no`, no `LocalForward`, `RemoteForward`,
-    `DynamicForward`), no terminal, `RemoteCommand`, `LocalCommand`, `SetEnv` or tunnel, and only `GIT_PROTOCOL`
-    sent. `ProxyCommand`, the known hosts files and the rest stay as resolved; a `ProxyJump` becomes the
+    name and port must be the ones allowed, and every option carried as resolved) before
+    `ssh -F FILE HOST git-upload-pack 'PATH'` runs. **With `key.file`** the key is the one identity and public key
+    the one method (review 3): `PreferredAuthentications publickey`, `PubkeyAuthentication yes`, `IdentitiesOnly
+    yes`, every `IdentityFile`, `CertificateFile` and `PKCS11Provider` of your config replaced by the key, and
+    `GSSAPIAuthentication no`, so neither another key nor host Kerberos stands in for it; host ssh gets no
+    `KRB5CCNAME` either. **With `key.agent`** the binding is the host's ssh identity as your config chooses it: its
+    `IdentityFile`, `IdentitiesOnly` and `CertificateFile` choose among the agent's keys, and its
+    `PreferredAuthentications` and `GSSAPIAuthentication` stay, so a host you reach with Kerberos is fetched with
+    Kerberos (the broker keeps `KRB5CCNAME` for that). **Always:** `BatchMode yes`, no connection sharing
+    (`ControlMaster no`, `ControlPath none`, `ControlPersist no`), nothing forwarded or delegated
+    (`ClearAllForwardings yes`, `ForwardAgent no`, `GSSAPIDelegateCredentials no`, `ForwardX11 no`, no
+    `LocalForward`, `RemoteForward`, `DynamicForward`), no password, keyboard-interactive or host-based login
+    (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `HostbasedAuthentication no`), `AddKeysToAgent
+    no`, no terminal, `RemoteCommand`, `LocalCommand`, `SetEnv` or tunnel, and only `GIT_PROTOCOL` sent (an ssh built
+    without GSSAPI warns of its options and goes on). **Only what `-G` prints faithfully is carried**, a list of
+    options (`SSH_CARRIED` in `compose.py`, each with why): the user, host name and port; the host key's checks
+    (`HostKeyAlias`, `UserKnownHostsFile`, `GlobalKnownHostsFile`, `RevokedHostKeys`, `KnownHostsCommand`,
+    `StrictHostKeyChecking`, `CheckHostIP`, `VerifyHostKeyDNS`, `UpdateHostKeys`, `HashKnownHosts`); the
+    connection's (`ProxyCommand`, `AddressFamily`, `BindAddress`, `BindInterface`, timeouts, keepalives, the
+    algorithms, `RekeyLimit`, `IPQoS`, `Compression`); `LogLevel`, `IdentityAgent` and `SecurityKeyProvider`. Any
+    other option is left at ssh's default. `-G` prints a known hosts list as paths joined by spaces, unquoted: the
+    list is carried only when each word is an absolute path and no two words could be one path (the folder of their
+    join exists); a path with a space in it refuses the fetch, never becomes two paths. A value that `-G` prints
+    expanded with a `%` or `$` left in it (`UserKnownHostsFile`, `RevokedHostKeys`, `IdentityAgent`), or a quote,
+    refuses it too: `pot (work): the run tried git fetch URL: your ssh config's userknownhostsfile can't be carried
+    to the fetch's own config (a path with a space, a quote, a % or a $): …`. A `ProxyJump` becomes the
     `ProxyCommand` ssh would make of it (`ssh -F ~/.ssh/config … -W '[%h]:%p' HOP`), so a jump host is reached as
-    your config says. A value a config line can't carry (a `"` in a path) refuses the fetch.
+    your config says.
   - **Host ssh lives only as long as its fetch.** It runs in a process group of its own; when the fetch ends, the
     run's end of it is gone, or the broker stops (`run` gone, or SIGTERM), the broker kills the whole group, a
     `ProxyCommand` ssh started there included, even once ssh has exited (ssh is reaped only after: its group's id
     can't be reused meanwhile), and reaps ssh before it takes another fetch in its place (pot-msb's
     `--max-fetches`); on Linux ssh dies with the broker even when the broker is killed (`PR_SET_PDEATHSIG`). Once ssh
     has closed its output it has 3 seconds to exit. The status relay's host `workmux`, and each `ssh -G`, alike.
+    The broker sets `SIGCHLD` to its default before it starts any (review 3): inherited ignored, the kernel would
+    reap ssh at its exit, unseen, and its pid, its group's id, could name another group; a worker reaped by another
+    all the same is never signalled again, its place is freed, and the log says so once.
 - **`credential`:** `pot` reads the value on the host when the run starts. With `via = "env"` (the default) it
   sets the value as the request's `env` variables. With `via = "file"` (since 0.2.0) it writes the value to
   `/run/pot/secrets/NAME`, a file of the run's own (mode 400, your user's, read-only to the run and seen by no
@@ -1574,8 +1598,10 @@ usage error (exit 2):
 in `text`: `KEY is a bound git.fetch remote: a fetch goes through the ssh broker`, and
 `pot (work): KEY is not a bound git.fetch remote, so a fetch from it is refused`, and, when bindings with different
 keys allow it, `pot (work): KEY matches N git.fetch bindings with different keys, so a fetch from it is refused (its
-account would be a guess): narrow their remotes`. Without ssh where pot why runs, the URL is taken as written, with
-ssh's own defaults. This is the contract
+account would be a guess): narrow their remotes`. When it can't tell, it says so and the URL is not reached, as the
+broker would refuse it (msb network review 3): `pot (work): KEY: can't tell: ssh -G exited 255 reading your ssh
+config (PATH)`, `pot (work): KEY: can't tell: no ssh on this PATH to read your ssh config`, and for a config the
+broker can't carry, `pot (work): KEY: refused: your ssh config's … can't be carried …`. This is the contract
 [run-env/1](../../contracts/run-env-1.md#pot-why-target---json); `tuteur check` (graft's `graft check` before it) asks it inside a run.
 
 #### pot why answers

@@ -17,7 +17,11 @@ git.fetch: the run's ssh shim (GIT_SSH_COMMAND) sends one JSON line, {argv, prot
   it is refused (`… matches N git.fetch bindings with different keys …`): which account a fetch uses is never a guess
   (review 1, finding 1). Then ssh runs with a config of the request's own (compose.ssh_pinned_config, a private file
   in the working folder, removed with the request): what -G resolved, the binding's key its only identity (none: the
-  agent's, as the config chooses), no connection sharing, and checked by a second -G before ssh starts.
+  agent's, as the config chooses), no connection sharing, and checked by a second -G before ssh starts. With a key
+  file, public key is the one method (no GSSAPI, password, keyboard-interactive or host-based login) and ssh gets no
+  KRB5CCNAME; nothing is ever delegated; only the options compose.SSH_CARRIED lists are carried, and a value -G
+  can't print faithfully (a known hosts path with a space) refuses the fetch (review 3, findings 1 and 6). Each -G
+  is given the fetch's command, as git gives it (review 3).
 --max-status N, --max-fetches N (opt-in; pot-msb passes them, since each request starts a host process outside the
   VM's memory cap): a request read and allowed while N of its kind run is answered "ERR busy: N … at once" and
   closed, before workmux or ssh starts. Without them there is no limit. At most RESOLVE_MAX `ssh -G` run at once,
@@ -28,7 +32,8 @@ Workers (host ssh, its -G, host workmux; finding 2): each leads a process group 
   processes. A worker is never reaped before its group is killed (review 2, finding 4): its exit is seen without
   reaping it (a pidfd, or waitid with WNOWAIT), so its group's id, its pid, can't be reused while the group is
   signalled, and what it started there (an ssh ProxyCommand) is killed with it, even after it exited. Once ssh has
-  closed its output, the broker waits POST_EOF seconds for it to exit, then kills its group. On SIGTERM or SIGINT, or
+  closed its output, the broker waits POST_EOF seconds for it to exit, then kills its group. SIGCHLD is set to its
+  default first (review 3, finding 5); a worker reaped by another all the same (ECHILD) is never signalled again. On SIGTERM or SIGINT, or
   once pot's backend, its parent, is gone, the broker kills and reaps every worker, then exits. Workers keep the
   broker's working folder. Sockets are relative paths in the run directory (AF_UNIX allows 108 bytes).
 Bounded (msb network review 1, finding 4): each refusal is written to the denials once, at most DENIED_MAX of them,
@@ -125,6 +130,7 @@ class Worker:
         self.returncode = None
         self.exited = asyncio.Event()
         self.reaped = False
+        self.lost = False   # reaped by another (ECHILD): its pid, the group's id, is no longer ours to signal
         self.watch = asyncio.ensure_future(self._watch())
 
     async def _watch(self):
@@ -141,11 +147,17 @@ class Worker:
             finally:
                 loop.remove_reader(fd)
                 os.close(fd)
-        else:
-            while not os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
-                await asyncio.sleep(0.05)
-        info = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
-        self.returncode = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+        try:
+            if fd is None:
+                while not os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    await asyncio.sleep(0.05)
+            info = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+            self.returncode = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+        except ChildProcessError:
+            # ECHILD: reaped by another (the kernel, were SIGCHLD ignored; main() resets it): ended, and its group's
+            # id may already name another group, so it is never signalled (msb network review 3, finding 5)
+            self.lost = True
+            lost_worker()
         self.exited.set()
 
     async def wait(self):
@@ -181,17 +193,20 @@ async def stop(p):
     its own), then the worker reaped and its pipes closed."""
     if p is None or p.reaped:
         return
-    try:
-        os.killpg(p.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    if not p.lost:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     await p.wait()
-    try:
-        os.waitpid(p.pid, 0)
-    except ChildProcessError:
-        pass
+    if not p.lost:
+        try:
+            os.waitpid(p.pid, 0)
+        except ChildProcessError:
+            p.lost = True
+            lost_worker()
     p.reaped = True
-    p.popen.returncode = p.returncode  # reaped here: subprocess never waits for it
+    p.popen.returncode = -1 if p.returncode is None else p.returncode  # reaped: subprocess never waits for it
     for t in p.transports:
         t.close()
     WORKERS.discard(p)
@@ -237,6 +252,16 @@ def note(what):
         LOGGED[1], line = True, "broker: log full"
     LOGGED[0] += n
     print(line, file=sys.stderr, flush=True)
+
+
+def lost_worker():
+    """A worker reaped by another (ECHILD), said once in the log: its group was not signalled."""
+    if not LOST[0]:
+        LOST[0] = True
+        note("broker: a worker was reaped by another process (SIGCHLD ignored?): its group is not signalled")
+
+
+LOST = [False]
 
 
 def denied(what):
@@ -374,13 +399,14 @@ def shown(dest, port, path):
     return f"ssh://{dest}:{port}/{path}" if port else f"{dest}:{path}"
 
 
-async def resolve(dest, port=None, conf=None):
-    """`ssh -G` for DEST (and PORT) through CONF (default: the caller's config), compose.ssh_g_parse's dict, from a
-    worker stopped before this returns. PermissionError when ssh fails or takes longer than RESOLVE_TIME."""
+async def resolve(dest, port=None, conf=None, command=None):
+    """`ssh -G` for DEST (and PORT) and the fetch's COMMAND through CONF (default: the caller's config),
+    compose.ssh_g_parse's dict, from a worker stopped before this returns. PermissionError when ssh fails or takes
+    longer than RESOLVE_TIME."""
     p = None
     async with RESOLVING[0]:
         try:
-            p = await spawn(*C.ssh_g_argv(A["ssh"], conf or SSH_CONFIG, dest, port), stdout=subprocess.PIPE)
+            p = await spawn(*C.ssh_g_argv(A["ssh"], conf or SSH_CONFIG, dest, port, command), stdout=subprocess.PIPE)
             out = await asyncio.wait_for(p.stdout.read(), RESOLVE_TIME)
             rc = await asyncio.wait_for(p.wait(), RESOLVE_TIME)
         except asyncio.TimeoutError:
@@ -388,7 +414,8 @@ async def resolve(dest, port=None, conf=None):
         finally:
             await stop(p)
     if rc != 0:
-        raise PermissionError(f"host ssh could not read your ssh config for {clean(dest)} (ssh -G exited {rc})")
+        how = f"ssh -G exited {rc}" if rc is not None else "ssh -G's exit was lost"
+        raise PermissionError(f"host ssh could not read your ssh config for {clean(dest)} ({how})")
     return C.ssh_g_parse(out.decode("utf-8", "replace"))
 
 
@@ -423,18 +450,24 @@ async def git(r, w):
             raise PermissionError(f"the run tried git fetch {clean(url)} (not a bound git.fetch remote): pot why {clean(host.lower())}")
         # what ssh would reach (review 2, finding 1): the request's settings, and the host's alone (what a pattern
         # that leaves out the user or the port allows)
-        g = await resolve(dest, port)
-        alone = g if dest == host and not port else await resolve(host)
+        g = await resolve(dest, port, command=command)
+        alone = g if dest == host and not port else await resolve(host, command=command)
         key = key_for(C.fetch_request(host, path, C.ssh_settings(g), C.ssh_settings(alone)), url)
+        try:
+            pinned = C.ssh_pinned_config(g, key, A["ssh"], SSH_CONFIG)
+        except ValueError as e:     # what -G printed can't be written back as ssh read it (review 3, finding 6)
+            raise PermissionError(f"the run tried git fetch {clean(url)}: {e}") from None
         place = await take("git")
         # the request's own config, private, removed with the request, and read back by ssh before ssh runs
         fd, conf = tempfile.mkstemp(prefix="ssh-config.", dir=os.getcwd())
         with os.fdopen(fd, "w") as f:
-            f.write(C.ssh_pinned_config(g, key, A["ssh"], SSH_CONFIG))
-        if not C.ssh_pinned_ok(g, await resolve(host, conf=conf), key):
+            f.write(pinned)
+        if not C.ssh_pinned_ok(g, await resolve(host, conf=conf, command=command), key):
             raise PermissionError(f"the run tried git fetch {clean(url)}: your ssh config for it can't be pinned to its binding")
         proto = head.get("protocol") or ""
         env = dict(os.environ)
+        if key:
+            env.pop("KRB5CCNAME", None)     # a key file's fetch is that key's (review 3, finding 1)
         if re.fullmatch(r"version=[0-9]", proto):
             env["GIT_PROTOCOL"] = proto
         p = await spawn(A["ssh"], "-F", conf, "--", host, f"git-upload-pack '{path}'",  # what was allowed
@@ -492,6 +525,10 @@ async def orphaned(parent):
 
 
 async def main():
+    # SIGCHLD at its default before any worker starts (msb network review 3, finding 5): inherited ignored, the kernel
+    # would reap each worker at its exit, its exit unseen and its pid, its group's id, free for another while its
+    # group is signalled; msblook.run_bounded's rule. Workers start with it at the default too.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     parent = os.getppid()
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(loop_error)

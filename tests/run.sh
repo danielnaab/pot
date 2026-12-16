@@ -869,7 +869,7 @@ while True:
 
   # S: git.fetch through the broker. The host's ssh is a fake that runs the remote command locally, so
   # a bound URL reaches a bare repository here. It answers the broker's `ssh -G` from its -F config and its arguments
-  # (user, hostname, port, the identities), as host ssh would, and logs a fetch's arguments and its config's
+  # (user, hostname, port, the identities and methods), as host ssh would, and logs a fetch's arguments and its config's
   # batchmode, controlmaster and identities (msb network review 2, finding 1)
   { echo '#!/bin/sh'; sed "s|@LOG@|$work/ssh.log|" <<'FAKE'
 all=$*
@@ -883,13 +883,15 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
-u= h= p= only=no ids= seen=
+u= h= p= only=no ids= seen= pa= pk=
 while read -r k v; do
   case $k in
     user) u=${u:-$v} ;;
     hostname) h=${h:-$v} ;;
     port) p=${p:-$v} ;;
     identitiesonly) only=$v ;;
+    preferredauthentications) pa=${pa:-$v} ;;
+    pubkeyauthentication) pk=${pk:-$v} ;;
     identityfile) ids="$ids
 identityfile $v" ;;
   esac
@@ -898,6 +900,8 @@ done < "$conf"
 case $dest in *@*) u=${dest%@*} ;; esac
 if [ -n "$g" ]; then
   printf 'user %s\nhostname %s\nport %s\ncontrolmaster false\nidentitiesonly %s%s\n' "${u:-git}" "${h:-${dest#*@}}" "${port:-${p:-22}}" "$only" "$ids"
+  [ -z "$pa" ] || echo "preferredauthentications $pa"
+  [ -z "$pk" ] || echo "pubkeyauthentication $pk"
   exit 0
 fi
 printf '%s |%s\n' "$all" "$seen" >> @LOG@
