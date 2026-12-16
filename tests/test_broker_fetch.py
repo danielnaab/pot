@@ -199,6 +199,13 @@ class Fetch(unittest.TestCase):
         except (OSError, ValueError):
             return None
 
+    def g_calls(self):
+        try:
+            with open(os.path.join(self.dir, "g-calls")) as f:
+                return [json.loads(x) for x in f.read().splitlines()]
+        except OSError:
+            return []
+
     def bindings_log(self):
         with open(os.path.join(self.dir, "bindings.log")) as f:
             return f.read()
@@ -387,8 +394,15 @@ class Fetch(unittest.TestCase):
         conf = self.calls()[0]["conf"]
         self.assertNotIn("proxyjump", conf)
         cmd = conf["proxycommand"][0]
-        self.assertIn(f"-F {os.path.join(self.home, '.ssh', 'config')} ", cmd)
         self.assertTrue(cmd.endswith("-l hop -p 2022 -W '[%h]:%p' jump.example"), cmd)
+        # review 4, finding 4: the jump host's ssh reads a config of the jump's own, your config after its pins, read
+        # back for the hop before ssh runs and removed with the fetch
+        jump = cmd.split(" -F ", 1)[1].split()[0]
+        self.assertEqual(jump, self.calls()[0]["argv"][1] + ".jump")
+        self.assertIn(["-F", jump, "-G", "-p", "2022", "--", "hop@jump.example"],
+                      [a[:7] for a in self.g_calls()])
+        self.assertFalse(os.path.exists(jump))
+        self.assertEqual([f for f in os.listdir(self.dir) if f.startswith("ssh-config.")], [])
 
     def test_a_config_ssh_cant_read_refuses(self):
         self.ssh_config("Host a.example\n  NoSuchOption yes\n")
@@ -584,6 +598,23 @@ class Fetch(unittest.TestCase):
             self.assertIn("userknownhostsfile can't be carried", pot.answer_why(policy, "ssh://git@a.example/x", self.home, {}))
         with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
             self.assertIn("can't tell", pot.answer_why(policy, "ssh://git@a.example/x", self.home, {}))
+
+    def test_pot_why_reads_the_fetchs_own_config_back(self):
+        # review 4, finding 7: where the broker's second -G (the fetch's own config, and each jump host's) refuses,
+        # pot why does too: the same plan, files and check (compose.ssh_pin, ssh_pin_write, ssh_pin_ok)
+        sys.path.insert(0, os.path.dirname(BROKER))
+        import compose
+        import pot
+        policy = {"context": "work", "items": [], "bindings": [
+            {"capability": "git.fetch", "remotes": ["ssh://git@a.example/*"], "key": {"agent": True}}]}
+        self.ssh_config("Host a.example\n  ProxyJump hop.example\n")
+        with mock.patch.dict(os.environ, {"PATH": os.path.dirname(REAL_SSH)}):
+            self.assertTrue(pot.reach_of(policy, "ssh://git@a.example/x", self.home)[2])
+            for name, fails in (("ssh_pinned_ok", lambda *a: False), ("ssh_jump_ok", lambda *a: False)):
+                with mock.patch.object(compose, name, fails):
+                    self.assertFalse(pot.reach_of(policy, "ssh://git@a.example/x", self.home)[2], name)
+                    text = pot.answer_why(policy, "ssh://git@a.example/x", self.home, {})
+                    self.assertIn("refused: your ssh config for it can't be pinned to its binding", text)
 
     # ------------------------------------------------------------ finding 2: workers end with their request
 
@@ -826,6 +857,113 @@ class Pinned(unittest.TestCase):
         for k in ("identityagent", "revokedhostkeys", "proxycommand", "knownhostscommand"):
             self.assertEqual(p[k], g[k], k)
         self.assertEqual(p["identityagent"], ["/run/my agent.sock"])
+
+    # review 4, finding 3: a value as -G prints it, its spaces kept; one at its start or end is refused
+
+    def test_g_parse_keeps_a_values_own_spaces(self):
+        g = self.C.ssh_g_parse("userknownhostsfile /k/hosts \nidentityagent  /a\nhostname h\nx\n")
+        self.assertEqual((g["userknownhostsfile"], g["identityagent"], g["x"]), (["/k/hosts "], [" /a"], [""]))
+        # a line ends at a newline only (str.splitlines would split at \x1c or \x0c, in a value too)
+        self.assertEqual(self.C.ssh_g_parse("proxycommand a\x1cb\n")["proxycommand"], ["a\x1cb"])
+
+    def test_a_value_with_a_space_at_its_start_or_end_is_refused(self):
+        # both exist: "kh " stripped would be carried, and read back, as the other trust file
+        for name in ("kh", "kh "):
+            self.write(name, "")
+        kh = os.path.join(self.dir, "kh")
+        self.refused(f'Host r\n  UserKnownHostsFile "{kh} "\n', what="userknownhostsfile")
+        self.refused(f'Host r\n  UserKnownHostsFile "{kh} " {kh}\n', what="userknownhostsfile")
+        self.refused(f'Host r\n  GlobalKnownHostsFile " {kh}"\n', what="globalknownhostsfile")
+        self.refused('Host r\n  UserKnownHostsFile "/k/a\t/k/b"\n', what="userknownhostsfile")  # one path, a tab in it
+        self.refused('Host r\n  IdentityAgent "/run/agent "\n', what="identityagent")
+        self.refused('Host r\n  RevokedHostKeys "/k/revoked "\n', what="revokedhostkeys")
+        self.refused('Host r\n  IdentityFile "/keys/a "\n', what="identityfile")    # the agent's choice
+        self.refused('Host r\n  SecurityKeyProvider " /p"\n', what="securitykeyprovider")
+        with self.assertRaises(ValueError) as e:
+            self.C.ssh_pinned_config({"user": ["u"], "hostname": ["h"], "port": ["22"]}, "/keys/a ", "ssh", "/dev/null")
+        self.assertIn("the binding's key file can't be carried", str(e.exception))
+
+    def test_the_readback_wants_the_key_itself(self):
+        C = self.C
+        g = C.ssh_resolve(REAL_SSH, "/dev/null", "r")
+        _, p = self.pinned("", "r", "/keys/a%b")
+        self.assertEqual(p["identityfile"], ["/keys/a%%b"])    # as written, -G expands it later
+        self.assertFalse(C.ssh_pinned_ok(g, {**p, "identityfile": ["/keys/b"]}, "/keys/a%b"))
+
+    # review 4, finding 4: every jump host's ssh delegates nothing, however many hops and wherever they are named
+
+    def test_the_jump_config_pins_every_hop(self):
+        C = self.C
+        conf = self.write("config", "Host r\n  ProxyJump a@j1:2201,j2\nHost j1\n  ProxyJump j0\n"
+                          "Host j0 j1 j2\n  GSSAPIDelegateCredentials yes\n  ForwardAgent yes\n  BatchMode no\n"
+                          "  ControlMaster auto\n  ControlPath /tmp/cm-%C\n  PasswordAuthentication yes\n"
+                          "  PermitLocalCommand yes\n  ClearAllForwardings no\n")
+        g = C.ssh_resolve(REAL_SSH, conf, "r")
+        plan = C.ssh_pin(g, None, REAL_SSH, conf, os.path.join(self.dir, "pinned"))
+        jump = plan["jump"]
+        self.assertEqual(jump, os.path.join(self.dir, "pinned.jump"))
+        self.assertEqual(plan["hops"], [("a@j1", "2201"), ("j2", None)])
+        C.ssh_pin_write(plan)
+        with open(jump) as f:
+            text = f.read().splitlines()
+        self.assertLess(text.index("gssapidelegatecredentials no"), text.index("  GSSAPIDelegateCredentials yes"))
+        self.assertLess(text.index("forwardagent no"), text.index("  ForwardAgent yes"))
+        for hop, port in (("a@j1", "2201"), ("j2", None), ("j0", None)):
+            h = C.ssh_resolve(REAL_SSH, jump, hop, port)
+            self.assertTrue(C.ssh_jump_ok(h), hop)
+            self.assertEqual((h["forwardagent"], h["batchmode"], h["passwordauthentication"]), (["no"], ["yes"], ["no"]))
+        p = C.ssh_resolve(REAL_SSH, plan["conf"], "r")
+        self.assertTrue(C.ssh_pin_ok(plan, g, None, p, [C.ssh_resolve(REAL_SSH, jump, d, port)
+                                                        for d, port in plan["hops"]]))
+        self.assertEqual(p["proxycommand"], [f"{REAL_SSH} -F {jump} -J a@j1:2201 -W '[%h]:%p' j2"])
+        # what the readback refuses: a hop that would delegate, forward, share or prompt; another ProxyCommand
+        h = C.ssh_resolve(REAL_SSH, jump, "j2")
+        for k, v in (("gssapidelegatecredentials", "yes"), ("forwardagent", "yes"), ("batchmode", "no"),
+                     ("controlmaster", "auto"), ("controlpath", "/tmp/cm"), ("passwordauthentication", "yes"),
+                     ("kbdinteractiveauthentication", "yes"), ("hostbasedauthentication", "yes"),
+                     ("permitlocalcommand", "yes"), ("clearallforwardings", "no")):
+            self.assertFalse(C.ssh_jump_ok({**h, k: [v]}), k)
+        self.assertFalse(C.ssh_pin_ok(plan, g, None, {**p, "proxycommand": ["nc %h %p"]},
+                                      [C.ssh_resolve(REAL_SSH, jump, d, port) for d, port in plan["hops"]]))
+        self.assertFalse(C.ssh_pin_ok(plan, g, None, p, []))
+
+    def test_each_hops_ssh_reads_the_jump_config(self):
+        # a connection that never leaves this machine: the destination's ssh runs the jump's command, a recorder that
+        # runs the real ssh for j2 (-J j1) as itself (OpenSSH starts a ProxyJump's ssh as the ssh it was started as),
+        # whose ssh for j1 reads j1's config and its ProxyJump j0, whose ssh the recorder ends. Every hop's ssh, the
+        # one pot names and the two OpenSSH makes, is given the jump config. Nothing here reads ~/.ssh: the
+        # identities and known hosts are this test's, and no host key is reached.
+        C = self.C
+        rec = os.path.join(self.dir, "ssh")
+        with open(rec, "w") as f:
+            f.write(f"#!{sys.executable}\nimport json, os, sys\n"
+                    f"open({os.path.join(self.dir, 'hops')!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    f"sys.exit(1) if sys.argv[-1] == 'j0' else os.execv({REAL_SSH!r}, [sys.argv[0]] + sys.argv[1:])\n")
+        os.chmod(rec, 0o700)
+        conf = self.write("config", f"Host r\n  ProxyJump j1,j2\nHost j1\n  ProxyJump j0\n"
+                          f"Host *\n  ForwardAgent yes\n  IdentityFile {self.dir}/id\n"
+                          f"  UserKnownHostsFile {self.dir}/kh\n  GlobalKnownHostsFile {self.dir}/gkh\n")
+        g = C.ssh_resolve(REAL_SSH, conf, "r")
+        plan = C.ssh_pin(g, None, rec, conf, os.path.join(self.dir, "pinned"))
+        C.ssh_pin_write(plan)
+        env = {"PATH": os.path.dirname(REAL_SSH), "HOME": self.dir}
+        subprocess.run([REAL_SSH, "-F", plan["conf"], "r", "git-upload-pack 'x'"], env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        with open(os.path.join(self.dir, "hops")) as f:
+            hops = [json.loads(x) for x in f.read().splitlines()]
+        self.assertEqual([h[-1] for h in hops], ["j2", "j1", "j0"])
+        for h in hops:
+            self.assertEqual(h[h.index("-F") + 1], plan["jump"], h)
+
+    def test_a_hop_it_cant_read_is_refused(self):
+        with self.assertRaises(ValueError) as e:
+            self.C.ssh_pin({"user": ["u"], "hostname": ["h"], "port": ["22"], "proxyjump": ["j1,b@d!"]}, None,
+                           REAL_SSH, "/dev/null", os.path.join(self.dir, "pinned"))
+        self.assertIn("proxyjump can't be carried", str(e.exception))
+        with self.assertRaises(ValueError) as e:     # OpenSSH names the jump config unquoted in a hop's command
+            self.C.ssh_pin({"user": ["u"], "hostname": ["h"], "port": ["22"], "proxyjump": ["j1"]}, None,
+                           REAL_SSH, "/dev/null", os.path.join(self.dir, "a b", "pinned"))
+        self.assertIn("jump", str(e.exception))
 
     def test_only_the_listed_keys_are_carried(self):
         C = self.C

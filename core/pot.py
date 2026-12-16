@@ -4170,9 +4170,11 @@ def fetch_answer(policy, target, home):
     (compose.fetch_select over what `ssh -G` resolves through HOME's ssh config, msb network review 2, finding 8):
     (reached, N, WHY), N the bindings that allow it with different keys (0 unless that refused it). WHY, when not
     None, is why it can't be told or is refused all the same (review 3, finding 8): no host ssh here, a config ssh
-    can't read (`ssh -G exited 255`), or one the broker can't carry to the fetch's own config. Never ssh's defaults
-    in their place: the broker refuses what it can't resolve."""
+    can't read (`ssh -G exited 255`), or one the broker can't carry to the fetch's own config or read back pinned
+    (compose.ssh_pin's plan, written and read back as the broker does: review 4, finding 7). Never ssh's defaults in
+    their place: the broker refuses what it can't resolve."""
     import shutil
+    import tempfile
     sent = C.ssh_remote(target)
     if not sent:
         return False, 0, None
@@ -4194,10 +4196,22 @@ def fetch_answer(policy, target, home):
     allow, keys = C.fetch_select(bindings, C.fetch_request(host, path, eff, alone))
     if len(keys) != 1:
         return False, len(allow) if len(keys) > 1 else 0, None
-    try:
-        C.ssh_pinned_config(g, next(iter(keys)), ssh, conf)
-    except ValueError as e:
-        return False, 0, f"refused: {e}"
+    # the broker's own config for the fetch, written and read back as the broker does (msb network review 4,
+    # finding 7): what it can't carry, or ssh reads back otherwise, it refuses
+    key = next(iter(keys))
+    with tempfile.TemporaryDirectory(prefix="pot-why-ssh.") as d:
+        try:
+            plan = C.ssh_pin(g, key, ssh, conf, os.path.join(d, "ssh-config"))
+        except ValueError as e:
+            return False, 0, f"refused: {e}"
+        try:
+            C.ssh_pin_write(plan)
+            pinned = C.ssh_resolve(ssh, plan["conf"], host, command=command)
+            hops = [C.ssh_resolve(ssh, plan["jump"], hop, n) for hop, n in plan["hops"]]
+        except (ValueError, OSError) as e:
+            return False, 0, f"refused: {e} reading the fetch's own ssh config back"
+    if not C.ssh_pin_ok(plan, g, key, pinned, hops):
+        return False, 0, "refused: your ssh config for it can't be pinned to its binding"
     return True, 0, None
 
 

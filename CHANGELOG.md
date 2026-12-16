@@ -69,8 +69,14 @@ v2.14.0's `sandbox` on).
   the key; with `key.agent`, GSSAPI login stays as your config has it, and nothing is delegated on either
   (`GSSAPIDelegateCredentials no`, `ForwardAgent no`). Only the options `-G` prints faithfully are carried (a listed
   set, each read back as resolved); a known hosts path with a space, which `-G` prints unquoted, refuses the fetch
-  (`… your ssh config's userknownhostsfile can't be carried …`) rather than becoming two paths. Each `-G` is given
-  the fetch's own command, as git gives it. The launchers passed every git.fetch binding's remotes and key files as one list, and the broker
+  (`… your ssh config's userknownhostsfile can't be carried …`) rather than becoming two paths, and each value is
+  judged as `-G` printed it: one with a space at its start or end (a known hosts file `"kh "` was carried as `kh`,
+  and read back as passing) refuses the fetch, as does a key file so named, and the read back wants the key file
+  itself. A `ProxyJump`'s hosts, each one, the hops before the last and a jump host's own `ProxyJump` included, are
+  reached through a config of the jump's own, your config after pins that forward and delegate nothing
+  (`GSSAPIDelegateCredentials no`, `ForwardAgent no`) and allow no prompt, each hop read back by `-G`: a jump host
+  your config gave Kerberos delegation no longer gets your credentials. Each `-G` is given the fetch's own command,
+  as git gives it. The launchers passed every git.fetch binding's remotes and key files as one list, and the broker
   used the last key for all: now each binding is a group (`--binding --remote … [--key-file F]`), a fetch runs with
   the key of the binding that allows it, and one that bindings with different keys allow is refused (`… matches N
   git.fetch bindings with different keys …`). A remote of `*` (a git.fetch request that names no remote) still allows
@@ -78,7 +84,8 @@ v2.14.0's `sandbox` on).
   URLs off those forges, on case or `.git` folding there, or on `:22` for a host your config moves, is now refused:
   write the remote as ssh reaches it. `pot why` decides git URLs with the broker's own code, conflicting keys
   included (`… matches N git.fetch bindings with different keys, so a fetch from it is refused …`), and says when it
-  can't tell (`KEY: can't tell: ssh -G exited 255 …`, no ssh here) or the config can't be carried, never reached.
+  can't tell (`KEY: can't tell: ssh -G exited 255 …`, no ssh here) or the config can't be carried or read back
+  pinned (it writes and reads back the broker's own files the same way), never reached.
   [git.fetch](docs/reference/pot.md#capabilities).
 - **The broker's workers end with their request and with the broker** (every backend). Host ssh (a fetch) and host
   workmux (a status update) each run in a process group of their own; when the request ends, the run's end of it is
