@@ -27,8 +27,10 @@ v2.14.0's `sandbox` on).
   pid exited, runs in another namespace or is another user's is confirmed gone (msb network review 1, finding 3;
   review 2, findings 2 to 5). Its record is written whole (a `.new` file, synced and renamed), and an empty one an
   interrupted write could leave is no holder, removed (review 3, finding 4). The helpers' holder ends before the
-  caller's pane is cleared, and that clear is killed after 2 s, so a workmux that stalls never keeps `run` holding the
-  lock or `after` at 75 (review 3, finding 7). Credentials, MCP, secret variables and siblings
+  caller's pane is cleared, and that clear is killed after 2 s and never waited for (a thread reaps it), so a workmux
+  that stalls, even in uninterruptible I/O, never keeps `run` holding the lock or `after` at 75 (review 3, finding 7;
+  review 4, finding 6). A recorded pid whose `/proc` entry is missing is gone only once its pidfd reports the exit: a
+  `/proc` that hides a live process keeps the holder (review 4, finding 5). Credentials, MCP, secret variables and siblings
   are still refused, and the guest has no `/run/pot/denials` yet.
   [The network and the relays](docs/reference/msb.md#the-network-and-the-relays).
 - **The broker's opt-in limits:** `broker.py --max-fetches N` and `--max-status N` answer a request read and allowed
@@ -108,15 +110,20 @@ v2.14.0's `sandbox` on).
   `hidepid=1` another user's unreadable status kept the holder until its sleep ended. Another user's process is now
   told by its `/proc/PID` owner (and a signal 0, which sends nothing) before anything of it is read; a recorded holder
   whose pid another user's process took is confirmed gone. A signal 0 refused where SELinux or AppArmor may have
-  refused it is another user's only when the process's status says so, or `/proc` is mounted `hidepid`; else what
-  runs in the namespace can't be told, and the holder stays (msb network review 3).
+  refused it is another user's only when the process's status says so, or `/proc` itself hid that status (`EPERM`
+  under `hidepid`, not a policy's `EACCES`) and its `/proc/PID` names a uid neither yours nor root's; a root-owned one
+  only when its pidfd puts it in your own PID namespace. Else what runs in the namespace can't be told, and the
+  holder stays (msb network review 3; review 4, finding 5).
   [Cleanup](docs/reference/msb.md#cleanup).
 - **The msb backend never ends a namespace that only looks like a run's holder.** `msb/holder` named the holder by
   its PID 1's pid and its namespace's inode, both of which Linux reuses: after a reboot, or once pids wrapped, a new
   namespace of yours could match a record a killed run left, and `cleanup` or `after` joined it or killed its init.
   The record now also holds the boot id and PID 1's start time, and a holder of another boot, or whose PID 1 started
-  at another time, is gone, with no signal. A v0.12.0 record (without them) still reads: its holder is taken as
-  running only if its PID 1 started before the record was written. An older pot reads a new record as no holder's
+  at another time, is gone, with no signal. A v0.12.0 record (without them) still reads, but its time is no evidence
+  (setting the wall clock moves the boot time it was checked against): its holder is the live process at its pid only
+  when that process's command line is a holder's naming the run's VM and its namespaces are the recorded ones; else
+  `after` stays pending and `cleanup` keeps it, saying how to remove the record by hand (review 4, finding 1). An
+  older pot reads a new record as no holder's
   and keeps it, signalling nothing (msb network review 3, finding 2).
   [Confinement](docs/reference/msb.md#confinement).
 

@@ -172,12 +172,16 @@ impl Files {
     /// The run's holder, as `msb/holder` records it.
     /// `msb/holder`, strictly: none recorded (`Ok(None)`: an empty record, which an earlier pot killed while writing it
     /// left, is none, for no msb process joins a holder before its record is whole), or a record that can't be read
-    /// or is not one pot-msb wrote (`Err`: a holder may be running, and nothing may replace it).
+    /// or is not one pot-msb wrote (`Err`: a holder may be running, and nothing may replace it). A v0.12.0 record's
+    /// holder is told by the run's VM name, `msb/name` (msb network review 4, finding 1).
     fn holder_record(&self) -> Result<Option<holder::Holder>, String> {
         let path = self.at("holder");
         match holder::read_record(&path)? {
             holder::Record::None | holder::Record::Empty => Ok(None),
-            holder::Record::Holder(h) => Ok(Some(h)),
+            holder::Record::Holder(h) => Ok(Some(match self.name() {
+                Some(n) => h.of_vm(&n),
+                None => h,
+            })),
             holder::Record::Other => Err(format!("{} is not a holder's record", path.display())),
         }
     }
@@ -1772,8 +1776,17 @@ const PANE_WAIT: Duration = Duration::from_secs(2);
 
 /// workmux's `set-window-status clear` and the pane (C: the command, its two words, the pane), in a process group of
 /// its own, for WAIT at most: then the group is killed (msb network review 3, finding 7: a stalled workmux kept `run`
-/// holding the lock, and `after` at 75). Whether it cleared is not said: a pane left set is cosmetic.
+/// holding the lock, and `after` at 75), and it is reaped off this path, by a thread of its own that nothing waits for
+/// (msb network review 4, finding 6: a workmux in uninterruptible I/O outlives SIGKILL until that I/O ends, and
+/// waiting for it kept the lock all the same). Whether it cleared is not said: a pane left set is cosmetic.
 fn clear_pane(c: &[String], wait: Duration) {
+    clear_pane_with(c, wait, |g| {
+        let _ = rustix::process::kill_process_group(g, rustix::process::Signal::KILL);
+    });
+}
+
+/// [`clear_pane`], its group's SIGKILL KILL (a test's stands in for a workmux that outlives it).
+fn clear_pane_with(c: &[String], wait: Duration, kill: impl FnOnce(rustix::process::Pid)) {
     use std::os::unix::process::CommandExt as _;
     let [cmd, a, b, pane] = c else { return };
     let mut command = Command::new(cmd);
@@ -1801,10 +1814,12 @@ fn clear_pane(c: &[String], wait: Duration) {
                 .ok()
                 .and_then(rustix::process::Pid::from_raw)
             {
-                let _ = rustix::process::kill_process_group(g, rustix::process::Signal::KILL);
+                kill(g);
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            // reaped once it has exited, by a thread nothing joins: `run` goes on, and exits, without it
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -2500,6 +2515,42 @@ mod tests {
         ];
         clear_pane(&c, Duration::from_secs(5));
         assert_eq!(fs::read_to_string(&pidf).unwrap(), "%7\n");
+        remove_tree(&d).unwrap();
+    }
+
+    /// msb network review 4, finding 6: a workmux that outlives its SIGKILL (uninterruptible I/O; here a kill that
+    /// does nothing stands in) is never waited for: the clear returns at its deadline, and the workmux is reaped once
+    /// it has exited, off that path.
+    #[test]
+    fn a_pane_clear_that_outlives_its_kill_is_not_waited_for() {
+        let (Some(sh), Some(_)) = (on_path("sh"), on_path("sleep")) else {
+            eprintln!("skipped: no sh or sleep on PATH");
+            return;
+        };
+        let d = std::env::temp_dir().join(format!("pot-msb-pane-reap-test-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        fs::create_dir(&d).unwrap();
+        let pidf = d.join("pid");
+        let stall = format!("echo $$ > {}; exec sleep 30", quote(&pidf.display().to_string()));
+        let c = [sh, "-c".into(), stall, "%7".into()];
+        let t = Instant::now();
+        clear_pane_with(&c, Duration::from_millis(300), |_| {});
+        let took = t.elapsed();
+        let pid = fs::read_to_string(&pidf).unwrap().trim().to_string();
+        // this test's own child: ended here, then reaped by the clear's thread
+        let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        assert!(
+            took < Duration::from_secs(5),
+            "the clear waited for workmux: {took:?}"
+        );
+        let t = Instant::now();
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "workmux {pid} was never reaped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         remove_tree(&d).unwrap();
     }
 

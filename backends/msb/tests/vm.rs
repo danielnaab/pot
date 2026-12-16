@@ -585,30 +585,88 @@ fn lines(o: &Output) -> String {
     )
 }
 
-/// Read CHILD's stdout until a line is LINE (within a minute); what came before it.
-fn wait_line(child: &mut Child, line: &str) -> String {
+/// The backend's stderr, kept by [`wait_line`]: drained into a buffer as it comes, so the run never blocks on it.
+struct Stderr {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Stderr {
+    /// CHILD's stderr, when it was piped.
+    fn keep(child: &mut Child) -> Option<Stderr> {
+        let mut err = child.stderr.take()?;
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, done) = std::sync::mpsc::channel();
+        let into = buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = err.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                into.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+            let _ = tx.send(());
+        });
+        Some(Stderr { buf, done })
+    }
+
+    /// What it said, once it ended (within WITHIN; else what it said so far).
+    fn text(&self, within: Duration) -> String {
+        let _ = self.done.recv_timeout(within);
+        String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+    }
+}
+
+/// Read CHILD's stdout until a line is LINE (within a minute); what came before it, and its stderr, kept (when piped)
+/// so a failure can say what the backend said: an early exit (its stderr's last lines, its status) is told from a
+/// stream failure (msb network review 4: a flaky run's stdout ended before the marker, its stderr discarded).
+fn wait_line(child: &mut Child, line: &str) -> Option<Stderr> {
     let out = child.stdout.take().unwrap();
+    let err = Stderr::keep(child);
     let (tx, rx) = std::sync::mpsc::channel();
     let want = line.to_string();
     std::thread::spawn(move || {
         let mut seen = String::new();
+        let mut why = "its stdout ended";
         for l in BufReader::new(out).lines() {
-            let Ok(l) = l else { break };
+            let Ok(l) = l else {
+                why = "reading its stdout failed";
+                break;
+            };
             let done = l == want;
             seen.push_str(&l);
             seen.push('\n');
             if done {
-                let _ = tx.send(seen.clone());
+                let _ = tx.send((seen.clone(), ""));
                 // keep draining, so the run never blocks on a full pipe
             }
         }
-        let _ = tx.send(seen);
+        let _ = tx.send((seen, why));
     });
-    let seen = rx
-        .recv_timeout(Duration::from_secs(60))
-        .expect("the run's command said nothing in a minute");
-    assert!(seen.ends_with(&format!("{line}\n")), "{seen}");
-    seen
+    let got = rx.recv_timeout(Duration::from_secs(60));
+    let ok = matches!(&got, Ok((seen, _)) if seen.ends_with(&format!("{line}\n")));
+    if !ok {
+        let what = match &got {
+            Ok((_, why)) => format!("{why} before {line:?}"),
+            Err(_) => format!("no {line:?} in a minute"),
+        };
+        let seen = got.map(|(s, _)| s).unwrap_or_default();
+        let stderr = err.as_ref().map_or_else(
+            || "(not kept: not piped)".to_string(),
+            |e| e.text(Duration::from_secs(10)),
+        );
+        // the run's status, once it has exited (an early exit), else still running (a stream failure)
+        let t = Instant::now();
+        let mut status = child.try_wait().ok().flatten();
+        while status.is_none() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+            status = child.try_wait().ok().flatten();
+        }
+        let status = status.map_or_else(|| "still running".to_string(), |s| s.to_string());
+        panic!("pot-msb run: {what} (run: {status})\nstdout:\n{seen}\nstderr:\n{stderr}");
+    }
+    err
 }
 
 fn signal(child: &Child, sig: &str) {
@@ -782,7 +840,7 @@ fn sigterm_ends_the_run_with_143_and_keeps_its_commits() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_line(&mut child, "committed");
+    let kept = wait_line(&mut child, "committed").unwrap();
     // `after` while `run` holds the run: busy (75), nothing on stdout, and pot asks again later
     let o = w.output("after");
     assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
@@ -803,8 +861,7 @@ fn sigterm_ends_the_run_with_143_and_keeps_its_commits() {
     assert!(!vmm(&w.name).is_empty() && w.run.join("msb/plan.json").is_file());
     signal(&child, "-TERM");
     let code = wait(&mut child, Duration::from_secs(90));
-    let mut err = String::new();
-    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let err = kept.text(Duration::from_secs(30));
     assert_eq!(code, 143, "{err}");
     assert!(
         err.contains("the run was stopped by a signal: its commits were collected"),
@@ -853,7 +910,7 @@ fn after_recovers_a_killed_run() {
     let mut child = w
         .pot("run")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     wait_line(&mut child, "committed");
@@ -1264,7 +1321,7 @@ fn cleanup_never_kills_a_vm_it_could_not_stop() {
     let mut child = w
         .pot("run")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     wait_line(&mut child, "committed");
@@ -1302,7 +1359,7 @@ fn cleanup_never_signals_a_holder_that_started_at_another_time() {
     let mut child = w
         .pot("run")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     wait_line(&mut child, "committed");
@@ -1528,7 +1585,7 @@ fn a_holder_that_cant_be_joined_is_kept() {
     let mut child = w
         .pot("run")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     wait_line(&mut child, "committed");
@@ -2252,7 +2309,7 @@ fn after_recovers_a_killed_networked_run() {
     let mut child = w
         .pot("run")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     wait_line(&mut child, "committed");
