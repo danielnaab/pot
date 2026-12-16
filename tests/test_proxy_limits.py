@@ -214,7 +214,7 @@ class Broker(unittest.TestCase):
     def test_denials_bounded(self):
         with tempfile.TemporaryDirectory() as d:
             p = subprocess.Popen([sys.executable, "-I", BROKER, "--context", "work", "--denials", "denials",
-                                  "--git", "git.sock", "--ssh", "/nonexistent", "--remote", "ssh://git@forge.example/u/*"],
+                                  "--git", "git.sock", "--ssh", "/nonexistent", "--binding", "--remote", "ssh://git@forge.example/u/*"],
                                  cwd=d, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             try:
                 self.assertEqual(p.stdout.readline(), b"LISTENING\n")
