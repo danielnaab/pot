@@ -366,10 +366,12 @@ def ssh_g_argv(ssh, conf, dest, port=None, command=None):
 
 
 def ssh_g_parse(text):
-    """`ssh -G`'s output as {keyword, lowercased: [value, …]}, each in order."""
+    """`ssh -G`'s output as {keyword, lowercased: [value, …]}, each in order. A value is the line's text after the one
+    space -G prints after its keyword, as -G printed it: a space at its start or end is kept, and a line ends at a
+    newline only (msb network review 4, finding 3), so what is carried can be judged on what ssh holds."""
     out = {}
-    for line in text.splitlines():
-        k, _, v = line.strip().partition(" ")
+    for line in text.split("\n"):
+        k, _, v = line.partition(" ")
         if k:
             out.setdefault(k.lower(), []).append(v)
     return out
@@ -460,9 +462,12 @@ SSH_AGENT_CARRIED = {   # with the agent's keys only (a key file pins its own)
 
 def _ssh_word(v, what):
     """V as one word of an ssh config line, quoted when it holds a space; ValueError (WHAT can't be carried) for what a
-    line can't carry."""
+    line can't carry: a quote, a backslash, or a space at its start or end (review 4, finding 3: one a reader of -G's
+    output, or of a list, could take as none)."""
     if any(c in v for c in '"\\\n') or not v:
         raise ValueError(f"{what} can't be carried to the fetch's own config (a quote or a backslash)")
+    if v != v.strip():
+        raise ValueError(f"{what} can't be carried to the fetch's own config (a space at its start or end): {clean_text(v)}")
     return f'"{v}"' if re.search(r"\s", v) or v.startswith("#") else v
 
 
@@ -476,21 +481,23 @@ def _ssh_value(k, kind, v):
         if not w or re.search(r'[\s"\'\\%]', w) or w.startswith("#"):
             raise bad("a space, a quote or a %")
         return w
+    if v != v.strip():     # review 4, finding 3: not a value a config line gives back as it is
+        raise bad("a space at its start or end")
     if kind == "word":
         return word(v)
-    if kind == "words":
-        return " ".join(word(w) for w in v.split())
+    if kind == "words":    # -G joins them by one space
+        return " ".join(word(w) for w in v.split(" "))
     if kind == "path":
         return _ssh_word(v, f"your ssh config's {k}")
     if kind == "expanded":
         if "%" in v or "$" in v or v.startswith("~"):
             raise bad("a % or a $ ssh would read as its own")
         return _ssh_word(v, f"your ssh config's {k}")
-    if kind == "files":
-        ws = v.split()
+    if kind == "files":     # -G joins them by one space: an empty word is a path's own space, at its start or end
+        ws = v.split(" ")
         if ws == ["none"]:
             return v
-        if not ws or any(not w.startswith("/") or re.search(r'["\'\\%$]', w) for w in ws):
+        if any(not w.startswith("/") or re.search(r'[\s"\'\\%$]', w) for w in ws):
             raise bad("a path with a space, a quote, a % or a $")
         for i in range(len(ws)):
             for j in range(i + 1, len(ws)):
@@ -505,29 +512,64 @@ def clean_text(v, n=80):
     return "".join(c for c in str(v) if c.isprintable())[:n]
 
 
+# A jump host's ssh (review 4, finding 4) reads a config of the jump's own: these, then the caller's config as it is,
+# so the hop is reached as the caller's config says (its user, port, keys, Kerberos login, its own ProxyJump or
+# ProxyCommand) with nothing forwarded or delegated, no connection sharing and no prompt or password, host-based or
+# keyboard-interactive login. ssh takes an option's first value, and OpenSSH gives a ProxyJump's ssh the -F config of
+# the ssh that starts it, so every hop, the ones -J lists and the ones a jump host's own ProxyJump adds, reads them.
+# A ProxyCommand of the caller's config is the caller's command, run as written.
+SSH_JUMP_PINNED = ("batchmode yes", "controlmaster no", "controlpath none", "controlpersist no",
+                   "clearallforwardings yes", "forwardagent no", "forwardx11 no", "forwardx11trusted no",
+                   "gssapidelegatecredentials no", "permitlocalcommand no", "tunnel no", "addkeystoagent no",
+                   "passwordauthentication no", "kbdinteractiveauthentication no", "hostbasedauthentication no")
+# what a jump host's `ssh -G` through the jump's config must show (ssh_jump_ok): an option -G does not print (GSSAPI's,
+# in an ssh built without it, or ControlPath unset) is off
+SSH_JUMP_OFF = {"batchmode": "yes", "controlmaster": "false", "controlpath": "none", "clearallforwardings": "yes",
+                "forwardagent": "no", "forwardx11": "no", "gssapidelegatecredentials": "no", "permitlocalcommand": "no",
+                "passwordauthentication": "no", "kbdinteractiveauthentication": "no", "hostbasedauthentication": "no"}
+SSH_HOP = re.compile(r"(?:ssh://)?(?:([^@/]+)@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::([0-9]+))?/?")
+
+
+def _ssh_hops(jump):
+    """A ProxyJump (-G's) as its hops, [(USER or None, HOST, PORT or None)]; ValueError for one it can't read."""
+    hops = [SSH_HOP.fullmatch(h) for h in jump.split(",")]
+    if not all(hops):
+        raise ValueError(f"your ssh config's proxyjump can't be carried to the fetch's own config: {clean_text(jump)}")
+    return [(u, h.strip("[]"), p) for u, h, p in (m.groups() for m in hops)]
+
+
 def _ssh_jump(jump, ssh, conf):
-    """ProxyJump (-G's) as the ProxyCommand ssh would make of it, but reading CONF, the caller's config, never the
-    request's (which ssh passes to a jump's ssh, and whose host name is the target's): `SSH -F CONF … -W '[%h]:%p'
-    LAST`, the hops before it as -J."""
+    """ProxyJump (-G's) as the ProxyCommand ssh would make of it, but reading CONF, the jump's own config
+    (ssh_jump_config), never the request's (which ssh passes to a jump's ssh, and whose host name is the target's):
+    `SSH -F CONF [-l USER] [-p PORT] [-J HOPS] -W '[%h]:%p' LAST`, the hops before the last as -J, which OpenSSH
+    reaches with -F CONF too."""
     hops = jump.split(",")
-    m = re.fullmatch(r"(?:ssh://)?(?:([^@/]+)@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::([0-9]+))?/?", hops[-1])
-    if not m:
-        raise ValueError("your ssh config's proxyjump can't be carried to the fetch's own config")
-    user, host, port = m.groups()
-    argv = [ssh, "-F", conf, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
-            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"]
+    user, host, port = _ssh_hops(jump)[-1]
+    argv = [ssh, "-F", conf]
     argv += (["-l", user] if user else []) + (["-p", port] if port else [])
     argv += ["-J", ",".join(hops[:-1])] if len(hops) > 1 else []
-    return " ".join(shlex.quote(a).replace("%", "%%") for a in argv) + f" -W '[%h]:%p' {host.strip('[]')}"
+    return " ".join(shlex.quote(a).replace("%", "%%") for a in argv) + f" -W '[%h]:%p' {host}"
 
 
-def ssh_pinned_config(g, key, ssh, conf):
+def ssh_jump_config(conf):
+    """The jump's own ssh config (review 4, finding 4): SSH_JUMP_PINNED, then the text of CONF, the caller's config
+    (read here, so ssh does not check its owner as it would an Include's; its own Includes work as they do there)."""
+    try:
+        with open(conf, encoding="utf-8", errors="surrogateescape") as f:
+            text = f.read()
+    except OSError as e:
+        raise ValueError(f"can't read your ssh config for the jump host ({e.strerror})") from None
+    return "\n".join(SSH_JUMP_PINNED) + f"\n# then your ssh config, {conf}\n" + text + "\n"
+
+
+def ssh_pinned_config(g, key, ssh, jump):
     """The request's own ssh config (msb network review 2, finding 1), from G, `ssh -G` of the request through the
-    caller's config CONF: SSH_PINNED, then what ssh resolved that SSH_CARRIED lists (review 3, finding 6). With KEY (a
+    caller's config: SSH_PINNED, then what ssh resolved that SSH_CARRIED lists (review 3, finding 6). With KEY (a
     binding's key file) it is the one identity, offered by public key alone (SSH_PINNED_KEY: review 3, finding 1).
     With none (the agent's keys), the identities and methods stay as the caller's config gives them
-    (SSH_AGENT_CARRIED), with nothing delegated. A ProxyJump becomes its ProxyCommand (_ssh_jump). ValueError for a
-    value that a config line can't carry as ssh read it."""
+    (SSH_AGENT_CARRIED), with nothing delegated. A ProxyJump becomes its ProxyCommand (_ssh_jump), its hosts reached
+    through JUMP, the jump's own config (ssh_jump_config). ValueError for a value that a config line can't carry as ssh
+    read it."""
     lines = list(SSH_PINNED)
     if key:
         one = _ssh_word(key.replace("%", "%%"), "the binding's key file")
@@ -537,16 +579,70 @@ def ssh_pinned_config(g, key, ssh, conf):
         if k in carried:
             lines += [f"{k} {_ssh_value(k, carried[k], v)}" for v in vs]
     if g.get("proxyjump") and not g.get("proxycommand"):
-        lines.append("proxycommand " + _ssh_jump(g["proxyjump"][0], ssh, conf))
+        lines.append("proxycommand " + _ssh_jump(g["proxyjump"][0], ssh, jump))
     return "\n".join(lines) + "\n"
+
+
+def ssh_pin(g, key, ssh, conf, path):
+    """How a fetch's ssh is pinned, one plan for the broker and pot why (review 4, finding 7), from G, `ssh -G` of the
+    request through CONF, the caller's config, with KEY its binding's key file (or None): {"conf": PATH, the request's
+    own config, "jump": PATH.jump, the jump's own config, or None without a ProxyJump, "hops": [(DEST, PORT or None)],
+    each jump host -J lists, "proxycommand": the jump's command, "files": [(path, text)] to write (ssh_pin_write)}.
+    Each is then read back, `ssh -G` of the request's host through "conf" (with the fetch's command) and of each hop
+    through "jump", and judged by ssh_pin_ok. ValueError for what can't be carried."""
+    plan = {"conf": path, "jump": None, "hops": [], "proxycommand": None}
+    files = []
+    if g.get("proxyjump") and not g.get("proxycommand"):
+        jump = path + ".jump"
+        # OpenSSH writes -F CONF into a hop's command unquoted, and expands its %s (review 4, finding 4)
+        if not re.fullmatch(r"[A-Za-z0-9/._+@,=-]+", jump):
+            raise ValueError(f"the jump host's config can't be named in ssh's command: {clean_text(jump)}")
+        plan["jump"] = jump
+        plan["hops"] = [(f"{u}@{h}" if u else h, p) for u, h, p in _ssh_hops(g["proxyjump"][0])]
+        plan["proxycommand"] = _ssh_jump(g["proxyjump"][0], ssh, jump)
+        files.append((jump, ssh_jump_config(conf)))
+    files.insert(0, (path, ssh_pinned_config(g, key, ssh, plan["jump"])))
+    plan["files"] = files
+    return plan
+
+
+def ssh_pin_write(plan):
+    """Write PLAN's files (ssh_pin), private (0600); the jump's own is made here, and an existing one is an error."""
+    for i, (path, text) in enumerate(plan["files"]):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | (os.O_EXCL if i else 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(text)
+
+
+def ssh_pin_paths(path):
+    """The files ssh_pin may name for PATH, to remove with the fetch."""
+    return [path, path + ".jump"]
+
+
+def ssh_jump_ok(h):
+    """Whether H, `ssh -G` of a jump host through the jump's own config, has nothing forwarded or delegated, no
+    connection sharing and no prompt or password, host-based or keyboard-interactive login (SSH_JUMP_OFF)."""
+    return all(h.get(k, [v]) == [v] for k, v in SSH_JUMP_OFF.items())
+
+
+def ssh_pin_ok(plan, g, key, pinned, hops):
+    """Whether the readbacks of PLAN (ssh_pin) hold: PINNED, `ssh -G` through its "conf", is what G was allowed as
+    (ssh_pinned_ok), its ProxyCommand the jump's own, and HOPS, `ssh -G` of each of its "hops" through its "jump", in
+    order, delegate nothing (ssh_jump_ok). The broker and pot why both decide by it (review 4, finding 7)."""
+    if not ssh_pinned_ok(g, pinned, key):
+        return False
+    if plan["proxycommand"] is not None and pinned.get("proxycommand") != [plan["proxycommand"]]:
+        return False
+    return len(hops) == len(plan["hops"]) and all(ssh_jump_ok(h) for h in hops)
 
 
 def ssh_pinned_ok(g, pinned, key):
     """Whether PINNED, `ssh -G` through the request's own config, is what G (through the caller's) was allowed as: the
     same user, host name and port, no connection sharing, no ProxyJump left, every carried option as G has it (review
-    3, finding 6), nothing delegated and no password, keyboard-interactive or host-based login, and with KEY one
-    identity, only, by public key alone (review 3, finding 1). An option -G does not print (GSSAPI's, in an ssh built
-    without it) is off."""
+    3, finding 6), nothing delegated and no password, keyboard-interactive or host-based login, and with KEY that
+    identity, as written, only, by public key alone (review 3, finding 1; review 4, finding 3). An option -G does not
+    print (GSSAPI's, in an ssh built without it) is off."""
     if ssh_settings(g) != ssh_settings(pinned):
         return False
     if pinned.get("controlmaster") != ["false"] or pinned.get("controlpath", ["none"]) != ["none"]:
@@ -562,7 +658,7 @@ def ssh_pinned_ok(g, pinned, key):
         return False
     if not key:
         return True
-    return (pinned.get("identitiesonly") == ["yes"] and len(pinned.get("identityfile") or []) == 1
+    return (pinned.get("identitiesonly") == ["yes"] and pinned.get("identityfile") == [key.replace("%", "%%")]
             and pinned.get("preferredauthentications") == ["publickey"]
             and pinned.get("pubkeyauthentication") in (["yes"], ["true"])
             and pinned.get("gssapiauthentication", ["no"]) == ["no"])

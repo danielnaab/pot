@@ -15,9 +15,11 @@ git.fetch: the run's ssh shim (GIT_SSH_COMMAND) sends one JSON line, {argv, prot
   compose.ssh_user_config), for the user, host name and port it would use, and a binding allows the request when one
   of its patterns allows those and the path (compose.fetch_allows). When bindings with different keys all allow it,
   it is refused (`… matches N git.fetch bindings with different keys …`): which account a fetch uses is never a guess
-  (review 1, finding 1). Then ssh runs with a config of the request's own (compose.ssh_pinned_config, a private file
-  in the working folder, removed with the request): what -G resolved, the binding's key its only identity (none: the
-  agent's, as the config chooses), no connection sharing, and checked by a second -G before ssh starts. With a key
+  (review 1, finding 1). Then ssh runs with a config of the request's own (compose.ssh_pin, a private file in the
+  working folder, removed with the request): what -G resolved, the binding's key its only identity (none: the
+  agent's, as the config chooses), no connection sharing, and checked by a second -G before ssh starts, as pot why
+  checks it (review 4, finding 7). A ProxyJump's hosts are reached through a config of the jump's own, your config
+  after pins that forward and delegate nothing, each hop read back by -G too (review 4, finding 4). With a key
   file, public key is the one method (no GSSAPI, password, keyboard-interactive or host-based login) and ssh gets no
   KRB5CCNAME; nothing is ever delegated; only the options compose.SSH_CARRIED lists are carried, and a value -G
   can't print faithfully (a known hosts path with a space) refuses the fetch (review 3, findings 1 and 6). Each -G
@@ -453,16 +455,19 @@ async def git(r, w):
         g = await resolve(dest, port, command=command)
         alone = g if dest == host and not port else await resolve(host, command=command)
         key = key_for(C.fetch_request(host, path, C.ssh_settings(g), C.ssh_settings(alone)), url)
+        # the request's own config (and a ProxyJump's, review 4, finding 4), private, removed with the request, and
+        # read back by ssh before ssh runs, as pot why reads them back (compose.ssh_pin, review 4, finding 7)
+        fd, conf = tempfile.mkstemp(prefix="ssh-config.", dir=os.getcwd())
+        os.close(fd)
         try:
-            pinned = C.ssh_pinned_config(g, key, A["ssh"], SSH_CONFIG)
+            plan = C.ssh_pin(g, key, A["ssh"], SSH_CONFIG, conf)
         except ValueError as e:     # what -G printed can't be written back as ssh read it (review 3, finding 6)
             raise PermissionError(f"the run tried git fetch {clean(url)}: {e}") from None
         place = await take("git")
-        # the request's own config, private, removed with the request, and read back by ssh before ssh runs
-        fd, conf = tempfile.mkstemp(prefix="ssh-config.", dir=os.getcwd())
-        with os.fdopen(fd, "w") as f:
-            f.write(pinned)
-        if not C.ssh_pinned_ok(g, await resolve(host, conf=conf, command=command), key):
+        C.ssh_pin_write(plan)
+        pinned = await resolve(host, conf=conf, command=command)
+        hops = [await resolve(hop, n, conf=plan["jump"]) for hop, n in plan["hops"]]
+        if not C.ssh_pin_ok(plan, g, key, pinned, hops):
             raise PermissionError(f"the run tried git fetch {clean(url)}: your ssh config for it can't be pinned to its binding")
         proto = head.get("protocol") or ""
         env = dict(os.environ)
@@ -511,9 +516,9 @@ async def git(r, w):
     finally:
         await stop(p)
         free(place)
-        if conf:
+        for f in C.ssh_pin_paths(conf) if conf else ():
             try:
-                os.unlink(conf)
+                os.unlink(f)
             except OSError:
                 pass
         w.close()

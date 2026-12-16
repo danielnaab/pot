@@ -773,8 +773,9 @@ does not know is an error.
   - **Host ssh runs with a config of the fetch's own** (msb network review 2): what `ssh -G` resolved, written to a
     private file in the run's helpers folder and removed with the fetch, then read back by `ssh -G` (the user, host
     name and port must be the ones allowed, and every option carried as resolved) before
-    `ssh -F FILE HOST git-upload-pack 'PATH'` runs. **With `key.file`** the key is the one identity and public key
-    the one method (review 3): `PreferredAuthentications publickey`, `PubkeyAuthentication yes`, `IdentitiesOnly
+    `ssh -F FILE HOST git-upload-pack 'PATH'` runs; `pot why` writes and reads back the same files the same way and
+    answers as the check does (review 4). **With `key.file`** the key is the destination's one identity and public
+    key its one method (review 3), read back as written: `PreferredAuthentications publickey`, `PubkeyAuthentication yes`, `IdentitiesOnly
     yes`, every `IdentityFile`, `CertificateFile` and `PKCS11Provider` of your config replaced by the key, and
     `GSSAPIAuthentication no`, so neither another key nor host Kerberos stands in for it; host ssh gets no
     `KRB5CCNAME` either. **With `key.agent`** the binding is the host's ssh identity as your config chooses it: its
@@ -786,20 +787,40 @@ does not know is an error.
     `LocalForward`, `RemoteForward`, `DynamicForward`), no password, keyboard-interactive or host-based login
     (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `HostbasedAuthentication no`), `AddKeysToAgent
     no`, no terminal, `RemoteCommand`, `LocalCommand`, `SetEnv` or tunnel, and only `GIT_PROTOCOL` sent (an ssh built
-    without GSSAPI warns of its options and goes on). **Only what `-G` prints faithfully is carried**, a list of
+    without GSSAPI warns of its options and goes on), at the destination and at every jump host. **Only what `-G`
+    prints faithfully is carried**, a list of
     options (`SSH_CARRIED` in `compose.py`, each with why): the user, host name and port; the host key's checks
     (`HostKeyAlias`, `UserKnownHostsFile`, `GlobalKnownHostsFile`, `RevokedHostKeys`, `KnownHostsCommand`,
     `StrictHostKeyChecking`, `CheckHostIP`, `VerifyHostKeyDNS`, `UpdateHostKeys`, `HashKnownHosts`); the
     connection's (`ProxyCommand`, `AddressFamily`, `BindAddress`, `BindInterface`, timeouts, keepalives, the
     algorithms, `RekeyLimit`, `IPQoS`, `Compression`); `LogLevel`, `IdentityAgent` and `SecurityKeyProvider`. Any
-    other option is left at ssh's default. `-G` prints a known hosts list as paths joined by spaces, unquoted: the
-    list is carried only when each word is an absolute path and no two words could be one path (the folder of their
-    join exists); a path with a space in it refuses the fetch, never becomes two paths. A value that `-G` prints
-    expanded with a `%` or `$` left in it (`UserKnownHostsFile`, `RevokedHostKeys`, `IdentityAgent`), or a quote,
-    refuses it too: `pot (work): the run tried git fetch URL: your ssh config's userknownhostsfile can't be carried
-    to the fetch's own config (a path with a space, a quote, a % or a $): …`. A `ProxyJump` becomes the
-    `ProxyCommand` ssh would make of it (`ssh -F ~/.ssh/config … -W '[%h]:%p' HOP`), so a jump host is reached as
-    your config says.
+    other option is left at ssh's default. Each value is judged as `-G` printed it, a space at its start or end
+    kept: such a value refuses the fetch (`… can't be carried to the fetch's own config (a space at its start or
+    end): …`), as does a binding's key file named so (review 4), since a list can't show it and a trimmed value
+    could name another file. `-G` prints a known hosts list as paths joined by one space, unquoted: the list is
+    carried only when each word is an absolute path and no two words could be one path (the folder of their join
+    exists); a path with a space in it refuses the fetch, never becomes two paths. One ambiguity remains, and
+    nothing in `-G`'s output resolves it: `/a /b` is read as two paths when no folder `/a ` exists when the fetch
+    starts, though your config could have named one path `"/a /b"`, a file that can't exist there; the fetch then
+    checks host keys against `/a` and `/b`. Name no known hosts file with a space before a `/`. A value that `-G`
+    prints expanded with a `%` or `$` left in it (`UserKnownHostsFile`, `RevokedHostKeys`, `IdentityAgent`), or a
+    quote, refuses it too: `pot (work): the run tried git fetch URL: your ssh config's userknownhostsfile can't be
+    carried to the fetch's own config (a path with a space, a quote, a % or a $): …`. **A `ProxyJump`** becomes the
+    `ProxyCommand` ssh would make of it, `ssh -F FILE.jump [-l USER] [-p PORT] [-J HOPS] -W '[%h]:%p' HOP`, through
+    a config of the jump's own (review 4): `BatchMode yes`, no connection sharing, nothing forwarded or delegated
+    (`ForwardAgent no`, `GSSAPIDelegateCredentials no`, `ClearAllForwardings yes`, `ForwardX11 no`,
+    `PermitLocalCommand no`, `AddKeysToAgent no`) and no password, keyboard-interactive or host-based login, then
+    your config as it is. ssh takes an option's first value, and OpenSSH gives each hop's ssh that file, so every
+    jump host, the ones `ProxyJump` lists and the ones a jump host's own `ProxyJump` adds, is reached as your config
+    says with nothing delegated to it. A jump host authenticates as your config says, your agent's keys, its
+    `IdentityFile`s or Kerberos (with `key.file` there is no `KRB5CCNAME`, as for the destination): the binding's
+    key is the destination's account, never a bastion's. Each hop the `ProxyJump` lists is read back by `ssh -G`
+    through that file before the fetch, and the destination's read back must name that `ProxyCommand`. A
+    `ProxyCommand` of yours, for the destination or a jump host, is your command and runs as written. A hop `-G`
+    prints in a form pot doesn't read, or a run folder whose path ssh can't name in a hop's command (a space or a
+    `%`), refuses the fetch: `… your ssh config's proxyjump can't be carried …`, `… the jump host's config can't be
+    named in ssh's command …`. A read back that differs refuses it: `pot (work): the run tried git fetch URL: your
+    ssh config for it can't be pinned to its binding`.
   - **Host ssh lives only as long as its fetch.** It runs in a process group of its own; when the fetch ends, the
     run's end of it is gone, or the broker stops (`run` gone, or SIGTERM), the broker kills the whole group, a
     `ProxyCommand` ssh started there included, even once ssh has exited (ssh is reaped only after: its group's id
@@ -1620,8 +1641,11 @@ in `text`: `KEY is a bound git.fetch remote: a fetch goes through the ssh broker
 keys allow it, `pot (work): KEY matches N git.fetch bindings with different keys, so a fetch from it is refused (its
 account would be a guess): narrow their remotes`. When it can't tell, it says so and the URL is not reached, as the
 broker would refuse it (msb network review 3): `pot (work): KEY: can't tell: ssh -G exited 255 reading your ssh
-config (PATH)`, `pot (work): KEY: can't tell: no ssh on this PATH to read your ssh config`, and for a config the
-broker can't carry, `pot (work): KEY: refused: your ssh config's … can't be carried …`. This is the contract
+config (PATH)`, `pot (work): KEY: can't tell: no ssh on this PATH to read your ssh config`, for a config the
+broker can't carry, `pot (work): KEY: refused: your ssh config's … can't be carried …`, and, since it writes the
+fetch's own config and reads it back as the broker does (msb network review 4), `pot (work): KEY: refused: your ssh
+config for it can't be pinned to its binding` and `pot (work): KEY: refused: ssh -G exited 255 reading the fetch's
+own ssh config back`. This is the contract
 [run-env/1](../../contracts/run-env-1.md#pot-why-target---json); `tuteur check` (graft's `graft check` before it) asks it inside a run.
 
 #### pot why answers
