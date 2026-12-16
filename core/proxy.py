@@ -312,6 +312,26 @@ async def serve(r, w):
     await asyncio.gather(pipe(r, uw), pipe(ur, w))
 
 
+def listening(path):
+    """A Unix socket listening at PATH, put there only once it listens: bound and listening under a name of its own,
+    then renamed over PATH (a stale socket there included). The launchers wait for the path alone, so a socket bound
+    there before it listened refused a first connect (asyncio's start_unix_server binds, then listens). compose.listening is the same (the broker's); the proxy imports nothing of pot's."""
+    tmp = f"{path}.{os.getpid()}.new"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        s.bind(tmp)
+        s.listen(128)
+        os.replace(tmp, path)
+    except BaseException:
+        s.close()
+        raise
+    return s
+
+
 async def orphaned(parent):
     while os.getppid() == parent:
         await asyncio.sleep(1)
@@ -325,7 +345,7 @@ async def main():
         server = await asyncio.start_server(handle, address, int(port))
         print(f"LISTENING {server.sockets[0].getsockname()[1]}", flush=True)
     else:
-        server = await asyncio.start_unix_server(handle, LISTEN)
+        server = await asyncio.start_unix_server(handle, sock=listening(LISTEN))
     async with server:
         # the launcher's cleanup stops the proxy; when the launcher is killed, it stops itself
         await asyncio.wait([asyncio.ensure_future(server.serve_forever()), asyncio.ensure_future(orphaned(parent))],

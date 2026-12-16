@@ -543,9 +543,9 @@ async def main():
             PLACES[kind] = asyncio.Semaphore(int(n))
     servers = []
     if A.get("status"):
-        servers.append(await asyncio.start_unix_server(guarded("status.relay", status), A["status"]))
+        servers.append(await asyncio.start_unix_server(guarded("status.relay", status), sock=C.listening(A["status"])))
     if A.get("git"):
-        servers.append(await asyncio.start_unix_server(guarded("git.fetch", git), A["git"]))
+        servers.append(await asyncio.start_unix_server(guarded("git.fetch", git), sock=C.listening(A["git"])))
     ended = asyncio.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(s, ended.set)
