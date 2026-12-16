@@ -681,31 +681,35 @@ mod tests {
         }
         // should an assertion fail, the test's own processes are torn down all the same
         let _guard = Guard(rec.clone(), d.join("guard.json"));
-        // the first one's worker, once it runs
+        // the first one's workers, once they run: both started and the second in a session of its own (its `setsid`
+        // may not have run yet when it is first seen)
+        let workers = || -> Vec<i32> {
+            members(&rec, &Proc::host())
+                .unwrap()
+                .iter()
+                .map(|m| m.pid)
+                .filter(|p| kids.iter().all(|k| i32::try_from(k.id()).unwrap() != *p))
+                .collect()
+        };
+        let own_session = |w: &[i32]| {
+            w.iter()
+                .any(|w| matches!(Proc::host().stat(*w), Look::Is(s) if s.session == *w))
+        };
         let start = Instant::now();
-        while members(&rec, &Proc::host()).unwrap().len() < 4 {
+        let worker = loop {
+            let w = workers();
+            if w.len() == 2 && own_session(&w) {
+                break w;
+            }
             assert!(
                 start.elapsed() < Duration::from_secs(5),
-                "the worker did not start"
+                "the workers did not start, or none leads a session of its own: {w:?}"
             );
             std::thread::sleep(Duration::from_millis(20));
-        }
-        let worker: Vec<i32> = members(&rec, &Proc::host())
-            .unwrap()
-            .iter()
-            .map(|m| m.pid)
-            .filter(|p| kids.iter().all(|k| i32::try_from(k.id()).unwrap() != *p))
-            .collect();
-        assert_eq!(worker.len(), 2);
+        };
         for w in &worker {
             assert_eq!(fs::read_link(format!("/proc/{w}/cwd")).unwrap(), Path::new("/"));
         }
-        assert!(
-            worker
-                .iter()
-                .any(|w| matches!(Proc::host().stat(*w), Look::Is(s) if s.session == *w)),
-            "no worker leads a session of its own"
-        );
         // a record of a later pot's: nothing touched
         fs::write(&path, "{\"version\":2,\"boot\":\"x\",\"helpers\":[]}\n").unwrap();
         assert!(matches!(stop_recorded(&path), Teardown::Unknown(e) if e.contains("version 2")));
