@@ -77,7 +77,7 @@ A root is where the person's authority lives. A run never writes a root in place
 | Root | Where | For |
 |---|---|---|
 | A home-manager root | `programs.pot` in your home-manager configuration, from `inputs.pot.homeManagerModules.pot` | Your own machine. Its source repository is a [root repository](#root-repositories). |
-| pot's default root | `nix run github:danielnaab/pot/v0.12.0 -- CMD` (`packages.<system>.default` and `apps.<system>.default`, also named `pot`) | Someone without a root. Its grants file is `~/.config/pot/grants.json`. |
+| pot's default root | `nix run github:danielnaab/pot/v0.13.0 -- CMD` (`packages.<system>.default` and `apps.<system>.default`, also named `pot`) | Someone without a root. Its grants file is `~/.config/pot/grants.json`. |
 | A minimal root of your own | `pot init DIR` writes `DIR/flake.nix`, built with `pot.lib.mkRoot` | A start for a root that you then edit and commit. |
 
 pot's default root and the root that `pot init` writes have pot's default contexts, hidden list and standard tools,
@@ -1360,7 +1360,7 @@ refused before any clone or run folder exists: `pot (work): the msb backend runs
 CMD, or pot --clone CMD` (exit 2). Its probe runs for every run, never from a cache, as KVM's and msb's state can
 change under one build; when it proves nothing (KVM can't be opened, the pinned msb is not there), the run stops
 as the container's does: `pot (vm): the msb backend (context vm (backend = "msb")) proves nothing here: /dev/kvm:
-…. No run starts under it, …`. Since the network slice (unreleased) its network goes through pot's proxy, as
+…. No run starts under it, …`. Since the network slice (0.13.0) its network goes through pot's proxy, as
 bubblewrap's does (denials on the exit line and in `pot runs`), and it carries out the `status.relay`, `git.fetch` and
 `nix` bindings over vsock; a credential, MCP, a secret variable, state mounts or `read`/`write` items are still refused
 by the backend's prepare ([msb.md](msb.md#the-network-and-the-relays)). The run's commits come back as git bundles, which the host validates and stages as it stages a

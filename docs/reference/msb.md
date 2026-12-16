@@ -12,7 +12,7 @@ other backend does. It is a binary of its own behind the policy-1 contract (`bac
 
 It runs dispatch clones only, on x86_64 Linux. The clone goes into the VM over `msb exec`'s stdin (a tar) and its
 commits come back over its stdout (git bundles), which the host validates and stages as it stages a bubblewrap
-clone's; the VM sees no host folder but the store paths it is given. Since its second slice (unreleased; 0.12.0 was
+clone's; the VM sees no host folder but the store paths it is given. Since its second slice (0.13.0; 0.12.0 was
 offline, with no bindings) the run's network goes through pot's proxy on the host, and the `status.relay`,
 `git.fetch` and `nix` bindings are carried out, each over a vsock route to a host helper
 ([The network and the relays](#the-network-and-the-relays)); credentials, MCP and secret variables are still refused.
