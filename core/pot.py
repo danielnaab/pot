@@ -4146,40 +4146,46 @@ def no_such_path(x):
 def fetch_answer(policy, target, home):
     """Whether the broker would run a fetch from the ssh URL TARGET (git.fetch), decided as it decides
     (compose.fetch_select over what `ssh -G` resolves through HOME's ssh config, msb network review 2, finding 8):
-    (reached, N), N the bindings that allow it with different keys (0 unless that refused it). Without host ssh here,
-    or a config it can't read, TARGET as written with ssh's own defaults (the local name, port 22)."""
+    (reached, N, WHY), N the bindings that allow it with different keys (0 unless that refused it). WHY, when not
+    None, is why it can't be told or is refused all the same (review 3, finding 8): no host ssh here, a config ssh
+    can't read (`ssh -G exited 255`), or one the broker can't carry to the fetch's own config. Never ssh's defaults
+    in their place: the broker refuses what it can't resolve."""
     import shutil
     sent = C.ssh_remote(target)
     if not sent:
-        return False, 0
+        return False, 0, None
     user, host, port, path = sent
     bindings = [{"remotes": b.get("remotes") or [], "key": (b.get("key") or {}).get("file")}
                 for b in policy.get("bindings") or [] if b.get("capability") == "git.fetch"]
     if not any(C.fetch_could_allow(p, host) for b in bindings for p in b["remotes"]):
-        return False, 0
+        return False, 0, None
     ssh, conf = shutil.which("ssh"), C.ssh_user_config(home)
+    if not ssh:
+        return False, 0, "can't tell: no ssh on this PATH to read your ssh config"
+    command = f"git-upload-pack '{path}'"   # as the broker asks
     try:
-        if not ssh:
-            raise ValueError("no ssh")
-        g = C.ssh_resolve(ssh, conf, f"{user}@{host}" if user else host, port)
+        g = C.ssh_resolve(ssh, conf, f"{user}@{host}" if user else host, port, command=command)
         eff = C.ssh_settings(g)
-        alone = eff if not user and not port else C.ssh_settings(C.ssh_resolve(ssh, conf, host))
-    except (ValueError, OSError):
-        try:
-            me = pwd.getpwuid(os.getuid()).pw_name
-        except KeyError:
-            me = os.environ.get("USER", "")
-        eff = {"user": user or me, "hostname": host, "port": port or "22"}
-        alone = {"user": me, "hostname": host, "port": "22"}
+        alone = eff if not user and not port else C.ssh_settings(C.ssh_resolve(ssh, conf, host, command=command))
+    except (ValueError, OSError) as e:
+        return False, 0, f"can't tell: {e} reading your ssh config ({conf})"
     allow, keys = C.fetch_select(bindings, C.fetch_request(host, path, eff, alone))
-    return len(keys) == 1, len(allow) if len(keys) > 1 else 0
+    if len(keys) != 1:
+        return False, len(allow) if len(keys) > 1 else 0, None
+    try:
+        C.ssh_pinned_config(g, next(iter(keys)), ssh, conf)
+    except ValueError as e:
+        return False, 0, f"refused: {e}"
+    return True, 0, None
 
 
 def fetch_text(policy, target, reach, home):
     """pot why's answer for a git URL (text and --json's text), from fetch_answer."""
-    reached, n = fetch_answer(policy, target, home)
+    reached, n, why = fetch_answer(policy, target, home)
     if reached:
         return f"{reach} is a bound git.fetch remote: a fetch goes through the ssh broker"
+    if why:
+        return f"pot ({policy['context']}): {reach}: {why}"
     if n:
         return (f"pot ({policy['context']}): {reach} matches {n} git.fetch bindings with different keys, so a fetch "
                 "from it is refused (its account would be a guess): narrow their remotes")

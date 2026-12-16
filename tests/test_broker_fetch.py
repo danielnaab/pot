@@ -28,8 +28,8 @@ BROKER = next(p for p in (os.path.join(HERE, "broker.py"), os.path.join(HERE, ".
               if os.path.exists(p))
 REAL_SSH = shutil.which("ssh")
 
-# a fake host ssh (or workmux): `-G` is the real ssh's (its path in real-ssh beside it); otherwise it records its pid,
-# its argv and its -F config's asserted fields (one JSON line in calls), then acts as $FAKE_MODE in its folder says:
+# a fake host ssh (or workmux): `-G` is the real ssh's (its path in real-ssh beside it; its argv in g-calls); otherwise
+# it records its pid, its argv, its -F config and whether it has KRB5CCNAME (one JSON line in calls), then acts as $FAKE_MODE in its folder says:
 # "once" writes "pack" and exits; "stream" reads stdin to its end, then sends 20 chunks, 20 ms apart, and exits (a
 # fetch that ssh is still sending after the guest's EOF); "forever" writes a chunk every 20 ms and never reads;
 # "sleep" waits without a word; "grandchild" starts a child in its group (an ssh ProxyCommand), records its pid in
@@ -38,6 +38,8 @@ FAKE = """import json, os, subprocess, sys, time
 d = os.path.dirname(os.path.abspath(__file__))
 argv = sys.argv[1:]
 if "-G" in argv:
+    with open(os.path.join(d, "g-calls"), "a") as f:
+        f.write(json.dumps(argv) + "\\n")
     real = open(os.path.join(d, "real-ssh")).read().strip()
     os.execv(real, [real] + argv)
 conf = {}
@@ -45,11 +47,10 @@ if "-F" in argv:
     with open(argv[argv.index("-F") + 1]) as f:
         for line in f:
             k, _, v = line.strip().partition(" ")
-            if k in ("user", "hostname", "port", "identityfile", "identitiesonly", "certificatefile", "controlmaster",
-                     "controlpath", "controlpersist", "proxycommand", "proxyjump", "batchmode", "localforward"):
-                conf.setdefault(k, []).append(v)
+            conf.setdefault(k, []).append(v)
 with open(os.path.join(d, "calls"), "a") as f:
-    f.write(json.dumps({"pid": os.getpid(), "pgid": os.getpgid(0), "argv": argv, "conf": conf}) + "\\n")
+    f.write(json.dumps({"pid": os.getpid(), "pgid": os.getpgid(0), "argv": argv, "conf": conf,
+                        "krb5": os.environ.get("KRB5CCNAME")}) + "\\n")
 mode = open(os.path.join(d, "mode")).read().strip()
 out = sys.stdout.buffer
 if mode == "once":
@@ -132,8 +133,9 @@ class Fetch(unittest.TestCase):
         with open(os.path.join(self.dir, "mode"), "w") as f:
             f.write(m)
 
-    def start(self, *bindings, extra=()):
-        """The broker with BINDINGS, each (patterns, key file or None)."""
+    def start(self, *bindings, extra=(), env=None, preexec=None):
+        """The broker with BINDINGS, each (patterns, key file or None), ENV over its environment, PREEXEC run before it
+        starts (in the child)."""
         argv = [sys.executable, "-I", BROKER, "--context", "work", "--denials", "denials",
                 "--status", "relay.sock", "--workmux", self.fake, "--pane", "%1",
                 "--git", "git.sock", "--ssh", self.fake]
@@ -145,7 +147,7 @@ class Fetch(unittest.TestCase):
                 argv += ["--key-file", key]
         self.log = open(os.path.join(self.dir, "bindings.log"), "w")
         self.proc = subprocess.Popen([*argv, *extra], cwd=self.dir, stdout=subprocess.PIPE, stderr=self.log,
-                                     env={**os.environ, "HOME": self.home})
+                                     env={**os.environ, "HOME": self.home, **(env or {})}, preexec_fn=preexec)
         self.log.close()
         self.assertEqual(self.proc.stdout.readline(), b"LISTENING\n")
 
@@ -395,6 +397,74 @@ class Fetch(unittest.TestCase):
         self.assertTrue(line.startswith("ERR host ssh could not read your ssh config for git@a.example"), line)
         self.assertEqual(self.calls(), [])
 
+    # ------------------------------------------------------------ review 3, finding 1: the key file, only
+
+    def test_a_key_files_fetch_offers_the_key_and_nothing_else(self):
+        # Kerberos, a password, keyboard-interactive or the host's key never stand in for the binding's key file
+        self.ssh_config("Host a.example\n  PreferredAuthentications gssapi-with-mic,hostbased,password\n"
+                        "  PasswordAuthentication yes\n  KbdInteractiveAuthentication yes\n"
+                        "  HostbasedAuthentication yes\n  PubkeyAuthentication no\n  AddKeysToAgent yes\n")
+        self.start((["ssh://git@a.example/*"], "/keys/a"), env={"KRB5CCNAME": "FILE:/nonexistent/krb5cc-marker"})
+        self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")
+        call = self.calls()[0]
+        conf = call["conf"]
+        self.assertEqual(conf["preferredauthentications"], ["publickey"])
+        self.assertEqual(conf["pubkeyauthentication"], ["yes"])
+        for k in ("gssapiauthentication", "gssapidelegatecredentials", "passwordauthentication",
+                  "kbdinteractiveauthentication", "hostbasedauthentication", "addkeystoagent"):
+            self.assertEqual(conf[k], ["no"], k)
+        self.assertEqual((conf["identityfile"], conf["identitiesonly"]), (["/keys/a"], ["yes"]))
+        self.assertIsNone(call["krb5"])     # nor its credential cache
+
+    def test_the_agents_fetch_delegates_nothing(self):
+        # key.agent: the host's ssh identity, Kerberos included as your config allows it, but nothing delegated
+        self.ssh_config("Host a.example\n  ForwardAgent yes\n  HostbasedAuthentication yes\n")
+        self.start((["ssh://git@a.example/*"], None), env={"KRB5CCNAME": "FILE:/nonexistent/krb5cc-marker"})
+        self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")
+        call = self.calls()[0]
+        conf = call["conf"]
+        for k in ("gssapidelegatecredentials", "forwardagent", "hostbasedauthentication", "addkeystoagent"):
+            self.assertEqual(conf[k], ["no"], k)
+        self.assertNotIn("preferredauthentications", conf)
+        self.assertEqual(call["krb5"], "FILE:/nonexistent/krb5cc-marker")
+
+    # ------------------------------------------------------------ review 3, finding 6: what -G can't quote
+
+    def test_a_known_hosts_path_with_a_space_is_refused(self):
+        self.ssh_config('Host a.example\n  UserKnownHostsFile "~/my hosts" ~/.ssh/known_hosts\n')
+        self.start((["ssh://git@a.example/*"], None))
+        line = self.ok("git@a.example", "/x")
+        self.assertTrue(line.startswith("ERR the run tried git fetch ssh://git@a.example/x: your ssh config's "
+                                        "userknownhostsfile can't be carried"), line)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("userknownhostsfile can't be carried", self.denials())
+
+    # ------------------------------------------------------------ review 3, the Match exec note
+
+    def test_ssh_g_is_given_the_fetchs_command(self):
+        self.start((["ssh://git@a.example/*"], None))
+        self.assertEqual(self.ok("git@a.example", "/x"), "OK\n")
+        with open(os.path.join(self.dir, "g-calls")) as f:
+            gs = [json.loads(x) for x in f.read().splitlines()]
+        self.assertTrue(gs)
+        for g in gs:
+            self.assertEqual(g[-1], "git-upload-pack '/x'", g)
+
+    # ------------------------------------------------------------ review 3, finding 5: SIGCHLD ignored
+
+    def test_an_inherited_ignored_sigchld_loses_no_worker(self):
+        def ignore():
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        self.start((["ssh://git@a.example/*"], None), extra=("--max-fetches", "1"), preexec=ignore)
+        for _ in range(2):                  # the first's place is free again
+            s = self.fetch("git@a.example", "/x")
+            self.assertEqual(self.answer(s), "OK\n")
+            self.assertEqual(self.rest(s), b"pack")
+        self.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(self.proc.wait(5), 0)
+        self.assertEqual([c["pid"] for c in self.calls() if alive(c["pid"])], [])
+        self.assertNotIn("error", self.bindings_log())
+
     # ------------------------------------------------------------ review 2, finding 7: the forms kept
 
     def test_any_remote(self):
@@ -494,6 +564,26 @@ class Fetch(unittest.TestCase):
             self.assertEqual(r[2], ans == "OK\n", (url, ans, r))
             if "different keys" in ans:
                 self.assertIn("different keys", pot.answer_why(policy, url, self.home, {}))
+
+    def test_pot_why_says_when_it_cant_tell(self):
+        # review 3, finding 8: ssh -G failing is said, never taken as ssh's defaults (which may be "reached")
+        sys.path.insert(0, os.path.dirname(BROKER))
+        import pot
+        policy = {"context": "work", "items": [], "bindings": [
+            {"capability": "git.fetch", "remotes": ["ssh://git@a.example/*"], "key": {"agent": True}}]}
+        with mock.patch.dict(os.environ, {"PATH": os.path.dirname(REAL_SSH)}):
+            self.ssh_config("Host a.example\n  NoSuchOption yes\n")
+            self.assertEqual(pot.reach_of(policy, "ssh://git@a.example/x", self.home)[2], False)
+            text = pot.answer_why(policy, "ssh://git@a.example/x", self.home, {})
+            self.assertIn("can't tell", text)
+            self.assertIn("ssh -G exited 255", text)
+            self.assertNotIn("is a bound git.fetch remote", text)
+            # a config the broker can't carry is refused there, and said here
+            self.ssh_config('Host a.example\n  UserKnownHostsFile "~/my hosts"\n')
+            self.assertEqual(pot.reach_of(policy, "ssh://git@a.example/x", self.home)[2], False)
+            self.assertIn("userknownhostsfile can't be carried", pot.answer_why(policy, "ssh://git@a.example/x", self.home, {}))
+        with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            self.assertIn("can't tell", pot.answer_why(policy, "ssh://git@a.example/x", self.home, {}))
 
     # ------------------------------------------------------------ finding 2: workers end with their request
 
@@ -662,6 +752,92 @@ class Pinned(unittest.TestCase):
     def test_what_a_line_cant_carry(self):
         with self.assertRaises(ValueError):
             self.C.ssh_pinned_config({"user": ["u"], "hostname": ["h"], "port": ["22"]}, '/keys/a"b', "ssh", "/dev/null")
+
+    # review 3, finding 1: with a key file, publickey and that key alone
+
+    def test_a_key_file_turns_every_other_method_off(self):
+        g, p = self.pinned("Host r\n  PreferredAuthentications gssapi-with-mic,keyboard-interactive,password\n"
+                           "  PasswordAuthentication yes\n  KbdInteractiveAuthentication yes\n"
+                           "  HostbasedAuthentication yes\n  PubkeyAuthentication no\n", "r", "/keys/a")
+        self.assertEqual(p["preferredauthentications"], ["publickey"])
+        for k in ("passwordauthentication", "kbdinteractiveauthentication", "hostbasedauthentication"):
+            self.assertEqual(p[k], ["no"], k)
+        # GSSAPI: off in the text whether or not this ssh was built with it (-G shows it only when it was)
+        text = self.C.ssh_pinned_config(g, "/keys/a", REAL_SSH, "/dev/null").splitlines()
+        self.assertIn("gssapiauthentication no", text)
+        self.assertIn("gssapidelegatecredentials no", text)
+
+    def test_the_readback_refuses_any_other_method(self):
+        C = self.C
+        g = C.ssh_resolve(REAL_SSH, "/dev/null", "r")
+        _, p = self.pinned("", "r", "/keys/a")
+        for k, v in (("gssapiauthentication", "yes"), ("gssapidelegatecredentials", "yes"),
+                     ("preferredauthentications", "gssapi-with-mic,publickey"), ("passwordauthentication", "yes"),
+                     ("kbdinteractiveauthentication", "yes"), ("hostbasedauthentication", "yes"),
+                     ("pubkeyauthentication", "no"), ("identitiesonly", "no")):
+            self.assertFalse(C.ssh_pinned_ok(g, {**p, k: [v]}, "/keys/a"), k)
+        self.assertFalse(C.ssh_pinned_ok(g, {**p, "identityfile": ["/keys/a", "/keys/b"]}, "/keys/a"))
+
+    def test_the_agent_keeps_gssapi_and_delegates_nothing(self):
+        # an ssh built with GSSAPI (Debian's, Fedora's): its -G, as G here
+        g = {"user": ["u"], "hostname": ["h"], "port": ["22"], "gssapiauthentication": ["yes"],
+             "gssapidelegatecredentials": ["yes"], "forwardagent": ["yes"]}
+        text = self.C.ssh_pinned_config(g, None, REAL_SSH, "/dev/null").splitlines()
+        self.assertIn("gssapiauthentication yes", text)
+        self.assertLess(text.index("gssapidelegatecredentials no"),
+                        text.index("gssapidelegatecredentials yes") if "gssapidelegatecredentials yes" in text else 1 << 30)
+        self.assertNotIn("gssapidelegatecredentials yes", text)
+        self.assertNotIn("forwardagent yes", text)
+        self.assertFalse(self.C.ssh_pinned_ok(g, {**g, "gssapidelegatecredentials": ["yes"]}, None))
+        self.assertFalse(self.C.ssh_pinned_ok(g, {**g, "forwardagent": ["yes"]}, None))
+
+    # review 3, finding 6: only what -G prints faithfully is carried; the rest is refused
+
+    def refused(self, config, host="r", key=None, what=None):
+        C = self.C
+        g = C.ssh_resolve(REAL_SSH, self.write("config", config), host)
+        with self.assertRaises(ValueError) as e:
+            C.ssh_pinned_config(g, key, REAL_SSH, "/dev/null")
+        if what:
+            self.assertIn(f"{what} can't be carried", str(e.exception))
+
+    def test_a_known_hosts_path_with_a_space_never_becomes_two(self):
+        self.refused('Host r\n  UserKnownHostsFile "/k/my hosts"\n', what="userknownhostsfile")
+        self.refused('Host r\n  UserKnownHostsFile "~/my hosts" ~/.ssh/known_hosts\n', what="userknownhostsfile")
+        self.refused('Host r\n  GlobalKnownHostsFile "/etc/ssh/my hosts"\n', what="globalknownhostsfile")
+        # a space before a "/": two paths by its text, one by the folder that holds it
+        os.makedirs(os.path.join(self.dir, "a "))
+        self.refused(f'Host r\n  UserKnownHostsFile "{self.dir}/a /known"\n', what="userknownhostsfile")
+
+    def test_known_hosts_lists_round_trip(self):
+        g, p = self.pinned(f"Host r\n  UserKnownHostsFile ~/.ssh/known_hosts {self.dir}/kh2\n"
+                           "  GlobalKnownHostsFile /etc/ssh/a /etc/ssh/b\n", "r", None)
+        self.assertEqual(p["userknownhostsfile"], g["userknownhostsfile"])
+        self.assertEqual(p["globalknownhostsfile"], ["/etc/ssh/a /etc/ssh/b"])
+
+    def test_an_expanded_path_with_a_token_is_refused(self):
+        # -G prints these expanded: a % left in one can't be told from a token of ssh's
+        self.refused('Host r\n  UserKnownHostsFile "/k/a%%b"\n', what="userknownhostsfile")
+        self.refused('Host r\n  RevokedHostKeys "/k/a%%b"\n', what="revokedhostkeys")
+
+    def test_paths_with_spaces_round_trip_where_ssh_prints_them_whole(self):
+        g, p = self.pinned('Host r\n  IdentityAgent "/run/my agent.sock"\n  RevokedHostKeys "/k/re voked"\n'
+                           '  ProxyCommand /bin/nc "%h" %p\n  KnownHostsCommand /bin/echo "a b" %H\n', "r", None)
+        for k in ("identityagent", "revokedhostkeys", "proxycommand", "knownhostscommand"):
+            self.assertEqual(p[k], g[k], k)
+        self.assertEqual(p["identityagent"], ["/run/my agent.sock"])
+
+    def test_only_the_listed_keys_are_carried(self):
+        C = self.C
+        g = {"user": ["u"], "hostname": ["h"], "port": ["22"], "futureoption": ["x y"], "escapechar": ["~"],
+             "canonicaldomains": ["a.example b.example"]}
+        text = C.ssh_pinned_config(g, None, REAL_SSH, "/dev/null")
+        self.assertNotIn("futureoption", text)
+        self.assertNotIn("canonicaldomains", text)
+        # the readback: each carried key as resolved
+        _, p = self.pinned("Host r\n  ConnectTimeout 7\n", "r", None)
+        self.assertFalse(C.ssh_pinned_ok(C.ssh_resolve(REAL_SSH, self.write("config", "Host r\n  ConnectTimeout 7\n"), "r"),
+                                         {**p, "connecttimeout": ["8"]}, None))
 
 
 class BwrapLauncher(Fetch):

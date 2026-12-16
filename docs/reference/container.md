@@ -632,7 +632,8 @@ The `status.relay`, `git.fetch` and `nix` bindings are carried out as bwrap.py c
     caller's `HOME`'s config), run with a config of the fetch's own in the run folder (`BatchMode`, no connection
     sharing, the key of the binding that allows it its only identity; [git.fetch](pot.md#capabilities)); a refused
     fetch is recorded in `denials`. Its environment is the proxy's list (`PATH HOME USER LOGNAME LANG TMUX TMUX_TMPDIR
-    XDG_RUNTIME_DIR`), `SSH_AUTH_SOCK` (for `key.agent`) and `KRB5CCNAME` (GSSAPI ssh), nothing else of the
+    XDG_RUNTIME_DIR`), `SSH_AUTH_SOCK` (for `key.agent`) and `KRB5CCNAME` (GSSAPI ssh, for `key.agent` only: a `key.file`
+    fetch's ssh never gets it, and its config turns GSSAPI off), nothing else of the
     caller's (bwrap passes the whole environment; what is dropped fails narrower: ssh lacks that credential).
     It stops itself once `run` is gone (`broker.py`'s `orphaned`), and on SIGTERM; either way it first kills and
     reaps its workers (host ssh, its `ssh -G`, host workmux: each the leader of a process group of its own, in the

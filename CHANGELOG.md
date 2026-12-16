@@ -57,14 +57,21 @@ v2.14.0's `sandbox` on).
   with a config of the fetch's own (`-F`, private, removed with the fetch, and read back by `ssh -G` first): what -G
   resolved, with the binding's key file as its one identity (`key.agent`: the config's identities), `BatchMode`, no
   connection sharing, no forwarding, terminal, remote or local command, and a `ProxyJump` as the `ProxyCommand` ssh
-  would make of it. The launchers passed every git.fetch binding's remotes and key files as one list, and the broker
+  would make of it. A key file is also the one method: `PreferredAuthentications publickey`, with GSSAPI, password,
+  keyboard-interactive and host-based login off and no `KRB5CCNAME` for its ssh, so host Kerberos never stands in for
+  the key; with `key.agent`, GSSAPI login stays as your config has it, and nothing is delegated on either
+  (`GSSAPIDelegateCredentials no`, `ForwardAgent no`). Only the options `-G` prints faithfully are carried (a listed
+  set, each read back as resolved); a known hosts path with a space, which `-G` prints unquoted, refuses the fetch
+  (`… your ssh config's userknownhostsfile can't be carried …`) rather than becoming two paths. Each `-G` is given
+  the fetch's own command, as git gives it. The launchers passed every git.fetch binding's remotes and key files as one list, and the broker
   used the last key for all: now each binding is a group (`--binding --remote … [--key-file F]`), a fetch runs with
   the key of the binding that allows it, and one that bindings with different keys allow is refused (`… matches N
   git.fetch bindings with different keys …`). A remote of `*` (a git.fetch request that names no remote) still allows
   any remote, and `host:path` is still the userless scp form. A remote that relied on a userless pattern for `git@`
   URLs off those forges, on case or `.git` folding there, or on `:22` for a host your config moves, is now refused:
   write the remote as ssh reaches it. `pot why` decides git URLs with the broker's own code, conflicting keys
-  included (`… matches N git.fetch bindings with different keys, so a fetch from it is refused …`).
+  included (`… matches N git.fetch bindings with different keys, so a fetch from it is refused …`), and says when it
+  can't tell (`KEY: can't tell: ssh -G exited 255 …`, no ssh here) or the config can't be carried, never reached.
   [git.fetch](docs/reference/pot.md#capabilities).
 - **The broker's workers end with their request and with the broker** (every backend). Host ssh (a fetch) and host
   workmux (a status update) each run in a process group of their own; when the request ends, the run's end of it is
@@ -73,7 +80,9 @@ v2.14.0's `sandbox` on).
   broker kills and reaps every worker first, and on Linux a worker dies with the broker even when the broker is killed
   (`PR_SET_PDEATHSIG`). A guest's EOF while ssh is still sending still ends nothing early. A worker's whole group is
   killed even once the worker has exited (it is reaped only after, so its group's id can't be reused meanwhile), so
-  an ssh `ProxyCommand` left in it goes too; ssh still alive 3 seconds after its output ended is stopped.
+  an ssh `ProxyCommand` left in it goes too; ssh still alive 3 seconds after its output ended is stopped. The broker
+  sets `SIGCHLD` to its default before its first worker, so an inherited ignored `SIGCHLD` no longer has the kernel
+  reap ssh unseen and strand its place; a worker reaped by another all the same is never signalled again.
 - **The proxy and the broker log an error as one line** (every backend). A request with no request line (the proxy),
   a malformed status request (the broker) or an error in the event loop wrote a traceback past the 4 MiB log caps;
   now each is caught where its request starts (or by the loop's handler) and logged as one capped line, its type
