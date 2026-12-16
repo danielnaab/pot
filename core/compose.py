@@ -2356,6 +2356,8 @@ def explain_text(policy, report, root, width=100):
                 if b:
                     cfg = ((root.get("bindings") or {}).get(b["capability"]) or {}).get(b["selector"])
                     v += f": {binding_desc(b['capability'], cfg)}"
+                    if b["capability"] == "nix" and report.get("nixGate"):
+                        v += f"; refused, no run starts ({report['nixGate']})"
             status = by(i) if i["effective"] else f"{by(i)}: {i.get('why', 'not in this run')}"
             rows.append((kind, v, status))
     w = min(max([len(v) for _, v, _ in rows] + [40]), 60) + 2

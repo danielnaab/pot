@@ -852,6 +852,15 @@ while True:
   expect "the whole store" holds "in the store, which this run sees whole"
   ran "pot: explain nixcheck" sb_ explain nixcheck
   expect "says closure-store is dropped" holds "untrusted daemon relay: exposes the whole store read-only, drops closure-store"
+  # msb network review 3, finding 3: a daemon building without its sandbox refuses the nix binding before the run starts,
+  # here through the caller's NIX_CONFIG, which a trusted caller's relay passes on to the daemon
+  # shellcheck disable=SC2317 # run through refused and ran
+  nixoff_() { local nl=$'\n'; NIX_CONFIG="${NIX_CONFIG:+$NIX_CONFIG$nl}sandbox = false" sb_ "$@"; }
+  refused "pot: the nix binding, without the daemon's sandbox" nixoff_ nixcheck -c 'echo started'
+  expect "is refused, saying why" holds "pot (work): the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false, in your nix configuration)"
+  refuse "and the run never starts" holds "started"
+  ran "pot: explain nixcheck, without the daemon's sandbox" nixoff_ explain nixcheck
+  expect "says the binding is refused" bash -c 'tr -s " \n" "  " | grep -qF "drops closure-store; refused, no run starts (the host'"'"'s nix daemon builds"' <<<"$out"
   # shellcheck disable=SC2016 # the run's shell expands them
   ran "pot: not-found" sb_ bash -c 'ssh x; nosuchprogram; nix --version; true'
   expect "a host-only program's shim" holds "pot (work): ssh is not in this run: git fetch over ssh is the git.fetch capability"

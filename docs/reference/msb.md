@@ -382,7 +382,11 @@ the VM's memory limit, so the helpers are capped: the nix relay starts at most 8
 as bwrap binds `/nix/store`), so the daemon's new outputs appear in the guest at once; the guest's nix is an
 untrusted client (`--force-untrusted`). core drops `closure-store` for a nix run, and a policy that proves both is
 refused ([Refusals](#refusals)). That a nix run's guest sees the whole store and that the rest see only their
-closure is this design's; `closure-store` under nix is not proved.
+closure is this design's; `closure-store` under nix is not proved. The guest's builds are the host daemon's, which
+`--force-untrusted` does not sandbox: pot's core refuses the nix binding, for every backend and before `prepare`,
+where the host daemon builds without its sandbox (`sandbox` not `true`, or `sandbox-fallback = true`) or pot can't
+read those settings ([the nix capability](pot.md#capabilities)). `prepare` does not read them again; a policy handed
+to it by hand is not gated.
 
 **The seed's URLs** stay with `git.fetch` only ([The clone round trip](#the-clone-round-trip)).
 

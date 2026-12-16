@@ -34,6 +34,13 @@ v2.14.0's `sandbox` on).
 
 ### Fixed
 
+- **The nix binding needs a sandboxed daemon** (every Linux backend: bubblewrap, the container and msb, whose relays
+  all hand the run's builds to the host's nix daemon). `--force-untrusted` governs the daemon protocol, not the
+  build: a daemon with `sandbox` off or `relaxed`, or `sandbox-fallback = true`, let a build the run asked for read
+  host files the build user can. pot now reads `sandbox` and `sandbox-fallback` once per start, as the daemon reads
+  them and as the caller's nix configuration sets them, and refuses the run before any backend's `prepare` unless
+  both say `true` and `false`; a setting it can't read refuses too. `pot explain` and `pot why nix` say why (msb
+  network review 3, finding 3). [The nix capability](docs/reference/pot.md#capabilities).
 - **git.fetch allows what host ssh reaches, with its own binding's key and only that** (every backend: bubblewrap,
   the container and msb, which start the same broker). The broker matched a fetch by its folded identity key, which
   drops the ssh user and folds a path's case and `.git`, then ran ssh with the user and path the run gave: a grant for
