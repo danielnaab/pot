@@ -1687,20 +1687,22 @@ fn command(cfg: &Config, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> R
     Ok(exit_code(status))
 }
 
-/// The host helpers `run` starts before the VM boots (design §5), each in `RUNDIR/msb/vsock`: pot's proxy, its broker,
-/// the nix relay. Dropped after the command and its user's processes ended (and on every early return), it clears
-/// the caller's pane first (status.relay, once the command started), then stops each (SIGTERM, SIGKILL after 2 s),
-/// then any helper of the run's left in the folder (a relay daemon still serving a connection), then removes their
-/// sockets and the nix relay's script, never through a link. A `run` killed with SIGKILL leaves the proxy and the
-/// broker to stop themselves (orphaned), the nix relay to its `--pdeathsig`, and the rest to `after` and `cleanup`.
+/// The host helpers `run` starts before the VM boots (design §5), each in `RUNDIR/msb/vsock`, each the leader of a
+/// session of its own, each recorded in `msb/helpers.json` as it is spawned ([`lifecycle::HELPERS_RECORD`]): pot's
+/// proxy, its broker, the nix relay. Dropped after the command and its user's processes ended (and on every early
+/// return), it clears the caller's pane first (status.relay, once the command started), then stops each (SIGTERM,
+/// SIGKILL after 2 s), then whatever of their sessions is left (a broker's ssh, a relay daemon still serving a
+/// connection), from the record; once that is confirmed gone, the record goes and their sockets and the nix relay's
+/// script are removed, never through a link. Not confirmed: all are kept, and said, for `after` and `cleanup`. A `run`
+/// killed with SIGKILL leaves the proxy and the broker to stop themselves (orphaned), the nix relay to its
+/// `--pdeathsig`, and the rest to `after` and `cleanup`, which work from the record.
 struct HostHelpers {
     procs: Vec<std::process::Child>,
     files: Vec<PathBuf>,
     /// workmux's `set-window-status clear` and the pane, set once the command started.
     clear: Option<Vec<String>>,
-    /// `RUNDIR/msb/vsock` and the run folder, with any route; None: nothing was started.
-    dirs: Option<(PathBuf, PathBuf)>,
-    exes: pot_backend::helpers::HelperExes,
+    /// `msb/helpers.json`, once written; None: nothing was started.
+    record: Option<PathBuf>,
 }
 
 impl Drop for HostHelpers {
@@ -1731,9 +1733,11 @@ impl Drop for HostHelpers {
         for c in &mut self.procs {
             pot_backend::helpers::stop_process(c);
         }
-        if let Some((cwd, rundir)) = &self.dirs {
-            for m in pot_backend::helpers::stop_helpers(cwd, rundir, &self.exes) {
+        if let Some(r) = &self.record {
+            let teardown = pot_backend::sessions::stop_recorded(r);
+            if let Some(m) = lifecycle::helpers_left(&teardown) {
                 eprintln!("{}", visible(&format!("pot: {m}")));
+                return;
             }
         }
         for f in &self.files {
@@ -1747,19 +1751,33 @@ impl Drop for HostHelpers {
 /// Start the host helpers PLAN names in F's `msb/vsock` (which prepare made: a real folder), as the container does:
 /// the proxy (its log `RUNDIR/proxy.log`), then the broker and the nix relay (their log `RUNDIR/bindings.log`, the
 /// script `nix-relay` written 0500, the broker's key files' `~` the caller's HOME), each socket waited for up to 5 s.
-/// With no route, nothing. An error is a refusal before any VM exists; what did start is stopped (the guard's drop).
+/// Each starts in a session of its own ([`lifecycle::in_session`]) and is recorded as soon as it is spawned, in a
+/// record written (empty) before the first: a `run` killed between a spawn and its record leaves that helper to its
+/// own end (the proxy's and the broker's `orphaned`, the relay's `--pdeathsig`). A record already there (an earlier
+/// start whose helpers were not confirmed gone) is a refusal. With no route, nothing. An error is a refusal before any
+/// VM exists; what did start is stopped (the guard's drop).
 fn start_host_helpers(cfg: &Config, f: &Files, plan: &Plan) -> Result<HostHelpers, String> {
     use pot_backend::helpers as h;
     let mut g = HostHelpers {
         procs: vec![],
         files: vec![],
         clear: None,
-        dirs: None,
-        exes: h::HelperExes::default(),
+        record: None,
     };
+    let path = f.at(lifecycle::HELPERS_RECORD);
+    if path.symlink_metadata().is_ok() {
+        return Err(format!(
+            "{} names helpers of an earlier start, which may still run: run cleanup, then prepare again",
+            path.display()
+        ));
+    }
     if plan.routes.is_empty() {
         return Ok(g);
     }
+    let setpriv = cfg
+        .setpriv
+        .clone()
+        .ok_or("the backend's --config names no setpriv (its setsid starts each host helper)")?;
     let cwd = f.vsock();
     if !is_real_dir(&cwd) {
         return Err(format!(
@@ -1767,15 +1785,26 @@ fn start_host_helpers(cfg: &Config, f: &Files, plan: &Plan) -> Result<HostHelper
             cwd.display()
         ));
     }
-    g.exes = h::HelperExes::new(cfg.python.as_deref(), cfg.socat.as_deref(), &f.rundir);
-    g.dirs = Some((cwd.clone(), f.rundir.clone()));
+    let mut rec = pot_backend::sessions::Record::new()?;
+    rec.save(&path)?;
+    g.record = Some(path.clone());
+    let mut started = |pid: u32| -> Result<(), String> {
+        rec.add(pid)?;
+        rec.save(&path)
+    };
     let hp = &plan.helpers;
-    if let Some(proxy) = &hp.proxy {
+    let session = |a: &Option<Vec<String>>| a.as_ref().map(|a| lifecycle::in_session(&setpriv, a));
+    if let Some(proxy) = session(&hp.proxy) {
         g.files.push(cwd.join("proxy.sock"));
-        g.procs
-            .push(h::start_proxy(&cwd, &f.rundir.join("proxy.log"), proxy)?);
+        g.procs.push(h::start_proxy(
+            &cwd,
+            &f.rundir.join("proxy.log"),
+            &proxy,
+            &mut started,
+        )?);
     }
-    let nix = match (&hp.nix_relay, &hp.nix_script) {
+    let relay = session(&hp.nix_relay);
+    let nix = match (&relay, &hp.nix_script) {
         (Some(r), Some(s)) => Some((r.as_slice(), s.as_str())),
         (None, _) => None,
         (Some(_), None) => return Err("the plan's nix relay has no script: run prepare again".into()),
@@ -1783,26 +1812,13 @@ fn start_host_helpers(cfg: &Config, f: &Files, plan: &Plan) -> Result<HostHelper
     h::start_bindings(
         &cwd,
         &f.rundir.join("bindings.log"),
-        hp.broker.as_deref(),
+        session(&hp.broker).as_deref(),
         nix,
         &mut g.procs,
         &mut g.files,
+        &mut started,
     )?;
     Ok(g)
-}
-
-/// The processes whose working folder is DIR: what `cleanup` names when a helper outlived
-/// `stop_helpers` (one whose program it could not tell, say). /proc entries it can't read are not counted.
-fn live_in(dir: &Path) -> Vec<String> {
-    let me = std::process::id().to_string();
-    fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()) && *pid != me)
-        .filter(|pid| fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == dir))
-        .collect()
 }
 
 /// Run the command `prepare` planned in a VM of its own; return its status once its commits are collected and the VM
@@ -2024,13 +2040,13 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
             }
             Err(e) => return Err(Refusal::new(&p.context, e.text())),
         };
-        // a killed run's host helpers, first: no helper serves a recovery (its VM's connections are reset)
-        if is_real_dir(&f.vsock()) {
-            let exes =
-                pot_backend::helpers::HelperExes::new(cfg.python.as_deref(), cfg.socat.as_deref(), &abs);
-            for m in pot_backend::helpers::stop_helpers(&f.vsock(), &abs, &exes) {
-                eprintln!("{}", visible(&refuse(m).to_string()));
-            }
+        // a killed run's host helpers, first, from their record: no helper serves a recovery (its VM's connections
+        // are reset). One not confirmed gone keeps after pending, and no recovery runs: a recovered VM's routes would
+        // reach it (msb network review 1, finding 3)
+        let teardown = pot_backend::sessions::stop_recorded(&f.at(lifecycle::HELPERS_RECORD));
+        if let Some(m) = lifecycle::helpers_left(&teardown) {
+            eprintln!("{}", visible(&refuse(m).to_string()));
+            return Ok(AFTER_BUSY);
         }
         let again = lifecycle::needs_recovery(
             f.has("created") && f.has("started"),
@@ -2109,28 +2125,15 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
         Err(e) => return Err(refuse(e.text())),
     };
     let mut kept: Vec<String> = vec![];
-    // the host helpers first (a killed run's): each that won't stop named; then their sockets and the nix relay's
-    // script, never through a link
+    // the host helpers first (a killed run's), from their record, whatever the config and wherever they run: once
+    // every one and every process of its session is confirmed gone (the record removed), their sockets and the nix
+    // relay's script, never through a link; else the folder and the record are kept, and said (msb network review 1,
+    // finding 3)
     let vs = f.vsock();
-    let mut helpers_gone = true;
-    if is_real_dir(&vs) {
-        let exes = pot_backend::helpers::HelperExes::new(
-            cfg.ok().and_then(|c| c.python.as_deref()),
-            cfg.ok().and_then(|c| c.socat.as_deref()),
-            &abs,
-        );
-        let failed = pot_backend::helpers::stop_helpers(&vs, &abs, &exes);
-        helpers_gone = failed.is_empty();
-        kept.extend(failed);
-        let left = live_in(&vs);
-        if !left.is_empty() {
-            helpers_gone = false;
-            kept.push(format!(
-                "kept {}: a process still runs there (pid {})",
-                vs.display(),
-                left.join(" ")
-            ));
-        }
+    let teardown = pot_backend::sessions::stop_recorded(&f.at(lifecycle::HELPERS_RECORD));
+    let helpers_gone = teardown == pot_backend::sessions::Teardown::Done;
+    kept.extend(lifecycle::helpers_kept(&teardown, &vs));
+    if helpers_gone && is_real_dir(&vs) {
         for n in lifecycle::HELPER_FILES {
             let file = vs.join(n);
             if file.symlink_metadata().is_ok_and(|m| !m.is_dir()) {

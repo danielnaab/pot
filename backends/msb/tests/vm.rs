@@ -1618,6 +1618,56 @@ fn left_in_vsock(run: &Path) -> Vec<String> {
     )
 }
 
+/// A process's start time (`/proc/PID/stat`'s field 22) and session (field 6).
+fn stat_of(pid: u32) -> Option<(u64, i32)> {
+    let t = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = t[t.rfind(')')? + 1..].split_whitespace().collect();
+    Some((f.get(19)?.parse().ok()?, f.get(3)?.parse().ok()?))
+}
+
+/// The live processes of the session SID (a zombie has exited).
+fn in_session(sid: u32) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let t = fs::read_to_string(e.path().join("stat")).ok()?;
+            let f: Vec<&str> = t[t.rfind(')')? + 1..].split_whitespace().collect();
+            (f.first() != Some(&"Z") && f.get(3)? == &sid.to_string()).then_some(pid)
+        })
+        .collect()
+}
+
+/// RUN's helpers' record (`msb/helpers.json`, version 1, as pot-msb writes it: `pot_backend::sessions`) with each of
+/// PIDS added, so a helper this test started counts as the run's.
+fn record_helpers(run: &Path, pids: &[u32]) {
+    let path = run.join("msb/helpers.json");
+    let mut rec: serde_json::Value = fs::read_to_string(&path).map_or_else(
+        |_| {
+            serde_json::json!({
+                "version": 1,
+                "boot": fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
+                "helpers": [],
+            })
+        },
+        |t| serde_json::from_str(&t).unwrap(),
+    );
+    for pid in pids {
+        let (start, _) = stat_of(*pid).unwrap();
+        rec["helpers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "pid": pid, "start": start }));
+    }
+    fs::write(&path, format!("{rec}\n")).unwrap();
+}
+
+/// util-linux's setsid, beside the config's setpriv: how pot-msb starts each helper.
+fn setsid(s: &Setup) -> PathBuf {
+    Path::new(&cfg(s, "setpriv")).with_file_name("setsid")
+}
+
 /// Wait up to WITHIN for F.
 fn wait_until(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -1956,10 +2006,13 @@ o=$(nix build --no-link --print-out-paths --impure --expr 'derivation {{ name = 
 
 /// `after` recovers a killed networked run (design §9 (5)): `run` killed with SIGKILL while the command sleeps, its
 /// helpers end by themselves (the proxy orphaned, the nix relay by setpriv's --pdeathsig). A nix relay left over all
-/// the same (one this test starts again from the plan's argv, so its parent lives on), with a daemon for a held
-/// connection, is found and stopped by `after` first, daemon and all; `after` starts no helper, collects the commit,
-/// and cleanup exits 0 with the socket folder gone.
+/// the same (one this test starts again from the plan's argv, in a session of its own as `run` starts it, so its
+/// parent lives on, and adds to the run's record), with a daemon for a held connection, is stopped by `after` first,
+/// daemon and all. While whether it is gone can't be told (a record this pot can't read, a later pot's), `after`
+/// stays pending (75, saying why) and recovers nothing (msb network review 1, finding 3). Then `after` starts no
+/// helper, collects the commit, and cleanup exits 0 with the socket folder and the record gone.
 #[test]
+#[allow(clippy::too_many_lines)] // the kill, the planted relay, after pending, then after and cleanup
 fn after_recovers_a_killed_networked_run() {
     let Some(s) = setup() else { return };
     let script = format!("{COMMIT} commit -q --allow-empty -m netkill && echo committed && sleep 300");
@@ -2008,8 +2061,8 @@ fn after_recovers_a_killed_networked_run() {
         )
         .unwrap();
     }
-    let mut relay = Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut relay = Command::new(setsid(s))
+        .args(&argv)
         .current_dir(&vs)
         .env_clear()
         .stdin(Stdio::null())
@@ -2026,6 +2079,27 @@ fn after_recovers_a_killed_networked_run() {
         Duration::from_secs(10),
         || daemons(&w.run) > 0,
     );
+    // the killed run's record holds the helpers it started (gone now); the planted relay is added
+    let record = w.run.join("msb/helpers.json");
+    assert!(record.is_file(), "run recorded no helper");
+    record_helpers(&w.run, &[relay.id()]);
+    let theirs = fs::read_to_string(&record).unwrap();
+    fs::write(&record, theirs.replace("\"version\":1", "\"version\":2")).unwrap();
+    let o = w.output("after");
+    assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
+    assert!(o.stdout.is_empty(), "{}", lines(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("whether the run's helpers are gone can't be told")
+            && String::from_utf8_lossy(&o.stderr).contains("version 2"),
+        "{}",
+        lines(&o)
+    );
+    assert!(relay.try_wait().unwrap().is_none() && daemons(&w.run) > 0);
+    assert!(
+        !w.look("collected").exists(),
+        "after recovered with a helper not confirmed gone"
+    );
+    fs::write(&record, theirs).unwrap();
     let ev = w.after();
     assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
     assert_eq!(w.collect()["vm"], "collected");
@@ -2048,6 +2122,7 @@ fn after_recovers_a_killed_networked_run() {
     let o = w.output("cleanup");
     assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
     assert!(!w.run.join("msb/home").exists() && !w.run.join("msb/vsock").exists());
+    assert!(!record.exists());
 }
 
 /// A flood of the nix relay (design §9 (6)): 60 connections at once from the guest to /run/pot/nix.sock, each held
@@ -2165,9 +2240,12 @@ fn a_helper_that_does_not_start_leaves_no_vm() {
     w.gone(s);
 }
 
-/// cleanup and a live helper: the run's proxy (started here from the plan's argv, so not orphaned) is stopped; a
-/// process cleanup can't tell for a helper, with its working folder the socket folder, keeps the folder: exit 1,
-/// naming it. Once that process is gone, cleanup exits 0 and the folder goes; proxy.log and denials stay.
+/// cleanup and live helpers, from the run's record (msb network review 1, finding 3): two this test starts as `run`
+/// does (a session of its own each) and records: the run's proxy (from the plan's argv, so not orphaned), and a
+/// helper that is no python at all, ignores SIGTERM, and whose worker left the folder (`cd /`). While the record is
+/// one this pot can't read (a later pot's), nothing is stopped or removed: exit 1, naming why, the folder, its socket
+/// and the record kept. With the record readable, cleanup stops both, worker and all (SIGKILL for what ignores
+/// SIGTERM), and exits 0; the folder and the record go; proxy.log and denials stay.
 #[test]
 fn cleanup_stops_the_helpers_and_keeps_their_folder_while_one_runs() {
     let Some(s) = setup() else { return };
@@ -2184,8 +2262,8 @@ fn cleanup_stops_the_helpers_and_keeps_their_folder_while_one_runs() {
     let plan: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(w.run.join("msb/plan.json")).unwrap()).unwrap();
     let argv: Vec<String> = serde_json::from_value(plan["helpers"]["proxy"].clone()).unwrap();
-    let mut proxy = Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut proxy = Command::new(setsid(s))
+        .args(&argv)
         .current_dir(&vs)
         .env_clear()
         .stdin(Stdio::null())
@@ -2199,41 +2277,55 @@ fn cleanup_stops_the_helpers_and_keeps_their_folder_while_one_runs() {
     fs::write(w.run.join("proxy.log"), "").unwrap();
     fs::write(w.run.join("denials"), "").unwrap();
     let sleep = Path::new(&cfg(s, "env")).with_file_name("sleep");
-    let mut other = Command::new(&sleep)
-        .arg("120")
+    let mut other = Command::new(setsid(s))
+        .args([
+            "/bin/sh",
+            "-c",
+            &format!("trap '' TERM; cd / && {{ {} 120 & }}; wait", sleep.display()),
+        ])
         .current_dir(&vs)
         .env_clear()
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let sid = other.id();
+    wait_until("the other helper's worker", Duration::from_secs(5), || {
+        in_session(sid).len() == 2
+    });
+    record_helpers(&w.run, &[proxy.id(), other.id()]);
+    let record = w.run.join("msb/helpers.json");
+    let ours = fs::read_to_string(&record).unwrap();
+    fs::write(&record, ours.replace("\"version\":1", "\"version\":2")).unwrap();
     let o = w.output("cleanup");
     assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
     assert!(
         String::from_utf8_lossy(&o.stderr).contains(&format!(
-            "kept {}: a process still runs there (pid {})",
-            vs.display(),
-            other.id()
+            "kept {}: whether the run's helpers are gone can't be told",
+            vs.display()
         )),
         "{}",
         lines(&o)
     );
+    assert!(proxy.try_wait().unwrap().is_none() && in_session(sid).len() == 2);
+    assert!(vs.join("proxy.sock").exists() && record.is_file());
+    fs::write(&record, ours).unwrap();
+    let o = w.output("cleanup");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
     let start = Instant::now();
-    while proxy.try_wait().unwrap().is_none() {
+    while proxy.try_wait().unwrap().is_none() || other.try_wait().unwrap().is_none() {
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "cleanup left the proxy running"
+            "cleanup left a helper running"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(
-        vs.is_dir() && !vs.join("proxy.sock").exists(),
-        "{:?}",
-        left_in_vsock(&w.run)
+    assert_eq!(
+        in_session(sid),
+        Vec::<u32>::new(),
+        "cleanup left the worker running"
     );
-    other.kill().unwrap();
-    other.wait().unwrap();
-    let o = w.output("cleanup");
-    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
-    assert!(!vs.exists());
+    assert!(!vs.exists() && !record.exists());
     assert!(w.run.join("proxy.log").is_file() && w.run.join("denials").is_file());
 }
