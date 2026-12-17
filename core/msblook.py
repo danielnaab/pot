@@ -28,7 +28,8 @@ its cap, or did not stage is `fetch_failed` (K1), never "no commits". Host GIT r
 
 Prints the clone fields as JSON, exit 0; when every bundle staged, writes RUNDIR/msb/look/staged (pot-msb's cleanup
 removes the bundles only then). It writes nothing else: RUNDIR/staging/ and that marker. Exit 1 with one line on
-stderr when RUNDIR's own files can't be read. Reads RUNDIR's files never through a link. The standard library only.
+stderr when RUNDIR's own files can't be read, or when this Python has no os.waitid (macOS's before 3.13). Reads
+RUNDIR's files never through a link. The standard library only.
 """
 import json
 import os
@@ -50,6 +51,9 @@ FSIZE_MAX = 64 << 20            # the largest file a git call may write, but the
 STAGE_SECONDS = 600             # the run's staging, all its bundles, from msblook's start
 BYTES_DEFAULT = 2 << 30         # the run's bundles together, when msb/plan.json names no bundle_max
 NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+# macOS's /dev/fd/N duplicates pot's descriptor (one file offset, shared), where Linux's opens the file anew: git, which
+# opens a bundle more than once, reads pot's private copy of it there (stage_fd)
+DEV_FD_SHARES_OFFSET = sys.platform == "darwin"
 
 
 def plan_bundle_max(msbfd):
@@ -381,17 +385,61 @@ def stage_fd(cfg, rundir, name, alternates, fd, fail):
             return fail(f"a ref the run's bundle names is not a branch: {ref[:120]}")
     if not heads:
         return sd
-    r = run("bundle", "verify", "-q", path)
-    if r is None or r.returncode != 0:
-        return fail(f"verifying the run's bundle: {why(r)}")
-    # bwrap's stage's options: every object fscked; no transport but the bundle file
-    opts = ["-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "-c", "protocol.allow=never",
-            "-c", "protocol.file.allow=always"]
-    specs = ["+HEAD:refs/pot/head" if ref == "HEAD" else f"+{ref}:{ref}" for _, ref in heads]
-    r = run(*opts, "fetch", "-q", "--atomic", "--no-tags", path, *specs)
-    if r is None or r.returncode != 0:
-        return fail(f"fetching the run's bundle: {why(r)}")
-    return sd
+    if DEV_FD_SHARES_OFFSET:
+        try:
+            path = private_copy(fd, size, sd)
+        except OSError as e:
+            return fail(f"copying the run's bundle: {e.strerror}")
+        if path is None:
+            return fail("copying the run's bundle: timed out (the run's staging has one deadline)")
+    try:
+        r = run("bundle", "verify", "-q", path)
+        if r is None or r.returncode != 0:
+            return fail(f"verifying the run's bundle: {why(r)}")
+        # bwrap's stage's options: every object fscked; no transport but the bundle file
+        opts = ["-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "-c", "protocol.allow=never",
+                "-c", "protocol.file.allow=always"]
+        specs = ["+HEAD:refs/pot/head" if ref == "HEAD" else f"+{ref}:{ref}" for _, ref in heads]
+        r = run(*opts, "fetch", "-q", "--atomic", "--no-tags", path, *specs)
+        if r is None or r.returncode != 0:
+            return fail(f"fetching the run's bundle: {why(r)}")
+        return sd
+    finally:
+        if DEV_FD_SHARES_OFFSET:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def private_copy(fd, size, sd):
+    """macOS's stage_fd: the bundle's SIZE bytes, read from the file pot opened, into SD/pot-run.bundle (in pot's
+    staging repository, a path the run never had); that path, or None when the run's deadline passed first."""
+    path = os.path.join(sd, "pot-run.bundle")
+    try:
+        os.unlink(path)     # an interrupted staging's copy
+    except FileNotFoundError:
+        pass
+    out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    done = False
+    try:
+        at = 0
+        while at < size:
+            if time.monotonic() >= BUDGET["deadline"]:
+                return None
+            chunk = os.pread(fd, min(1 << 20, size - at), at)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(out, view):]
+            at += len(chunk)
+        done = True
+    finally:
+        os.close(out)
+        if not done:
+            os.unlink(path)
+    return path
 
 
 def status_argv(cfg, rundir, clone, args, cwd="/clone", timeout=600):
@@ -444,6 +492,10 @@ def main(argv):
         print("usage: msblook.py GIT RUNDIR", file=sys.stderr)
         return 1
     git, rundir = argv
+    if not hasattr(os, "waitid"):
+        # run_bounded sees a git call's exit without reaping it: Linux's Python always has waitid, macOS's from 3.13
+        print("msblook.py: this Python has no os.waitid (on macOS it needs Python 3.13 or later)", file=sys.stderr)
+        return 1
     try:
         policy, launch = P.read_own(rundir, "policy.json"), P.read_own(rundir, "launch.json")
         if policy is None or launch is None:

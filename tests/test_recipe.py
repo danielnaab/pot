@@ -84,7 +84,8 @@ class Verbs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = os.path.join(d, "root.json")
             with open(root, "w") as f:
-                json.dump({}, f)
+                # a backend, as every root built for macOS has (one with none is refused there before its usage)
+                json.dump({"backends": {"seatbelt": {"kind": "seatbelt"}}}, f)
             for verb in ("explain", "runs", "doctor"):
                 e = io.StringIO()
                 with contextlib.redirect_stderr(e):
