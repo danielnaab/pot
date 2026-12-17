@@ -465,8 +465,9 @@ pub(crate) fn end_recorded_with(p: &impl Procs, record: &Path, poll: Duration) -
         for g in groups {
             let t = Target::new(g).map_err(|e| format!("the helpers' session {}: {e}", r.sid))?;
             // read again immediately before the signal (review L4): a group that emptied since it was listed, its id
-            // taken again, is skipped
-            if p.group(g)?.iter().all(|m| recorded_member(&r, m).is_ok()) {
+            // taken again, is skipped, as is one that emptied (review round 2, L-b)
+            let now = p.group(g)?;
+            if !now.is_empty() && now.iter().all(|m| recorded_member(&r, m).is_ok()) {
                 p.killpg(t);
             }
         }

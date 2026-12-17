@@ -552,6 +552,8 @@ struct Fake {
     signals: std::cell::RefCell<Vec<String>>,
     /// Processes that appear in the group named, at its next read alone (its id taken again since it was listed).
     reused: std::cell::RefCell<Vec<(i32, P)>>,
+    /// Groups whose processes exit just before their next read (after the session was listed), which finds it empty.
+    exited: std::cell::RefCell<Vec<i32>>,
     /// Processes that appear after the first signal (forked meanwhile).
     forked: std::cell::RefCell<Vec<P>>,
 }
@@ -591,6 +593,12 @@ impl Procs for Fake {
             .collect())
     }
     fn group(&self, pgid: i32) -> Result<Vec<Member>, String> {
+        let mut exited = self.exited.borrow_mut();
+        if let Some(i) = exited.iter().position(|g| *g == pgid) {
+            exited.remove(i);
+            self.procs.borrow_mut().retain(|p| p.pgid != pgid);
+        }
+        drop(exited);
         let mut v: Vec<Member> = self
             .procs
             .borrow()
@@ -846,6 +854,25 @@ fn a_group_whose_id_was_taken_again_since_it_was_listed_is_skipped() {
     f.reused.borrow_mut().push((sim(3), elsewhere));
     teardown_with(&f, sim(0), &mut || {}, Duration::ZERO).unwrap();
     assert_eq!(f.signals(), [format!("kill {}", sim(3))]);
+    remove(&dir);
+}
+
+#[test]
+fn a_group_that_emptied_since_it_was_listed_is_not_signalled() {
+    let dir = scratch("sim-emptied");
+    // review round 2, L-b: group sim 3 listed with the session, its processes gone before the read just ahead of its
+    // signal; an empty group's every member is the run's, but it gets no killpg (its id may be taken by then)
+    let (path, _) = sim_record(&dir, &[(1, 1001)]);
+    let f = Fake::new(&[mine(1, 1001, 1), mine(3, 1003, 3)]);
+    f.exited.borrow_mut().push(sim(3));
+    end_recorded_with(&f, &path, Duration::ZERO).unwrap();
+    assert_eq!(f.signals(), [format!("killpg {}", sim(1))]);
+    assert_eq!(read_record(&path), Ok(Record::None));
+    // the live leader's teardown: the same
+    let f = Fake::new(&[mine(1, 1001, 1), mine(3, 1003, 3)]);
+    f.exited.borrow_mut().push(sim(3));
+    teardown_with(&f, sim(0), &mut || {}, Duration::ZERO).unwrap();
+    assert_eq!(f.signals(), [format!("killpg {}", sim(1))]);
     remove(&dir);
 }
 

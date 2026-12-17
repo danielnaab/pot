@@ -431,7 +431,8 @@ does on Linux.
 which answers for any user's). libproc reads no other user's process, so one that can't be read is taken for
 another user's. Another user's process in the session (a setuid descendant) is never signalled, nor a group that holds
 one, and the session is not confirmed gone while it is there. Each group is read again immediately before its
-`killpg`, and skipped when it no longer holds only the session's processes of the caller's (its id taken again).
+`killpg`, and skipped when it is empty or no longer holds only the session's processes of the caller's (its id
+taken again).
 
 **Teardown by the supervisor:** list the session, SIGKILL each process group of the session but the supervisor's own,
 and, one by one, each while it is still the process listed (its start time), the other members of its own group and

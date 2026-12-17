@@ -50,6 +50,10 @@ v2.14.0's `sandbox` on).
 - **The msb backend under a stateDir reached through a link** (`/tmp` on macOS, a linked home): `prepare` refused
   every run, `a clone that is not the run folder's`, comparing pot's path of the clone with the run folder's resolved
   one. It now takes the run folder as the policy names it when that is the same folder.
+- **The msb backend's teardown from a killed supervisor's record on macOS** sent `killpg` to a group that had
+  emptied since the session was listed (every member of an empty group passed the check), so a group id taken again
+  meanwhile could be signalled. An empty group is skipped now, as the live supervisor's teardown already did.
+  [The helpers' supervisor (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
 - **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`
   used calls only Linux has (pidfds, `mkfifoat`, its device numbers). Both build there now, and their tests pass. At
   run time the container backend stays Linux's: mkRoot offers it on Linux only, and off Linux it can't make its named
