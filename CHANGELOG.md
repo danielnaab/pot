@@ -54,6 +54,10 @@ v2.14.0's `sandbox` on).
   emptied since the session was listed (every member of an empty group passed the check), so a group id taken again
   meanwhile could be signalled. An empty group is skipped now, as the live supervisor's teardown already did.
   [The helpers' supervisor (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
+- **The msb backend's helpers' supervisor on macOS takes the config's `sandboxExec`.** It accepted only msb clients
+  running `/usr/bin/sandbox-exec`, while `run` starts them with the root's `sandboxExec`; a root naming another one
+  had its clients refused, so the supervisor would not end them. It now takes the one the clients are started with.
+  [The helpers' supervisor (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
 - **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`
   used calls only Linux has (pidfds, `mkfifoat`, its device numbers). Both build there now, and their tests pass. At
   run time the container backend stays Linux's: mkRoot offers it on Linux only, and off Linux it can't make its named

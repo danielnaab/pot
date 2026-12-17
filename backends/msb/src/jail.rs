@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::darwin::{self, Params, Short};
-use crate::supervise::Session;
+use crate::supervise::{Helper, Session};
 
 /// How long a machine has to go once msb confirmed its stop, before SIGKILL (Linux's wait).
 const MACHINE_WAIT: Duration = Duration::from_secs(30);
@@ -139,6 +139,65 @@ impl Seatbelt {
             c.process_group(0);
         }
         c
+    }
+
+    /// Start the run's helpers' session for DIR (`RUNDIR/msb`), LOCK (`run.lock`, held), with HELPERS: the clients it
+    /// accepts run this Seatbelt's sandbox-exec or its msb, the ones [`Seatbelt::command`] starts (review round 2,
+    /// L-d). Kept in [`Seatbelt::session`].
+    ///
+    /// # Errors
+    ///
+    /// The supervisor or a helper did not start (said why).
+    pub fn start_session(&self, dir: &Path, lock: &fs::File, helpers: &[Helper]) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+        self.start_session_with(&exe, dir, lock, helpers)
+    }
+
+    /// [`Seatbelt::start_session`], with EXE as pot-msb.
+    pub(crate) fn start_session_with(
+        &self,
+        exe: &Path,
+        dir: &Path,
+        lock: &fs::File,
+        helpers: &[Helper],
+    ) -> Result<(), String> {
+        let session = Session::start_with(
+            exe,
+            dir,
+            lock,
+            Some(&self.msb),
+            Some(Path::new(&self.sandbox)),
+            helpers,
+        )?;
+        if let Ok(mut slot) = self.session.lock() {
+            *slot = Some(session);
+        }
+        Ok(())
+    }
+
+    /// A Seatbelt for a test of its session: SANDBOX as its sandbox-exec, MSB as its msb, in DIR (nothing placed).
+    #[cfg(test)]
+    pub(crate) fn for_test(sandbox: &Path, msb: &Path, dir: &Path) -> Seatbelt {
+        Seatbelt {
+            sandbox: sandbox.to_string_lossy().into_owned(),
+            msb: msb.to_path_buf(),
+            profile: dir.join("msb.sb"),
+            params: Params {
+                msb_pkg: dir.into(),
+                msb_home: dir.into(),
+                image: dir.into(),
+                store: dir.into(),
+                vsock: dir.into(),
+                vsock_link: dir.into(),
+                link_home: dir.into(),
+                link_vsock: dir.into(),
+                msb_id: String::new(),
+                tty: "/dev/null".into(),
+            },
+            short: Short::new(dir, "pot-7446-dead002f").unwrap(),
+            home: dir.into(),
+            session: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// PID, an msb client just started (still sandbox-exec, which execs msb once the profile is applied), registered

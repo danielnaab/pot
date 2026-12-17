@@ -1026,3 +1026,35 @@ fn a_client_registered_as_sandbox_exec_is_ended_with_the_session() {
     other.wait().unwrap();
     remove(&dir);
 }
+
+/// Review round 2, L-d: the session `run` starts takes the sandbox-exec its Seatbelt starts clients with (the root's
+/// `sandboxExec`), not a fixed `/usr/bin/sandbox-exec`: a client of the configured one is registered and ended.
+#[test]
+fn the_session_takes_the_configured_sandbox_exec() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let dir = scratch("configured-sandbox");
+    let Some(msb) = crate::machine::tests::fake_msb(&dir) else {
+        return;
+    };
+    let Some(sandbox) = fake_sandbox(&dir) else { return };
+    let held = lock(&dir);
+    let seatbelt = crate::jail::Seatbelt::for_test(&sandbox, &msb, &dir);
+    seatbelt.start_session_with(&pot_msb(), &dir, &held, &[]).unwrap();
+    // sandbox-exec still when it is registered and when the session ends
+    let mut client = Command::new(&sandbox).args(["60000"]).arg(&msb).spawn().unwrap();
+    seatbelt.register(client.id());
+    std::thread::sleep(Duration::from_millis(300));
+    let s = seatbelt.session.lock().unwrap().take().unwrap();
+    s.end().unwrap();
+    let ended = client.try_wait().unwrap();
+    if ended.is_none() {
+        client.kill().unwrap();
+        client.wait().unwrap();
+    }
+    assert_eq!(
+        ended.and_then(|e| e.signal()),
+        Some(15),
+        "the configured sandbox-exec's client was not ended"
+    );
+    remove(&dir);
+}

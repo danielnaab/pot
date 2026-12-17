@@ -413,11 +413,12 @@ keeps, its stdout and stderr files, the sockets it makes), writes `msb/helpers-s
 child, each in a process group of its own in the session (the broker with `--worker-groups`, so its ssh and workmux
 stay in the session too: [the broker](pot.md#capabilities)). Once every socket is there (5 s at most) it answers
 `ready SID`; a helper that exits first is a refusal with its log's last line. `run` then registers each msb client it
-starts (`client PID`), right after its spawn: the supervisor takes a client of the caller's that runs sandbox-exec
-(which execs the pinned msb once the profile is applied, keeping its pid and start time) or the pinned msb, and keeps
-its pid and start time; it never waits for the exec. The channel's end (`run` closed it, or `run` is gone, even
-killed) or SIGTERM ends it: each registered client still of its registered start time, running the pinned msb or
-sandbox-exec still, gets SIGTERM, then SIGKILL after 2 s; then the session is torn down, and the supervisor answers
+starts (`client PID`), right after its spawn: the supervisor takes a client of the caller's that runs the config's
+`sandboxExec`, the one every client is started with (it execs the pinned msb once the profile is applied, keeping its
+pid and start time), or the pinned msb, and keeps its pid and start time; it never waits for the exec. A client it
+refuses is said on `run`'s stderr (`pot-msb supervise: client PID not registered: WHY`); `run` goes on. The
+channel's end (`run` closed it, or `run` is gone, even killed) or SIGTERM ends it: each registered client still of
+its registered start time, running the pinned msb or sandbox-exec still, gets SIGTERM, then SIGKILL after 2 s; then the session is torn down, and the supervisor answers
 `gone` and removes the record, or `kept WHY` and keeps it.
 
 `msb/helpers-session` (0600, written whole and renamed into place, as `msb/holder` is) starts with the line

@@ -2299,10 +2299,7 @@ fn start_session(
             );
         }
     }
-    let session = supervise::Session::start(&f.dir, &lock.0, &s.msb, &specs)?;
-    if let Ok(mut slot) = s.session.lock() {
-        *slot = Some(session);
-    }
+    s.start_session(&f.dir, &lock.0, &specs)?;
     g.session = Some(std::sync::Arc::clone(&s.session));
     Ok(g)
 }
