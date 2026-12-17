@@ -2082,8 +2082,9 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   `container (podman): the engine works; proves …; lacks …`, or, marked, `! backend  container (podman): podman:
   can't run …: not found; no run starts under it`. Only a backend the root selects (its `defaultBackend`, or a
   context's `backend`) is marked, so makes doctor exit 1; another is a note, `… no run starts under it (only
-  --backend container selects it)`. The msb backend's row is `msb: KVM and msb work; proves …; lacks …`, or its probe's
-  error, `msb: /dev/kvm: …; no run starts under it`, marked the same way.
+  --backend container selects it)`. The msb backend's row is `msb: KVM and msb work; proves …; lacks …` (on macOS
+  `msb: Hypervisor.framework and msb work; …`), or its probe's error, `msb: /dev/kvm: …; no run starts under it`, marked
+  the same way.
   bubblewrap's row is the probe (`… cannot create a user namespace here, so no run starts (pot host CMD runs unsandboxed)`
   when it fails; when `PATH` has no `true` for it to run, `! backend  bubblewrap: its probe runs true, and PATH has
   none (PATH=…); user namespaces were not tested`). A run that meets the same probe failure stops (exit 1):

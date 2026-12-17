@@ -159,6 +159,8 @@ struct Opts {
 /// its VM.
 struct World {
     top: PathBuf,
+    /// The test run's short folder.
+    short: PathBuf,
     run: PathBuf,
     config: PathBuf,
     name: String,
@@ -172,10 +174,12 @@ impl World {
         let top = s.dir.join(test);
         if top.exists() {
             assert!(top.starts_with(Path::new(env!("CARGO_TARGET_TMPDIR"))));
-            let prefix = format!("pot-{}-", run_id(test));
-            for pid in machines(&prefix) {
-                kill(pid);
+            // an earlier run of this test's VM, by the exact name its prepare wrote
+            if let Ok(old) = fs::read_to_string(top.join("run/msb/name")) {
+                end_machines(&s.msb, old.trim());
             }
+            // an earlier run of this test's short links (one that panicked before its cleanup)
+            unlink_into(&s.short, &top);
             fs::remove_dir_all(&top).unwrap();
         }
         let (src, run) = (top.join("src"), top.join("run"));
@@ -281,6 +285,7 @@ impl World {
         fs::write(run.join("launch.json"), l.to_string()).unwrap();
         let mut world = World {
             top,
+            short: s.short.clone(),
             run,
             config: config_path,
             name: String::new(),
@@ -342,7 +347,7 @@ impl World {
     /// No machine of the VM runs, msb lists none (its home gone or empty of it), no link of its is left.
     fn gone(&self, s: &Mac) {
         assert!(
-            machines(&self.name).is_empty(),
+            machines(&self.msb, &self.name).is_empty(),
             "an msb machine of {} is left",
             self.name
         );
@@ -373,18 +378,72 @@ impl Drop for World {
             return;
         }
         let _ = self.output("cleanup");
-        for pid in machines(&self.name) {
-            kill(pid);
+        end_machines(&self.msb, &self.name);
+        // the links a cleanup kept (its VM's disk kept, or a failed test's): only this test's own
+        unlink_into(&self.short, &self.top);
+    }
+}
+
+/// Each link in SHORT (the test run's short folder) that names a path in TOP (one test's folder) removed; nothing
+/// else in it, and nothing followed.
+fn unlink_into(short: &Path, top: &Path) {
+    let top = fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf());
+    let Ok(entries) = fs::read_dir(short) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        let ours = p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+            && fs::read_link(&p).is_ok_and(|t| t.starts_with(&top));
+        if ours {
+            let _ = fs::remove_file(&p);
         }
     }
 }
 
-/// The caller's processes whose command line is msb's `machine … --name NAME…` (NAME a prefix).
-fn machines(name: &str) -> Vec<i32> {
-    procs_matching(|args| args.contains(" machine ") && args.split(' ').any(|w| w.starts_with(name)))
+/// The machines of VM NAME: the crate's own finder (review round 1, M1), the pinned msb's `machine --name NAME`
+/// exactly.
+fn machines(msb: &str, name: &str) -> Vec<i32> {
+    crate::machine::find(Path::new(msb), name)
+        .unwrap_or_else(|e| panic!("finding {name}'s machine: {e}"))
+        .into_iter()
+        .map(|p| p.pid)
+        .collect()
 }
 
-/// The caller's processes (`ps -axo pid=,args=` lines) whose arguments F accepts; never this test process.
+/// Every machine of VM NAME (this test's own) killed (`SIGKILL`) through the crate's checked signal: only while it is still
+/// that machine, its start time read before and after.
+fn end_machines(msb: &str, name: &str) {
+    if let Ok(found) = crate::machine::find(Path::new(msb), name) {
+        for p in found {
+            let _ = crate::machine::signal(Path::new(msb), name, p, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// SIGKILL to PID, the supervisor of RUN's helpers this test's own `run` started: only while it is still the built
+/// pot-msb running `supervise RUN/msb`, its start time the same before and after, and never a pid `Target` refuses.
+fn kill_supervisor(pid: i32, run: &Path) {
+    use crate::procs::{Read, Target};
+    let Ok(Read::Facts(before)) = crate::procs::facts(pid) else {
+        return;
+    };
+    let bin = fs::canonicalize(BIN).unwrap();
+    if crate::procs::exe(pid).as_deref() != Some(bin.as_path()) {
+        return;
+    }
+    let want = format!("supervise\0{}", run.join("msb").display());
+    let ok = crate::procs::args(pid)
+        .ok()
+        .flatten()
+        .is_some_and(|a| String::from_utf8_lossy(&a).contains(&want));
+    let same = matches!(crate::procs::facts(pid), Ok(Read::Facts(after)) if after.start == before.start);
+    if ok && same {
+        let t = Target::new(pid).unwrap();
+        let _ = crate::procs::kill(t, rustix::process::Signal::KILL);
+    }
+}
+
+/// The caller's processes (`ps -axo pid=,args=` lines) whose arguments F accepts; never this test process. Only
+/// listed, for the tests' checks: nothing found here is signalled.
 fn procs_matching(f: impl Fn(&str) -> bool) -> Vec<i32> {
     let me = std::process::id();
     let out = Command::new("/bin/ps")
@@ -401,15 +460,6 @@ fn procs_matching(f: impl Fn(&str) -> bool) -> Vec<i32> {
             (pid > 1 && u32::try_from(pid).ok()? != me && f(args)).then_some(pid)
         })
         .collect()
-}
-
-/// SIGKILL to PID, one this test started (an msb machine of its own VM's name, its own run's helper).
-fn kill(pid: i32) {
-    if pid > 1 {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
-    }
 }
 
 fn spawn(w: &World) -> Child {
@@ -654,7 +704,7 @@ fn macos_after_recovers_a_killed_run() {
     wait_until("the supervisor gone", Duration::from_secs(30), || {
         procs_matching(|a| a.contains(" supervise ") && a.contains(&rd)).is_empty()
     });
-    assert!(!machines(&w.name).is_empty(), "the VM went with run");
+    assert!(!machines(&s.msb, &w.name).is_empty(), "the VM went with run");
     let ev = w.after();
     assert_eq!(ev["commits"].as_array().map(Vec::len), Some(1), "{ev}");
     assert_eq!(w.collect()["items"]["top.bundle"], "ok");
@@ -687,7 +737,7 @@ fn macos_cleanup_ends_a_recorded_session() {
     let record = fs::read_to_string(w.run.join("msb/helpers-session")).unwrap();
     assert!(record.starts_with(&format!("session {} ", sup[0])), "{record}");
     // this test's own: the run's supervisor, then the run
-    kill(sup[0]);
+    kill_supervisor(sup[0], &w.run);
     signal(&c, "-KILL");
     let _ = c.wait();
     let helpers = procs_matching(|a| a.contains(&rd) && !a.contains(" supervise "));
@@ -695,7 +745,14 @@ fn macos_cleanup_ends_a_recorded_session() {
         !helpers.is_empty(),
         "the helpers did not outlive their supervisor"
     );
-    // cleanup ends the session first; the VM's disk, whose commits after has not collected, it keeps
+    // the command's msb client outlived both (its supervisor gone, nothing registered it any more)
+    let clients = |w: &World| crate::machine::clients(Path::new(&w.msb), &w.name).unwrap();
+    assert!(
+        !clients(&w).is_empty(),
+        "no msb client of the VM outlived its run"
+    );
+    // cleanup ends the session first, then, once msb stopped the VM, the VM's msb clients (review round 1, M2); the
+    // VM's disk, whose commits after has not collected, it keeps
     let o = w.output("cleanup");
     assert_eq!(o.status.code(), Some(1), "{}", lines(&o));
     let said = String::from_utf8_lossy(&o.stderr);
@@ -705,6 +762,7 @@ fn macos_cleanup_ends_a_recorded_session() {
     );
     assert!(!said.contains("helpers"), "{said}");
     assert!(!w.run.join("msb/helpers-session").exists());
+    assert_eq!(clients(&w), vec![], "cleanup left an msb client of the VM");
     assert_eq!(
         procs_matching(|a| a.contains(&rd)),
         Vec::<i32>::new(),

@@ -826,9 +826,10 @@ IMAGE=… -D STORE=… -D VSOCK=… -D VSOCK_LINK=… -D MSB_ID=… -D TTY=… M
 caller's, with umask 077. `prepare` writes the profile (0600; any verb writes it again when it is not the
 backend's text), deny by default, the second probe's (`core/seatbelt.py`'s base less its shell execs, and msb's
 needs): read and exec of msb's own package; read of the image and the guest store; read and write, and its control
-sockets, under the run's `msb/home`; connect to the run's `msb/vsock` (matched on the resolved path, the short link
-looked up on the way); the names in each folder above `msb/home` and the guest store (msb opens them: the home
-folder's names among them, never their contents); the caller's terminal by name for `exec -t` (else `/dev/null`);
+sockets, under the run's `msb/home`; connect to the run's `msb/vsock` (matched on the resolved path; the metadata of
+the short folder and this run's two links, never another run's); the names in each folder above `msb/home` and the
+guest store (msb opens them: so a guest that escapes into msb's VMM can list the home folder and the runs folder, the
+other runs' folders' names among them, never their contents); the caller's terminal by name for `exec -t` (else `/dev/null`);
 `process-info` and nothing else toward msb's own signing identifier (`stop` and `rm` inspect the machine another
 `sandbox-exec` started). Denied: IP networking (a VM made without `--no-net` still can't reach an address or resolve
 a name: `tests/vm/macos.rs`), every other read of the caller's files, every Mach service but the few libc needs (no
@@ -867,8 +868,12 @@ until it has exited), starts pot's proxy (its log `RUNDIR/proxy.log`, made afres
 its log `RUNDIR/bindings.log`) in `RUNDIR/msb/vsock`, each with the caller's variables the container keeps, and waits
 for their sockets; a helper that does not start is a refusal, and no VM is made (`proxy.py exited (…) before it was
 ready: LAST LOG LINE`, or `… did not make its socket in 5 s`). Each msb client `run` starts (the boot's execs and
-the command's) is registered with the supervisor (as sandbox-exec, before it runs msb), so a `run` killed after the
-registration takes them with it. The supervisor's session ends where the Linux holder does (after the command and
+the command's) is registered with the supervisor as soon as it is started (as sandbox-exec, before it runs msb), so
+the supervisor ends it once `run` is gone. A client of a `run` killed before its registration, or of a supervisor
+killed with `run`, is left: `after` and `cleanup` find the VM's msb clients (the pinned msb with `exec … NAME`), once
+msb confirmed the VM stopped, and end each with SIGTERM, then SIGKILL after 2 s, only while it is still that process;
+until then a killed run's `exec -t` can hold the caller's terminal raw. The supervisor's session ends where the Linux
+holder does (after the command and
 the user's processes in the guest, before the collect); `after` and `cleanup` end a killed supervisor's session from
 `msb/helpers-session`, and say so when it can't be told to be the run's (`after` 75, `cleanup` 1). No nix relay.
 

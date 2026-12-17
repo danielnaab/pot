@@ -13,7 +13,8 @@ v2.14.0's `sandbox` on).
   `git.fetch` over vsock). pot-msb reads the darwin root's config (and refuses the other OS's keys, each way); probe
   checks msb's signature and hypervisor entitlement, Hypervisor.framework and msb under Seatbelt, and lists no
   `closure-store` there; every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP,
-  no reads of the caller's files beyond the run's, no other process's environment); msb's sockets reach the run
+  no other process's environment, no reads of the caller's files beyond the run's own and the names in each folder
+  above it: a guest that escapes into msb's VMM can list `~` and the other runs' folders); msb's sockets reach the run
   folder through short links in `STATEDIR/m`; the helpers and the run's msb clients run under the helpers'
   supervisor, and the VM's machine is found by its command line. Refused there: packages with no Linux build (only
   the standard set's Linux builds run), the nix binding, `closure-store`, fixed files outside the guest store; the
@@ -43,6 +44,12 @@ v2.14.0's `sandbox` on).
   the request's end still kills the worker's whole group. Without it, nothing changes. [Capabilities](docs/reference/pot.md#capabilities).
 
 ### Fixed
+
+- **pot doctor's msb row on macOS** says `Hypervisor.framework and msb work`, never KVM (Linux's row is unchanged).
+  [pot doctor](docs/reference/pot.md).
+- **The msb backend under a stateDir reached through a link** (`/tmp` on macOS, a linked home): `prepare` refused
+  every run, `a clone that is not the run folder's`, comparing pot's path of the clone with the run folder's resolved
+  one. It now takes the run folder as the policy names it when that is the same folder.
 
 - **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`
   used calls only Linux has (pidfds, `mkfifoat`, its device numbers). Both build there now, and their tests pass. At

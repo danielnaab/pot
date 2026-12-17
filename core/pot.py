@@ -5642,6 +5642,11 @@ def discard(host, rec, ev, rd):
     return 0
 
 
+
+def msb_works(platform):
+    """The msb backend's doctor row when its probe proves something: KVM's on Linux, Hypervisor.framework's on macOS."""
+    return "Hypervisor.framework and msb work" if platform == "darwin" else "KVM and msb work"
+
 def doctor(host, root, rootjson, as_json=False):
     """pot doctor (architecture §4): on the host; files by path, mode and presence, never their contents.
     Exit 1 when a line starts with !. AS_JSON (pot doctor --json, contract doctor/1): the same facts as one JSON
@@ -5706,7 +5711,7 @@ def doctor(host, root, rootjson, as_json=False):
             g = [x for x in g if x != "resource-limits"]
             lacks = [x for x in C.GUARANTEES if x not in g and not (x == "resource-limits" and held)]
             bj.update(proves=g, lacks=lacks)
-            works = "the engine works" if container else "KVM and msb work" if msb else \
+            works = "the engine works" if container else msb_works(sys.platform) if msb else \
                 "sandbox-exec works" if sys.platform == "darwin" else "user namespaces work"
             row(label, f"{name}: {works}; proves {' '.join(g)}"
                 + ("; resource-limits: for runs without a terminal" if held else "") + f"; lacks {' '.join(lacks)}", into=bj)

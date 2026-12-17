@@ -130,16 +130,18 @@ pub const PROFILE: &str = r#"(version 1)
 (allow file-read* file-write* (subpath (param "MSB_HOME")))
 (allow network-bind network-inbound (local unix-socket (subpath (param "MSB_HOME"))))
 (allow network-outbound (remote unix-socket (subpath (param "MSB_HOME"))))
-; vsock routes: connect(2) is matched on the resolved socket path; the short links are looked up on the way
+; vsock routes: connect(2) is matched on the resolved socket path; the run's two short links (and their folder) are
+; looked up on the way: no other run's link
 (allow network-outbound (remote unix-socket (subpath (param "VSOCK"))))
-(allow file-read-metadata (subpath (param "VSOCK_LINK")))
+(allow file-read-metadata (literal (param "VSOCK_LINK")) (literal (param "LINK_HOME")) (literal (param "LINK_VSOCK")))
 ; metrics shared memory (/msb-met-*): only `msb metrics` uses it
 (allow ipc-posix-shm-read* ipc-posix-shm-write* (ipc-posix-name-prefix "/msb-"))
 ; msb's managed (admin) configuration: never read (design review L1)
 (deny file-read* (subpath "/private/etc/microsandbox"))
 "#;
 
-/// The profile's parameters, each a resolved path but `msb_id`.
+/// The profile's parameters, each a resolved path but `msb_id` and the run's two links (`link_home`, `link_vsock`:
+/// the links' own paths, in `vsock_link`, the short folder).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Params {
     pub msb_pkg: PathBuf,
@@ -148,6 +150,8 @@ pub struct Params {
     pub store: PathBuf,
     pub vsock: PathBuf,
     pub vsock_link: PathBuf,
+    pub link_home: PathBuf,
+    pub link_vsock: PathBuf,
     pub msb_id: String,
     pub tty: PathBuf,
 }
@@ -164,6 +168,8 @@ impl Params {
             ("STORE", p(&self.store)),
             ("VSOCK", p(&self.vsock)),
             ("VSOCK_LINK", p(&self.vsock_link)),
+            ("LINK_HOME", p(&self.link_home)),
+            ("LINK_VSOCK", p(&self.link_vsock)),
             ("MSB_ID", self.msb_id.clone()),
             ("TTY", p(&self.tty)),
         ]
@@ -171,6 +177,24 @@ impl Params {
         .flat_map(|(k, v)| ["-D".to_string(), format!("{k}={v}")])
         .collect()
     }
+}
+
+/// msb's package, the store path (`/nix/store/HASH-NAME`) its real path MSB is in, which the profile lets it read and
+/// run (lead decision 1: the root's pinned build): an msb anywhere else is refused, never a folder around it.
+///
+/// # Errors
+///
+/// MSB is not in the Nix store.
+pub fn msb_package(msb: &Path) -> Result<PathBuf, String> {
+    crate::confine::store_top(&msb.to_string_lossy())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            format!(
+                "msb {} is not in the Nix store: the msb backend on macOS runs the root's pinned msb, whose store path \
+                 alone its Seatbelt profile lets it read",
+                msb.display()
+            )
+        })
 }
 
 /// `SANDBOX_EXEC -f PROFILE -D K=V… MSB ARGS`: msb under the profile.
@@ -398,6 +422,8 @@ mod tests {
             store: "/nix/store/s-guest-store".into(),
             vsock: "/Users/u/.local/state/pot/runs/R/msb/vsock".into(),
             vsock_link: "/Users/u/.local/state/pot/m".into(),
+            link_home: "/Users/u/.local/state/pot/m/0a1b2c3d".into(),
+            link_vsock: "/Users/u/.local/state/pot/m/0a1b2c3dv".into(),
             msb_id: "msb-5555".into(),
             tty: "/dev/null".into(),
         }
@@ -417,9 +443,28 @@ mod tests {
             "/usr/bin/sandbox-exec -f /r/msb/msb.sb -D MSB_PKG=/nix/store/m-msb-0.8.5 \
              -D MSB_HOME=/Users/u/.local/state/pot/runs/R/msb/home -D IMAGE=/nix/store/i-image.tar \
              -D STORE=/nix/store/s-guest-store -D VSOCK=/Users/u/.local/state/pot/runs/R/msb/vsock \
-             -D VSOCK_LINK=/Users/u/.local/state/pot/m -D MSB_ID=msb-5555 -D TTY=/dev/null \
+             -D VSOCK_LINK=/Users/u/.local/state/pot/m -D LINK_HOME=/Users/u/.local/state/pot/m/0a1b2c3d \
+             -D LINK_VSOCK=/Users/u/.local/state/pot/m/0a1b2c3dv -D MSB_ID=msb-5555 -D TTY=/dev/null \
              /nix/store/m-msb-0.8.5/bin/msb ls"
         );
+    }
+
+    /// Review round 1, L1 and L2: msb only from the store; the short folder's metadata only for this run's links.
+    #[test]
+    fn msb_from_the_store_and_only_the_runs_links() {
+        assert_eq!(
+            msb_package(Path::new("/nix/store/5j4c-msb-0.8.5/bin/msb")).unwrap(),
+            Path::new("/nix/store/5j4c-msb-0.8.5")
+        );
+        let e = msb_package(Path::new("/opt/homebrew/bin/msb")).unwrap_err();
+        assert!(
+            e.starts_with("msb /opt/homebrew/bin/msb is not in the Nix store"),
+            "{e}"
+        );
+        assert!(!PROFILE.contains("(subpath (param \"VSOCK_LINK\"))"));
+        assert!(PROFILE.contains(
+            "(allow file-read-metadata (literal (param \"VSOCK_LINK\")) (literal (param \"LINK_HOME\")) (literal (param \"LINK_VSOCK\")))"
+        ));
     }
 
     /// Design §6: the links' names are the VM name's random part; `MSB_HOME` 51 bytes at most, a socket path 103.
