@@ -5,6 +5,24 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **Security: a Seatbelt run could read the arguments and environment of any process of the same user.** pot's
+  macOS profile denies by default and allowed process info only for the run's own processes, but `(deny default)`
+  does not cover `process-info*`, so a run could call `sysctl` `KERN_PROCARGS2` (and `KERN_PROCARGS`) on any process
+  of the user's outside it and read its arguments and environment, API keys among them (and `proc_pidinfo`,
+  `proc_pidpath` and `proc_listpids` answered too). Every release from v0.1.0 to v0.13.0 (and graft's Seatbelt
+  backend before them; the reference called it a residual). The profile now denies `process-info*` before allowing
+  the run's own processes: those reads of another process are refused (EPERM), and `proc_listpids` and
+  `proc_listchildpids` are refused even for the run's own. Signals were already confined to the run. The host's
+  look at a clone shares the fix, and a `git.sb` an earlier pot left in a run's folder is rewritten before
+  `pot review` runs git under it. Still open: `kern.proc.pid.N` and `kern.proc.pgrp.N` give any process's name,
+  owner, parent, process group, terminal and start time, not its arguments or environment. Tested by a real
+  sandboxed process in `tests/test_seatbelt.py` (on a Mac, run directly with a nix python; nix's check sandbox
+  skips it) and through a run in `tests/run.sh`'s `pot_seatbelt`.
+
 ## v0.13.0 - 2026-12-16
 
 ### Added
