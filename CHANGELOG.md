@@ -61,6 +61,12 @@ v2.14.0's `sandbox` on).
   The one for `PR_SET_PDEATHSIG` (a SIGKILLed broker takes its workers with it) is Linux's and skipped elsewhere.
   Nothing changes on Linux. [Test](docs/development.md#test).
 
+- **A repository with a flake, under nix's lazy trees.** pot found the repo kit's store copy of the flake directory
+  in `nix flake metadata --json`'s `path`, which lazy trees (Determinate Nix's default) leave out, so every run in a
+  repository with a flake refused (`could not be copied into the store`). pot now asks `nix flake prefetch --json`
+  for the copy (`storePath`), the same store path, with lazy trees on or off. `tests/run.sh` compares nix's stdout
+  alone where it compares a value, so a warning nix prints on stderr no longer fails it.
+
 ## v0.13.0 - 2026-12-16
 
 ### Added
