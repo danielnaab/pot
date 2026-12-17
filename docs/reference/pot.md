@@ -826,7 +826,10 @@ does not know is an error.
     run's end of it is gone, or the broker stops (`run` gone, or SIGTERM), the broker kills the whole group, a
     `ProxyCommand` ssh started there included, even once ssh has exited (ssh is reaped only after: its group's id
     can't be reused meanwhile), and reaps ssh before it takes another fetch in its place (pot-msb's
-    `--max-fetches`); on Linux ssh dies with the broker even when the broker is killed (`PR_SET_PDEATHSIG`). Once ssh
+    `--max-fetches`); on Linux ssh dies with the broker even when the broker is killed (`PR_SET_PDEATHSIG`). Its
+    group leads a session of its own, except under the msb backend on macOS, which gives the broker
+    `--worker-groups`: there each worker's group is in the broker's session, which the backend's supervisor ends with
+    everything in it ([The helpers' supervisor](msb.md#the-helpers-supervisor-macos)). Once ssh
     has closed its output it has 3 seconds to exit. The status relay's host `workmux`, and each `ssh -G`, alike.
     The broker sets `SIGCHLD` to its default before it starts any (review 3): inherited ignored, the kernel would
     reap ssh at its exit, unseen, and its pid, its group's id, could name another group; a worker reaped by another

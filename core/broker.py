@@ -2,6 +2,7 @@
 
 Usage: broker.py --context NAME --denials FILE [--status SOCK --workmux BIN [--pane PANE] [--max-status N]]
                  [--git SOCK --ssh BIN (--binding --remote PATTERN... [--key-file F])... [--max-fetches N]]
+                 [--worker-groups]
 
 status.relay: the run's `workmux` shim sends one JSON line, its argv. Only `set-window-status` and
   `register-agent` are forwarded, to host workmux, aimed at the pane that launched the run (its
@@ -29,7 +30,9 @@ git.fetch: the run's ssh shim (GIT_SSH_COMMAND) sends one JSON line, {argv, prot
   closed, before workmux or ssh starts. Without them there is no limit. At most RESOLVE_MAX `ssh -G` run at once,
   whatever the flags: a request waits for its turn.
 Workers (host ssh, its -G, host workmux; finding 2): each leads a process group of its own and, on Linux, dies with
-  the broker (PR_SET_PDEATHSIG). On every way out of its request (its end, the run's end of the socket gone, an error,
+  the broker (PR_SET_PDEATHSIG). Each leads a session of its own too, unless --worker-groups (opt-in; pot-msb passes it
+  on macOS, where its helpers' supervisor ends the session that holds the broker and everything in it): then each
+  worker's group is in the broker's session. On every way out of its request (its end, the run's end of the socket gone, an error,
   cancellation) its whole group is killed, then it is reaped, before its place is free, so a limit bounds live
   processes. A worker is never reaped before its group is killed (review 2, finding 4): its exit is seen without
   reaping it (a pidfd, or waitid with WNOWAIT), so its group's id, its pid, can't be reused while the group is
@@ -70,6 +73,9 @@ while args:
     if k == "--binding":
         BINDINGS.append({"remotes": [], "key": None})
         continue
+    if k == "--worker-groups":
+        A["worker-groups"] = True
+        continue
     if not args:
         usage(f"{k} needs a value")
     v = args.pop(0)
@@ -85,6 +91,7 @@ while args:
         A[k[2:]] = v
 STATUS_ALLOW = ("set-window-status", "register-agent")
 SSH_OPTS_WITH_VALUE = {"-p", "-o", "-l", "-i", "-F", "-J", "-c", "-m", "-b", "-E"}
+WORKER_GROUPS = A.pop("worker-groups", False)  # each worker's group in the broker's session (pot-msb on macOS)
 LIMITS = {"status": (A.get("max-status"), "status updates"), "git": (A.get("max-fetches"), "fetches")}
 PLACES = {}  # kind: asyncio.Semaphore, made in main() (inside the running loop)
 WORKERS = set()  # the live workers (Worker), each the leader of a process group of its own, unreaped
@@ -168,10 +175,12 @@ class Worker:
 
 
 async def spawn(*cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=None):
-    """A worker: CMD as the leader of a process group of its own (it and whatever it starts are killed together),
-    dying with the broker, its stderr discarded. Every worker is ended with stop()."""
+    """A worker: CMD as the leader of a process group of its own (it and whatever it starts are killed together), in a
+    session of its own or, with --worker-groups, the broker's, dying with the broker, its stderr discarded. Every
+    worker is ended with stop()."""
+    group = {"process_group": 0} if WORKER_GROUPS else {"start_new_session": True}
     p = subprocess.Popen(cmd, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL, env=env,
-                         start_new_session=True, preexec_fn=PREEXEC)
+                         preexec_fn=PREEXEC, **group)
     w = Worker(p)
     WORKERS.add(w)
     try:

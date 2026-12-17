@@ -20,6 +20,16 @@ v2.14.0's `sandbox` on).
   bubblewrap, KVM or setpriv. Seatbelt stays the default backend, and msb is never one. pot-msb does not read this
   config yet: on macOS it still says it runs on Linux only. Nothing changes on Linux (every Linux check's derivation
   is the same). [msb's inputs](docs/reference/msb.md#inputs).
+- **The msb backend's helpers' supervisor and machine finder for macOS** (not used by `run` yet: on macOS the backend
+  still refuses). `pot-msb supervise` leads the host helpers' session, records it in `msb/helpers-session` and ends
+  everything in it, also from its record once the supervisor was killed, but only while the session can be told to be
+  the run's; the VM's `msb machine` is found by its executable and command line, and signalled only while it is still
+  that process. No signal ever goes to pid 0, 1, a negative id or the caller's own pid, group or session. pot-msb takes
+  libproc on macOS only, to read processes without unsafe code. [The helpers' supervisor
+  (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
+- **The broker's `--worker-groups`.** With it, each worker (host ssh, its `-G`, host workmux) leads a process group of
+  its own in the broker's session, not a new session, so a supervisor that ends the broker's session ends them too;
+  the request's end still kills the worker's whole group. Without it, nothing changes. [Capabilities](docs/reference/pot.md#capabilities).
 
 ### Fixed
 
