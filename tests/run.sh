@@ -336,8 +336,12 @@ sec_kits() {
   refused "kits: a gateway url on another port" nix eval --impure --json --expr "$ex (p.apis.gateway { url = \"https://llm.example.test:8443\"; }).url"
   expect "is refused the same way" holds 'pot.apis.gateway: url = "https://llm.example.test:8443": give https://HOST[/PATH] (pot reaches HOST on port 443)'
   # pot phase 2: a root offers the container backend (container = { engine; program; image; }), and may make it the
-  # default (defaultBackend); what it names is checked as the root evaluates
-  local mr="$ex (p.lib.mkRoot { inherit pkgs;"
+  # default (defaultBackend); what it names is checked as the root evaluates. The container backend is Linux's (on
+  # Darwin mkRoot refuses it, below): on Darwin these roots are the same machine's Linux twin's, evaluated, not built
+  local lsys=$sys
+  [ "$(uname)" != Darwin ] || lsys="${sys%-darwin}-linux"
+  local lx="let p = builtins.getFlake \"path:$pot\"; pkgs = p.inputs.nixpkgs.legacyPackages.$lsys; in"
+  local mr="$lx (p.lib.mkRoot { inherit pkgs;"
   ran "kits: a root that offers the container backend" stdout_of nix eval --impure --json --expr "$mr container = { engine = \"podman\"; program = \"/x/podman\"; }; }).passthru.root"
   expect "names it, its kind and its engine" test "$(jq -c '.backends.container | {kind, engine}' <<<"$out")" = '{"kind":"container","engine":"podman"}'
   expect "beside bubblewrap, still the default" test "$(jq -r '[(.backends | keys | join(" ")), .defaultBackend] | join(";")' <<<"$out")" = "bubblewrap container;bubblewrap"
@@ -346,9 +350,9 @@ sec_kits() {
   # QA B2: the root always pins the engine, which pot never looks up on PATH (a program a run could plant there):
   # podman's default is the root's nixpkgs podman; docker's must be named; a program is absolute or a package
   ran "kits: podman with no program" stdout_of nix eval --impure --raw --expr "$mr container.engine = \"podman\"; }).passthru.root.backends.container.enginePath"
-  expect "is the root's nixpkgs podman" test "$out" = "$(nix eval --impure --raw --expr "$ex pkgs.podman.outPath" 2>/dev/null)/bin/podman"
+  expect "is the root's nixpkgs podman" test "$out" = "$(nix eval --impure --raw --expr "$lx pkgs.podman.outPath" 2>/dev/null)/bin/podman"
   ran "kits: a package as the program" stdout_of nix eval --impure --raw --expr "$mr container = { engine = \"docker\"; program = pkgs.docker-client; }; }).passthru.root.backends.container.enginePath"
-  expect "is its bin/ENGINE" test "$out" = "$(nix eval --impure --raw --expr "$ex pkgs.docker-client.outPath" 2>/dev/null)/bin/docker"
+  expect "is its bin/ENGINE" test "$out" = "$(nix eval --impure --raw --expr "$lx pkgs.docker-client.outPath" 2>/dev/null)/bin/docker"
   refused "kits: docker with no program" nix eval --impure --raw --expr "$mr container.engine = \"docker\"; }).drvPath"
   expect "names what to give" holds 'pot.lib.mkRoot: container.program: give docker'"'"'s program (pkgs.docker-client, or an absolute path such as "/run/current-system/sw/bin/docker"): pot never runs an engine it finds on PATH'
   refused "kits: a program that is not an absolute path" nix eval --impure --raw --expr "$mr container = { engine = \"podman\"; program = \"podman\"; }; }).drvPath"
@@ -2634,6 +2638,10 @@ EOF
   done
 
   # the root: an agent kit with reach (network, a variable); bubblewrap from the test's nixpkgs
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip nest: runs (bubblewrap's, which is Linux's; the pot section's Seatbelt runs cover wrapped commands on macOS)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip nest: runs (bubblewrap can't create an unprivileged user namespace here)"
@@ -3322,8 +3330,12 @@ done
 STUB
   (cd "$r" && quiet nix flake lock)
   ran "pi: a root with the pi kit builds" nix build -o "$work/pir" "path:$r#packages.$sys.pot"
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip pi: runs (bubblewrap's, which is Linux's)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
-  if [ "$(uname)" = Darwin ] || ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
+  if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip pi: runs (bubblewrap's, which need an unprivileged user namespace)"
     return 0
   fi
