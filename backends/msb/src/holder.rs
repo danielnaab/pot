@@ -1909,6 +1909,112 @@ mod tests {
         drop(held);
     }
 
+    /// A holder this test started and may end itself, signalled only through PID 1's pidfd (its pid may be reaped and
+    /// taken again by then): on drop SIGKILL through it, bubblewrap's host process continued (a test may stop it) and
+    /// reaped.
+    #[cfg(target_os = "linux")]
+    struct Exiting {
+        h: Holder,
+        fd: OwnedFd,
+        outer: Child,
+    }
+    #[cfg(target_os = "linux")]
+    impl Exiting {
+        fn start() -> Option<Self> {
+            let Some(bw) = bwrap() else {
+                eprintln!("skipped: no bwrap that can make namespaces (POT_TEST_BWRAP, or on PATH)");
+                return None;
+            };
+            let argv = confine(bw).holder_argv(
+                "pot-7446-0000abcd",
+                &["/nix/store".into()],
+                &on_path("sleep"),
+                120,
+            );
+            let (h, outer) = start(&argv, Nest::Vm).unwrap();
+            let fd = pidfd_open(
+                rustix::process::Pid::from_raw(h.pid1).unwrap(),
+                PidfdFlags::empty(),
+            )
+            .unwrap();
+            Some(Self { h, fd, outer })
+        }
+        /// SIG to bubblewrap's host process, a child of this test's not yet reaped (so its pid is still its own).
+        fn outer(&self, sig: rustix::process::Signal) -> rustix::io::Result<()> {
+            let pid = rustix::process::Pid::from_raw(i32::try_from(self.outer.id()).unwrap()).unwrap();
+            rustix::process::kill_process(pid, sig)
+        }
+    }
+    #[cfg(target_os = "linux")]
+    impl Drop for Exiting {
+        fn drop(&mut self) {
+            let _ = pidfd_send_signal(&self.fd, rustix::process::Signal::KILL);
+            if let Ok(None) = self.outer.try_wait() {
+                let _ = self.outer(rustix::process::Signal::CONT);
+            }
+            let _ = self.outer.kill();
+            let _ = self.outer.wait();
+        }
+    }
+
+    /// `after` caught a holder exiting (`after_recovers_when_the_holder_died` in tests/vm.rs failed once so): PID 1
+    /// killed, its exit not yet reaped by bubblewrap's host process (stopped here, so PID 1 stays a zombie), its sleep
+    /// gone. Its pid, namespace and start time still match, so [`there`] holds, and it can't be joined; but its pidfd
+    /// reports the exit, so it is confirmed gone, never kept as one that could not be joined.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_holder_caught_exiting_is_gone() {
+        let Some(x) = Exiting::start() else { return };
+        x.outer(rustix::process::Signal::STOP).unwrap();
+        pidfd_send_signal(&x.fd, rustix::process::Signal::KILL).unwrap();
+        let t = Instant::now();
+        while !exited_fd(&x.fd).unwrap() {
+            assert!(t.elapsed() < Duration::from_secs(10), "PID 1 did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let caught = (
+            there(&x.h, &x.fd, "/proc"),
+            join(&x.h).is_err(),
+            attach(&x.h).map(|j| j.is_some()),
+        );
+        drop(x);
+        assert_eq!((caught.0, caught.1), (Ok(true), true), "not caught exiting");
+        assert_eq!(
+            caught.2,
+            Ok(false),
+            "a holder that has exited was not taken as gone"
+        );
+    }
+
+    /// A holder that can't be joined (here a record whose sleep's user namespace is not the one there) while its PID 1
+    /// runs is kept (`Err`), never taken as gone; once PID 1 exits while `attach` waits for it, it is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_holder_that_cant_be_joined_is_gone_only_once_it_exits() {
+        let Some(x) = Exiting::start() else { return };
+        let odd = Holder { user2: 1, ..x.h };
+        let kept = attach(&odd).map(|j| j.is_some());
+        let ran = !exited_fd(&x.fd).unwrap();
+        // PID 1 ends a moment into the wait
+        let fd = x.fd.try_clone().unwrap();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            pidfd_send_signal(&fd, rustix::process::Signal::KILL)
+        });
+        let ended = attach(&odd).map(|j| j.is_some());
+        let killed = killer.join().unwrap();
+        drop(x);
+        assert!(ran, "PID 1 ended before it was killed");
+        let e = kept.unwrap_err();
+        assert!(e.contains("is not the run's"), "{e}");
+        assert_eq!(killed, Ok(()));
+        assert_eq!(
+            ended,
+            Ok(false),
+            "a holder whose PID 1 exited was not taken as gone"
+        );
+    }
+
     /// msb network review 4, finding 1: a live process of the caller's at a v0.12.0 record's pid, in its namespace, but
     /// not the run's holder, is never signalled, whatever the record's time says; nor is it taken as gone.
     #[cfg(target_os = "linux")]
