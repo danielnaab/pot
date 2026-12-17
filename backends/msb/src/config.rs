@@ -319,10 +319,10 @@ fn what(key: &str) -> &'static str {
 }
 
 fn not_from_path(name: &str) -> &'static str {
-    if name == "bwrap" {
-        BWRAP_NOT_FROM_PATH
-    } else {
-        NOT_FROM_PATH
+    match name {
+        "bwrap" => BWRAP_NOT_FROM_PATH,
+        "sandboxExec" => "(pot-msb never runs a sandbox-exec it finds on PATH)",
+        _ => NOT_FROM_PATH,
     }
 }
 

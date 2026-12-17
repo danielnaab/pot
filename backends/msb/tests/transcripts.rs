@@ -225,10 +225,43 @@ fn refusal_dirs() {
     );
 }
 
+/// macOS's run folders (`macos.in/`): the clone policy with macOS's guarantees (no closure-store), then a darwin
+/// package with no Linux build, the nix binding, closure-store proved.
+fn macos_dirs() {
+    let d = docs().join("macos.in");
+    let launch = docs().join("refusals.in/launch.json");
+    let mac = |mut p: Value| {
+        p["backend"]["proved"] = json!(
+            PROVED
+                .iter()
+                .filter(|g| **g != "closure-store")
+                .collect::<Vec<_>>()
+        );
+        p
+    };
+    run_dir(&d.join("clone"), mac(msb_clone_policy()), &launch, true);
+    let mut pkg = mac(msb_clone_policy());
+    pkg["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "kind": "package",
+        "value": "/nix/store/k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0-kit-tool", "class": "see", "effective": true,
+        "sources": [{ "kit": "repo:/tmp/pot-test/nc", "file": "kit.json", "as": "see" }] }));
+    run_dir(&d.join("darwin-package"), pkg, &launch, true);
+    run_dir(
+        &d.join("nix"),
+        mac(with_bindings(msb_clone_policy(), &["nix"])),
+        &launch,
+        true,
+    );
+    run_dir(&d.join("closure-store"), msb_clone_policy(), &launch, true);
+}
+
 #[test]
 fn transcripts() {
     prepare_dirs();
     refusal_dirs();
+    macos_dirs();
     let cases = trycmd::TestCases::new();
     // the caller's msb state never reaches msb: probe runs it with a private MSB_HOME and HOME (probe.in's stand-in
     // checks), and nothing else of the caller's environment
@@ -237,13 +270,18 @@ fn transcripts() {
     cases.register_bin("pot-msb", Path::new(env!("CARGO_BIN_EXE_pot-msb")));
     // a run directory's absolute path shows as [CWD]/NAME (each page runs in its .in folder)
     cases.case(docs().join("*.md"));
-    // off Linux, probe refuses before any of probe.md's checks (`probe_refuses_off_linux`)
+    // each OS's pages: probe, prepare and refusals are Linux's (their configs are Linux's, which macOS refuses);
+    // macos.md is macOS's (its config is macOS's, which Linux refuses)
     #[cfg(not(target_os = "linux"))]
-    cases.skip(docs().join("probe.md"));
+    for page in ["probe.md", "prepare.md", "refusals.md"] {
+        cases.skip(docs().join(page));
+    }
+    #[cfg(not(target_os = "macos"))]
+    cases.skip(docs().join("macos.md"));
 }
 
-/// This release's backend is Linux's: built for another OS, probe proves nothing, whatever the config says.
-#[cfg(not(target_os = "linux"))]
+/// Built for neither Linux nor macOS, probe proves nothing, whatever the config says.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn probe_refuses_off_linux() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_pot-msb"))
