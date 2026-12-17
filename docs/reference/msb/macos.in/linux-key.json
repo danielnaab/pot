@@ -1,0 +1,4 @@
+{
+ "msb": "./bin/msb",
+ "bwrap": "/usr/bin/true"
+}

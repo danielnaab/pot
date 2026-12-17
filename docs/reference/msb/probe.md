@@ -12,8 +12,7 @@ their order.
 These transcripts run in `probe.in/`. `fake-msb` stands in for msb 0.8.5 and answers only `--version`; `fake-bwrap`
 is never reached. KVM is always a regular file or a missing path here, so every transcript ends at or before the
 KVM check: a host whose `/dev/kvm` opens, with the pinned msb and bubblewrap, is tested by `tests/vm.rs` and
-`tests/run.sh msb` instead. They run on Linux only: built for another OS, probe answers every config with
-`the msb backend runs on Linux only in this release` (`tests/transcripts.rs` checks that there).
+`tests/run.sh msb` instead. They run on Linux only: macOS's probe is [macos.md](macos.md)'s.
 
 msb is always the config's, an absolute path to a file: pot's root names the pinned build (`nix/msb.nix`). The
 backend never runs an msb it finds on `PATH`, where a repository's `bin`, or a run, could put a program of its own:
@@ -68,7 +67,7 @@ $ pot-msb --config unknown-key.json probe .
 
 Past its last check (never reached here: KVM is not usable), probe lists `private-proxy` too when the config's
 network programs are there: `python` and `proxy` files, `socat` a real file (no link) under a path of `netClosure`,
-and `setpriv` a file (`net_gaps`, which `prepare` shares).
+and `setpriv` a file (`net_gaps_on`, which `prepare` shares).
 
 The limits (`cpus`, `memory`, `disk`, `maxDuration`, `bundleMax`) are read by `prepare`, not here
 ([prepare](prepare.md)).
@@ -79,7 +78,7 @@ so a line with one is cut there).
 ## Sources
 
 - [backends/msb/src/probe.rs](../../../backends/msb/src/probe.rs): `probe`, `version_gap`, `kvm_gap`, `clone_tools`,
-  `GUARANTEES`, `KNOWN`, `net_gaps`, `guarantees`
+  `GUARANTEES`, `KNOWN`, `net_gaps_on`, `guarantees`
 - [backends/msb/src/config.rs](../../../backends/msb/src/config.rs): `read` (unknown keys, `./NAME`), `program`,
   `NOT_FROM_PATH`
 - [backends/msb/tests/transcripts.rs](../../../backends/msb/tests/transcripts.rs): the runner, and the caller's

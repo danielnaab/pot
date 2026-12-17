@@ -6,11 +6,11 @@ status: draft
 pot's fourth backend, beside bubblewrap, Seatbelt and the [container backend](container.md): it carries out a run's
 [policy.json/1](../../contracts/policy-1.md) in a microVM of its own, booted by a pinned
 [microsandbox](https://github.com/superradcompany/microsandbox) (`msb` 0.8.5, its guest kernel Linux 6.12.118) under
-KVM. The run's command runs under a kernel that is not the host's, so this backend proves `separate-kernel`, which no
+KVM, or on Apple-silicon macOS under Hypervisor.framework ([macOS](#macos), unreleased). The run's command runs under a kernel that is not the host's, so this backend proves `separate-kernel`, which no
 other backend does. It is a binary of its own behind the policy-1 contract (`backends/msb/`, the flake's
 `packages.pot-msb`), sharing the strict policy reader with the container backend (`backends/common/`, `pot-backend`).
 
-It runs dispatch clones only, on x86_64 Linux. The clone goes into the VM over `msb exec`'s stdin (a tar) and its
+It runs dispatch clones only, on x86_64 Linux and (unreleased) Apple-silicon macOS. The clone goes into the VM over `msb exec`'s stdin (a tar) and its
 commits come back over its stdout (git bundles), which the host validates and stages as it stages a bubblewrap
 clone's; the VM sees no host folder but the store paths it is given. Since its second slice (0.13.0; 0.12.0 was
 offline, with no bindings) the run's network goes through pot's proxy on the host, and the `status.relay`,
@@ -52,8 +52,9 @@ manifest. Checked when the root evaluates ([Home-manager options](pot.md#home-ma
   sha256 in the release's `checksums.sha256`; the macOS one as shipped, its ad-hoc signature, hypervisor entitlement
   and signing identifier checked when it builds. Elsewhere, `pot.lib.mkRoot: msb: the msb backend's msb is pinned for
   x86_64-linux and aarch64-darwin only in this release (this root is aarch64-linux's)`. A pot-msb built for another
-  OS proves nothing: `the msb backend runs on Linux only in this release` (on macOS too, until pot-msb reads the
-  macOS config below: today it refuses that config's keys).
+  OS proves nothing: `the msb backend runs on Linux and Apple-silicon macOS only in this release`; each OS's
+  pot-msb refuses a config built for the other (`the backend's --config C has a Linux key (bwrap): this pot-msb is
+  macOS's, and a config built for one OS fails closed on the other`).
 - On macOS the guest is aarch64-linux, and every program it runs is the root's nixpkgs' aarch64-linux build
   (`pkgs.pkgsLinux`), from the binary cache: no Linux builder is needed. What pot makes for the guest is built on
   the Mac: the image, the closure lists and the guest store, one folder of exactly those closures (cloned, not
@@ -125,7 +126,7 @@ more (not 0)`); pot-msb checks them again at `prepare` ([transcript](msb/prepare
 Never cached, and it boots no VM (about 2 s on every run). The checks run in this order, each with its own message
 ([transcript](msb/probe.md)):
 
-1. Linux, else `the msb backend runs on Linux only in this release`.
+1. Linux, else `the msb backend runs on Linux only in this release` (macOS's checks: [Probe on macOS](#probe-on-macos)).
 2. `msb` and `bwrap` named, absolute paths to files: `the backend's --config names no msb program: give its absolute
    path (pot-msb never runs an msb it finds on PATH)` (for bubblewrap, `… a bubblewrap it finds on PATH`).
    The VM's limits, read as `prepare` reads them: `the backend's --config has memory = "4Q": not a size …`.
@@ -140,7 +141,7 @@ Never cached, and it boots no VM (about 2 s on every run). The checks run in thi
 
 It then lists `separate-kernel`, `own-netns`, `own-pidns`, `no-tiocsti`, `local-listen`, `same-path-clone` and
 `closure-store`, and `private-proxy` too when the network's programs are there: `python` and `proxy` files, `socat` a
-real file (no link) under a path of `netClosure`, and `setpriv` a file (`net_gaps`, which `prepare` shares: a policy
+real file (no link) under a path of `netClosure`, and `setpriv` a file (`net_gaps_on`, which `prepare` shares: a policy
 that proves `private-proxy` without them is refused). It never lists `in-place` (dispatch clones only),
 `protected-as-mounts` (the pins are the guest's mounts, not the host's), `root-files`, `resource-limits` or `nest`. `separate-kernel`
 rests here on KVM being usable and the pinned msb running in its confinement; **every run proves it again**: before
@@ -449,8 +450,8 @@ Limits: a helper's descendant that calls `setsid` itself leaves the session and 
 ssh, git, socat and workmux's client do not; a tmux server that workmux starts because none runs would). A descendant
 that changes its user is not the caller's, and is not listed. The teardown from a record can't tell a session whose
 id was taken again by a process that has itself exited, leaving members that all started later: that needs the run's
-whole session to have emptied, its id reused for a new session, and that session's leader gone. This page's other
-sections are Linux's until the backend runs on macOS.
+whole session to have emptied, its id reused for a new session, and that session's leader gone. Where macOS differs
+from the rest of this page: [macOS](#macos).
 
 **The guest's relays** run as guest root, started by `RELAYS` after the pins: one `setsid -f socat` per route
 (`TCP-LISTEN:3128,bind=127.0.0.1,fork` or `UNIX-LISTEN:/run/pot/NAME.sock,fork,mode=600` owned by the run's user,
@@ -735,9 +736,124 @@ msb`), an unknown guarantee, kind or field, a reserved or unknown capability, an
   folder's (X, not Y)`), more than one workspace's clone, and launch.json without the clone's base (`launch.json names
   no clone base (clone.base)`) or with an odd scion.
 
-macOS is refused before any of this: mkRoot does not evaluate, and a pot-msb built there proves nothing
-([Opting in](#opting-in)). It stops the run, as bwrap does and not as a gap, on a pin `pins.py clone` refuses (a link,
+On macOS, also: a package with no Linux build, the nix binding, `closure-store`, a fixed file outside the guest store
+and a short folder too long for msb's sockets ([Refusals on macOS](#refusals-on-macos)). It stops the run, as bwrap does and not as a gap, on a pin `pins.py clone` refuses (a link,
 a hard link), with its message. `prepare` can run again, until `run` has made the VM.
+
+## macOS
+
+On Apple-silicon macOS (aarch64-darwin; unreleased) the backend runs the same verbs, the same clone round trip, the
+same guest scripts and, over vsock, the same proxy, `status.relay` and `git.fetch` as on Linux, with these
+differences. The macOS slice's design and review are in pot's development records; the transcripts are
+[msb/macos.md](msb/macos.md); `backends/msb/tests/vm/macos.rs` boots real VMs on a Mac (`POT_TEST_MSB`; GitHub's
+macOS runners can't run nested VMs, so only on a Mac).
+
+**Opting in.** As on Linux, mkRoot's `msb = { }` and a clone context; the root builds the darwin config
+([Inputs](#inputs)): host programs (darwin) and guest programs (the root's nixpkgs' aarch64-linux builds, from the
+binary cache) named apart, the guest store, `guestPackages`, `sandboxExec`, `shortDir` and `msbSigningId`.
+
+### Probe on macOS
+
+In order, each with its own message ([transcript](msb/macos.md#probe)): Apple silicon; `msb` and `sandboxExec`
+named, absolute files (`… a sandbox-exec it finds on PATH`), the limits read; `msb --version` reports `msbVersion`,
+with an empty environment but `HOME` and `MSB_HOME`; msb's code signature (`/usr/bin/codesign -dv --entitlements -`):
+its identifier is `msbSigningId` (`msb's signing identifier is X, not the pinned Y`) and it carries
+`com.apple.security.hypervisor` (a re-signed copy loses it); `sysctl kern.hv_support` is 1 (`this Mac has no
+Hypervisor.framework support …`); `msb --version` again under the backend's Seatbelt profile; the clone's tools
+(`python, pins, msblook, git, tar, mount, guestGit, guestTar, guestClosure and guestStore`: the guest's found in
+the guest store); the short folder within macOS's socket limits, and when it is there, the caller's alone. It lists
+`separate-kernel`, `own-netns`, `own-pidns`, `no-tiocsti`, `local-listen` and `same-path-clone`, and
+`private-proxy` with the network's programs (python and the proxy on the host; socat a real file in the guest store
+under `netClosure`; no setpriv). **Not `closure-store`**: the guest's `/nix/store` is one read-only share of the
+root's guest store, the union of its guest closures, the same for every run, not the run's own closure (the container
+backend withholds it for the same shape). `separate-kernel` rests on Hypervisor.framework: every run still compares
+the guest's boot id with the host's, here `kern.bootsessionuuid`, which a Linux guest's can't match, so the check is
+kept uniform but proves nothing on macOS; the guest's kernel release must still be `guestKernel`.
+
+### Refusals on macOS
+
+Beside [Linux's](#refusals), in the gaps' words ([transcripts](msb/macos.md#refusals)):
+
+- `a package built for macOS (PATH, from SOURCE): the msb backend on macOS runs the root's standard set only, as its
+  Linux builds`: a `package` item is carried out only when its darwin path is one of the root's standard set
+  (`guestPackages`), as that package's Linux build, on `PATH` and in `POT_TOOLS`. A root's `tools`, kits' packages,
+  the workspace's tools bundle and `--package` have no Linux build here and are refused (composition for the guest's
+  system is the next slice). SOURCE names the item's sources: `the root's tools`, `kit K`, `--package`.
+- `a nix binding (the msb backend on macOS has no nix relay)`: a relay would need Linux builds. pot's core only
+  notes it on macOS; this refusal is the barrier.
+- `the closure-store guarantee` (above).
+- `the fixed file ~/F (its source S is not in the guest's store: on macOS the guest shares the root's guest store
+  only)`.
+- `the msb backend's short folder (SHORTDIR/00000000) is too long for macOS's socket paths (N bytes; 51 at most): set
+  programs.pot.stateDir shorter` (likewise a route's socket path over 103 bytes): a refusal of its own, not a gap.
+
+The run's pot is not placed in the VM (pot's Linux build needs a Linux builder): `prepare` adds the start note `the
+msb backend on macOS puts no pot in the VM: pot explain and pot why are not available inside the run`;
+`/run/pot/policy.json`, `explain.txt` and `why.json` are still placed.
+
+### Confinement on macOS: Seatbelt
+
+Every msb process of a run runs as `/usr/bin/sandbox-exec -f RUNDIR/msb/msb.sb -D MSB_PKG=… -D MSB_HOME=… -D
+IMAGE=… -D STORE=… -D VSOCK=… -D VSOCK_LINK=… -D MSB_ID=… -D TTY=… MSB ARGS`, with an environment of `HOME` and
+`MSB_HOME` (the run's short link, below), `TMPDIR` (a folder in it) and `PATH=/nonexistent`, nothing of the
+caller's, with umask 077. `prepare` writes the profile (0600; any verb writes it again when it is not the
+backend's text), deny by default, the second probe's (`core/seatbelt.py`'s base less its shell execs, and msb's
+needs): read and exec of msb's own package; read of the image and the guest store; read and write, and its control
+sockets, under the run's `msb/home`; connect to the run's `msb/vsock` (matched on the resolved path, the short link
+looked up on the way); the names in each folder above `msb/home` and the guest store (msb opens them: the home
+folder's names among them, never their contents); the caller's terminal by name for `exec -t` (else `/dev/null`);
+`process-info` and nothing else toward msb's own signing identifier (`stop` and `rm` inspect the machine another
+`sandbox-exec` started). Denied: IP networking (a VM made without `--no-net` still can't reach an address or resolve
+a name: `tests/vm/macos.rs`), every other read of the caller's files, every Mach service but the few libc needs (no
+LaunchServices, AppleEvents, keychain, DNS or pasteboard), exec of anything else, signals outside the sandbox (pot-msb
+never runs `msb stop -f`, so no signal rule), other processes' arguments and environment (`kern.procargs2`), and
+`/etc/microsandbox` (msb's admin config). Each msb call has a deadline (an outbound socket denial makes `create`
+hang). **Limit:** the `MSB_ID` scope lets a guest that escapes into msb's VMM inspect other runs' msb processes,
+whose environment is only what pot-msb gives them.
+
+msb's `machine` daemonizes into a session of its own under launchd, out of every group pot-msb makes. It is found
+by its command line every time ([The helpers' supervisor (macOS)](#the-helpers-supervisor-macos)), never by a record:
+after `create` (`msb create returned, but no machine of the VM runs` is a refusal), and when `run`, `after` or
+`cleanup` waits for it to go after a stop msb confirmed: SIGKILL after 30 s, only while it is still that machine.
+msb's own stale pid records never make pot-msb signal anything (msb 0.8.5 checks a recorded pid with `kill(pid, 0)`
+in the host's pid space: after a reboot, a stale record can make msb take a crashed VM for running, and `after` then
+finds it `unreachable`, its disk kept).
+
+### Short paths
+
+macOS refuses Unix socket paths of 104 bytes or more, and msb puts a fixed 52-byte path under `MSB_HOME`, so
+`MSB_HOME` may be 51 bytes at most. The run's state stays in `RUNDIR/msb/`; the root's short folder, `shortDir`
+(`STATEDIR/m`, its `~` the caller's HOME), holds two links per run, made with `symlink()`, which never replaces what
+is there (a link of another run's is a refusal): `ID` → `RUNDIR/msb/home` (msb's `MSB_HOME`) and, with any route,
+`IDv` → `RUNDIR/msb/vsock` (the routes are `--vsock SHORTDIR/IDv/NAME.sock:PORT`; the helpers bind relative to
+`RUNDIR/msb/vsock`), ID the VM name's 8 random hex digits. msb resolves a route's link on each connection, so the
+folder must be the caller's alone: on every verb it is made (0700) when missing and refused when it is a link, not
+the caller's, or writable by group or others (`the msb backend's short folder F is writable by others: …`).
+`cleanup` removes each link once what it names is gone (a link that names something else is never touched); a
+second `prepare` removes the first one's.
+
+### The helpers on macOS
+
+`run` starts the helpers' supervisor ([The helpers' supervisor (macOS)](#the-helpers-supervisor-macos)) for every run,
+before the VM, with no helper when the run has no route: it holds `run.lock` (so `after` and `cleanup` answer 75
+until it has exited), starts pot's proxy (its log `RUNDIR/proxy.log`, made afresh) and broker (`--worker-groups`,
+its log `RUNDIR/bindings.log`) in `RUNDIR/msb/vsock`, each with the caller's variables the container keeps, and waits
+for their sockets; a helper that does not start is a refusal, and no VM is made (`proxy.py exited (…) before it was
+ready: LAST LOG LINE`, or `… did not make its socket in 5 s`). Each msb client `run` starts (the boot's execs and
+the command's) is registered with the supervisor once it runs msb, so a killed `run` takes them with it (an `exec
+-t` never keeps the terminal raw). The supervisor's session ends where the Linux holder does (after the command and
+the user's processes in the guest, before the collect); `after` and `cleanup` end a killed supervisor's session from
+`msb/helpers-session`, and say so when it can't be told to be the run's (`after` 75, `cleanup` 1). No nix relay.
+
+### Known limits on macOS
+
+- **No `closure-store`**, **refuse-only packages** and **no guest launcher** (above); **no nix**.
+- **`maxDuration` excludes sleep:** the deadline is a monotonic clock that stops while the Mac sleeps; msb's own
+  backstop likewise.
+- **`separate-kernel` rests on Hypervisor.framework** (above).
+- **The `MSB_ID` scope** of the Seatbelt profile (above), and the names of the folders above `msb/home`.
+- A helper's descendant that calls `setsid` itself leaves the session and outlives the supervisor's teardown
+  ([The helpers' supervisor (macOS)](#the-helpers-supervisor-macos)).
 
 ## Siblings
 
@@ -780,6 +896,11 @@ can't commit in the VM until siblings come.
   guarantee for a PID namespace's end, cited), `guest.rs` (the guest's scripts),
   `capped.rs` (the caps and deadlines of the way back), `lifecycle.rs` (the VM's name, `collect.json`, when `after`
   recovers, what cleanup may remove, the helpers' teardown messages, the after event)
+- macOS: [backends/msb/src/darwin.rs](../../backends/msb/src/darwin.rs) (the Seatbelt profile, its parameters, the
+  short paths and their checks), [jail.rs](../../backends/msb/src/jail.rs) (msb under Seatbelt, the clients'
+  registration, the machine's wait), [supervise.rs](../../backends/msb/src/supervise.rs),
+  [machine.rs](../../backends/msb/src/machine.rs), [procs.rs](../../backends/msb/src/procs.rs);
+  [backends/msb/tests/vm/macos.rs](../../backends/msb/tests/vm/macos.rs) (with `POT_TEST_MSB` on a Mac)
 - [backends/msb/src/vsock.rs](../../backends/msb/src/vsock.rs): the ports, the routes, `--vsock`, the guest ends;
   [backends/msb/src/guest.rs](../../backends/msb/src/guest.rs) `RELAYS`
 - [backends/common/src/policy.rs](../../backends/common/src/policy.rs): the strict policy-1 reader, shared with the

@@ -9,6 +9,15 @@ v2.14.0's `sandbox` on).
 
 ### Added
 
+- **The msb backend runs on Apple-silicon macOS** (dispatch clones, offline or with the network, `status.relay` and
+  `git.fetch` over vsock). pot-msb reads the darwin root's config (and refuses the other OS's keys, each way); probe
+  checks msb's signature and hypervisor entitlement, Hypervisor.framework and msb under Seatbelt, and lists no
+  `closure-store` there; every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP,
+  no reads of the caller's files beyond the run's, no other process's environment); msb's sockets reach the run
+  folder through short links in `STATEDIR/m`; the helpers and the run's msb clients run under the helpers'
+  supervisor, and the VM's machine is found by its command line. Refused there: packages with no Linux build (only
+  the standard set's Linux builds run), the nix binding, `closure-store`, fixed files outside the guest store; the
+  run's pot is not placed in the VM. Linux is unchanged. [macOS](docs/reference/msb.md#macos).
 - **A root on Apple-silicon macOS offers the msb backend's inputs.** mkRoot's `msb = { }` evaluates and builds on
   aarch64-darwin (x86_64-darwin and aarch64-linux are still refused, now with `pinned for x86_64-linux and
   aarch64-darwin only`). `nix/msb.nix` pins msb 0.8.5's darwin tarball by the release's sha256, installed as shipped
@@ -17,11 +26,10 @@ v2.14.0's `sandbox` on).
   Linux builds from the binary cache (no Linux builder), and the Mac builds the image, the closure lists and the
   guest store, one folder of exactly those closures (cloned on APFS). The config names host paths (darwin) and guest
   paths (Linux) apart, maps the standard set's darwin paths to their Linux builds (`guestPackages`), and has no
-  bubblewrap, KVM or setpriv. Seatbelt stays the default backend, and msb is never one. pot-msb does not read this
-  config yet: on macOS it still says it runs on Linux only. Nothing changes on Linux (every Linux check's derivation
+  bubblewrap, KVM or setpriv. Seatbelt stays the default backend, and msb is never one. Nothing changes on Linux (every Linux check's derivation
   is the same). [msb's inputs](docs/reference/msb.md#inputs).
-- **The msb backend's helpers' supervisor and machine finder for macOS** (not used by `run` yet: on macOS the backend
-  still refuses). `pot-msb supervise` leads the host helpers' session, records it in `msb/helpers-session` and ends
+- **The msb backend's helpers' supervisor and machine finder for macOS** (`run`, `after` and `cleanup` use them
+  there). `pot-msb supervise` leads the host helpers' session, records it in `msb/helpers-session` and ends
   everything in it, also from its record once the supervisor was killed, but only while the session can be told to be
   the run's; the VM's `msb machine` is found by its executable and command line, and signalled only while it is still
   that process. No signal ever goes to pid 0, 1, a negative id or the caller's own pid, group or session. pot-msb takes

@@ -62,8 +62,21 @@ pub fn nofollow() -> i32 {
 }
 
 /// Run CMD with STDIN, its stdout into SINK, at most CAP bytes, within TIMEOUT.
-#[allow(clippy::too_many_lines)] // the sink's file, the child, its stdin, its two outputs and the deadline, in order
 pub fn run(cmd: &mut Command, stdin: Input, sink: Sink, cap: u64, timeout: Duration) -> Outcome {
+    run_watched(cmd, stdin, sink, cap, timeout, &|_| {})
+}
+
+/// [`run`], STARTED told the child's pid once it is started (macOS: an msb client registered with the helpers'
+/// supervisor).
+#[allow(clippy::too_many_lines)] // the sink's file, the child, its stdin, its two outputs and the deadline, in order
+pub fn run_watched(
+    cmd: &mut Command,
+    stdin: Input,
+    sink: Sink,
+    cap: u64,
+    timeout: Duration,
+    started: &dyn Fn(u32),
+) -> Outcome {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut file = None;
     let path = match &sink {
@@ -107,6 +120,7 @@ pub fn run(cmd: &mut Command, stdin: Input, sink: Sink, cap: u64, timeout: Durat
             return Outcome::Failed(format!("can't run {:?}: {e}", cmd.get_program()));
         }
     };
+    started(child.id());
     let feeder = bytes_in.map(|data| {
         let mut w = child.stdin.take();
         std::thread::spawn(move || {

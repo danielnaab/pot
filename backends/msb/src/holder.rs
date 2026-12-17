@@ -1013,6 +1013,7 @@ impl Helpers {
 ///
 /// Not confirmed gone, the record kept, the message saying what to do: a record that can't be read or is not a
 /// holder's, the holder still running after SIGKILL, or whether its pid is the holder can't be told.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // Linux's helpers' holder (macOS: supervise.rs)
 pub fn end_recorded(record: &Path) -> Result<(), String> {
     match read_record(record)? {
         Record::None => Ok(()),
@@ -1064,6 +1065,7 @@ pub fn read_record(path: &Path) -> Result<Record, String> {
 /// # Errors
 ///
 /// It can't be removed.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // Linux's helpers' holder (macOS: supervise.rs)
 pub fn remove_empty(path: &Path) -> Result<(), String> {
     if path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
         fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;

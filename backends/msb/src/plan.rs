@@ -33,7 +33,10 @@ pub struct Paths {
 /// probe.rs found missing of them ([`crate::probe::net_tools`]).
 #[derive(Debug, Clone, Default)]
 pub struct NetTools {
+    /// The host's python (the proxy, the broker).
     pub python: Option<String>,
+    /// The guest's python for the shims, when it is not the host's (macOS: `guestPython`).
+    pub guest_python: Option<String>,
     pub proxy: Option<String>,
     pub broker: Option<String>,
     pub shim: Option<String>,
@@ -49,7 +52,21 @@ pub struct NetTools {
     pub relay_gaps: Vec<String>,
 }
 
+/// What a macOS config adds (the macOS slice): the guest is aarch64-linux, its store one share of the root's guest
+/// closures, so a darwin store path the policy names is carried out only through its Linux build.
+#[derive(Debug, Clone, Copy)]
+pub struct Guest<'a> {
+    /// `guestPackages`: each standard package's darwin store path, mapped to its Linux build (lead decision 2).
+    pub packages: &'a BTreeMap<String, String>,
+    /// `guestStore`: the host folder shared as the guest's `/nix/store`.
+    pub store: &'a str,
+    /// The names in it (`HASH-NAME`): a fixed file's source must be one of them (review M5).
+    pub names: &'a BTreeSet<String>,
+}
+
 pub struct Inputs<'a> {
+    /// macOS's guest (None: Linux, where the host's and the guest's store paths are the same).
+    pub guest: Option<Guest<'a>>,
     pub policy: &'a Policy,
     pub launch: &'a Launch,
     pub paths: &'a Paths,
@@ -100,6 +117,10 @@ pub struct Plan {
     pub pot_bin: Option<String>,
     /// The guest's `/nix/store`: each store path shared, read-only.
     pub store: Vec<String>,
+    /// macOS: the host folder shared as the guest's whole `/nix/store` (`guestStore`, the root's guest closures), in
+    /// place of [`Plan::store`]'s paths. None on Linux, whose plan.json never has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_store: Option<String>,
     /// The scripts' PATH: the store folders of env (coreutils), mount, git and tar.
     pub tools_path: String,
     /// The fixed files in the home (each bound read-only); the clone's pins, added by `prepare` (pins.py clone).
@@ -190,7 +211,7 @@ pub const FETCH_URL_KEYS: &str = r"^(remote\..*\.pushurl|url\..*\.(insteadof|pus
 
 /// What the gaps' list says of each binding's capability, given what probe.rs found of the programs (NET) and
 /// launch.json's host tools.
-fn binding_gaps(cap: &str, p: &Policy, l: &Launch, net: &NetTools) -> Vec<String> {
+fn binding_gaps(cap: &str, p: &Policy, l: &Launch, net: &NetTools, mac: bool) -> Vec<String> {
     let programs = |what: &str, g: &[String]| {
         format!("a {cap} binding (the config's {what} programs: {})", g.join(", "))
     };
@@ -206,6 +227,7 @@ fn binding_gaps(cap: &str, p: &Policy, l: &Launch, net: &NetTools) -> Vec<String
                 out.push("git.fetch's broker needs ssh on the host's PATH".into());
             }
         }
+        "nix" if mac => out.push("a nix binding (the msb backend on macOS has no nix relay)".into()),
         "nix" => {
             if !net.relay_gaps.is_empty() {
                 out.push(programs("relay", &net.relay_gaps));
@@ -221,6 +243,34 @@ fn binding_gaps(cap: &str, p: &Policy, l: &Launch, net: &NetTools) -> Vec<String
         other => out.push(format!("a {other} binding")),
     }
     out
+}
+
+/// Where an item came from, for a message: its sources (Info; read here only to name them), `the root's standard`,
+/// `kit K`, `--package`, `the context`.
+fn sources_of(it: &pot_backend::policy::Item) -> String {
+    let named: Vec<String> = it
+        .sources
+        .iter()
+        .map(|s| {
+            let get = |k: &str| s.get(k).and_then(|v| v.as_str());
+            if let Some(r) = get("root") {
+                format!("the root's {r}")
+            } else if let Some(k) = get("kit") {
+                format!("kit {k}")
+            } else if let Some(f) = get("flag") {
+                f.to_string()
+            } else if s.get("context").is_some() {
+                "the context".into()
+            } else {
+                "an unnamed source".into()
+            }
+        })
+        .collect();
+    if named.is_empty() {
+        "no source".into()
+    } else {
+        named.join(", ")
+    }
 }
 
 /// The path is absolute and plain: no `.` or `..` part, no empty part, no trailing slash.
@@ -248,9 +298,13 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
         gaps.push(format!("a clone with access {} (a clone is written)", p.access));
     }
     // private-proxy only where the config's proxy programs are there (probe lists it then)
-    for g in p.backend.proved.iter().filter(|g| {
-        !crate::probe::KNOWN.contains(&g.as_str()) || (*g == "private-proxy" && !i.net.net_gaps.is_empty())
-    }) {
+    let known = crate::probe::known(i.guest.is_some());
+    for g in p
+        .backend
+        .proved
+        .iter()
+        .filter(|g| !known.contains(&g.as_str()) || (*g == "private-proxy" && !i.net.net_gaps.is_empty()))
+    {
         gaps.push(format!("the {g} guarantee"));
     }
     let net: Vec<&str> = p
@@ -266,8 +320,9 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
         ));
     }
     let caps: BTreeSet<&str> = p.bindings.iter().map(|b| b.capability.as_str()).collect();
+    let mac = i.guest.is_some();
     for c in &caps {
-        gaps.extend(binding_gaps(c, p, l, i.net));
+        gaps.extend(binding_gaps(c, p, l, i.net, mac));
     }
     let state: Vec<&str> = p
         .effective("state")
@@ -297,6 +352,19 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     let mut pins = vec![];
     for f in p.effective("file") {
         let fixed_home = f.mode.as_deref() == Some("fixed") && f.value.starts_with("~/");
+        if let (true, Some(g)) = (fixed_home, i.guest) {
+            // macOS: the guest sees the guest store only, so a source elsewhere (a darwin build) is not there
+            let source = f.source.as_deref().unwrap_or_default();
+            let named = store_top(source).and_then(|t| t.strip_prefix("/nix/store/"));
+            if !named.is_some_and(|n| g.names.contains(n)) {
+                gaps.push(format!(
+                    "the fixed file {} (its source {source} is not in the guest's store: on macOS the guest shares \
+                     the root's guest store only)",
+                    f.value
+                ));
+                continue;
+            }
+        }
         if fixed_home {
             let source = f.source.clone().unwrap_or_default();
             pins.push(Pin::File {
@@ -388,6 +456,18 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             key: scion_key(&s.path),
         });
     }
+    if let Some(g) = i.guest {
+        for pk in p.effective("package") {
+            if !g.packages.contains_key(&pk.value) {
+                gaps.push(format!(
+                    "a package built for macOS ({}, from {}): the msb backend on macOS runs the root's standard set \
+                     only, as its Linux builds",
+                    pk.value,
+                    sources_of(pk)
+                ));
+            }
+        }
+    }
     if !gaps.is_empty() {
         return Err(gaps);
     }
@@ -435,6 +515,10 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             store.insert(t.to_string());
         }
     }
+    // macOS: the guest's store is the guest store, whole (the root's guest closures); no paths of the run's own
+    if i.guest.is_some() {
+        store.clear();
+    }
     let dir = |f: &str| f.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_string());
     let mut tools: Vec<String> = vec![];
     for t in [&i.paths.env, &i.paths.mount, &i.paths.git, &i.paths.tar] {
@@ -452,7 +536,11 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             l.uid.to_string(),
             l.gid.to_string(),
             i.net.socat.clone().unwrap_or_default(),
-            i.net.python.clone().unwrap_or_default(),
+            i.net
+                .guest_python
+                .clone()
+                .or_else(|| i.net.python.clone())
+                .unwrap_or_default(),
             i.net.shim.clone().unwrap_or_default(),
         ];
         v.extend(crate::vsock::guest_ends(&routes));
@@ -478,8 +566,14 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
         pass,
         defaults,
         hidden,
-        pot_bin: l.pot_bin.as_ref().map(|b| b.trim_end_matches('/').to_string()),
+        // macOS: no guest launcher (pot's Linux build needs a Linux builder): prepare says so in a start note
+        pot_bin: l
+            .pot_bin
+            .as_ref()
+            .filter(|_| i.guest.is_none())
+            .map(|b| b.trim_end_matches('/').to_string()),
         store: store.into_iter().collect(),
+        guest_store: i.guest.map(|g| g.store.to_string()),
         tools_path,
         pins,
         limits: PlanLimits {
@@ -519,7 +613,7 @@ fn helpers(i: &Inputs, net: bool, allow: &[&str]) -> Helpers {
         )
     });
     let broker = (has("status.relay") || has("git.fetch")).then(|| {
-        h::broker_argv(
+        let mut b = h::broker_argv(
             &python,
             t.broker.as_deref().unwrap_or_default(),
             p,
@@ -529,7 +623,12 @@ fn helpers(i: &Inputs, net: bool, allow: &[&str]) -> Helpers {
                 max_fetches: Some(8),
                 max_status: Some(4),
             },
-        )
+        );
+        // macOS: each worker's group in the broker's session, which the helpers' supervisor ends whole
+        if i.guest.is_some() {
+            b.push("--worker-groups".into());
+        }
+        b
     });
     let nix = has("nix");
     Helpers {
@@ -569,14 +668,19 @@ fn helpers(i: &Inputs, net: bool, allow: &[&str]) -> Helpers {
 /// nix's variables, then the names passed from the host (TERM and COLORTERM, and the env items), each with pot's
 /// value as its default; the proxy's variables, which beat `env.set` and an item of the same name; a sibling's or a
 /// hook's variables last.
-#[allow(clippy::type_complexity)] // the set values, the names passed, their defaults
+#[allow(clippy::type_complexity, clippy::too_many_lines)] // the set values, the names passed, their defaults
 fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<String, String>) {
     let (p, l) = (i.policy, i.launch);
     let home = l.home.trim_end_matches('/');
     let mut path: Vec<String> = vec![];
     let mut tools = None;
     for pk in p.effective("package") {
-        let b = format!("{}/bin", pk.value);
+        // macOS: the Linux build of the darwin path (the plan refused any other)
+        let value = i
+            .guest
+            .and_then(|g| g.packages.get(&pk.value))
+            .unwrap_or(&pk.value);
+        let b = format!("{value}/bin");
         if pk.tools == Some(true) {
             tools = Some(b.clone());
         }
@@ -584,7 +688,7 @@ fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<Stri
             path.push(b);
         }
     }
-    if let Some(pb) = &l.pot_bin {
+    if let Some(pb) = l.pot_bin.as_ref().filter(|_| i.guest.is_none()) {
         path.push(pb.trim_end_matches('/').to_string());
     }
     let has = |c: &str| p.bindings.iter().any(|b| b.capability == c);
@@ -795,13 +899,14 @@ mod tests {
         try_plan_with(
             v,
             l,
-            &crate::probe::net_tools(&crate::config::Config::default(), false),
+            &crate::probe::net_tools_on(&crate::config::Config::default(), false, false),
         )
     }
 
     fn try_plan_with(v: &serde_json::Value, l: &Launch, net: &NetTools) -> Result<Plan, Vec<String>> {
         let p = policy::parse(&v.to_string()).unwrap();
         plan(&Inputs {
+            guest: None,
             policy: &p,
             launch: l,
             paths: &paths(),
@@ -869,6 +974,157 @@ mod tests {
             );
         }
         v
+    }
+
+    /// The fixture's package items' store paths and sources.
+    fn packages(v: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "package")
+            .map(|i| (i["value"].as_str().unwrap().to_string(), i["sources"].clone()))
+            .collect()
+    }
+
+    fn mac_plan(
+        v: &serde_json::Value,
+        l: &Launch,
+        net: &NetTools,
+        twins: &BTreeMap<String, String>,
+        names: &BTreeSet<String>,
+    ) -> Result<Plan, Vec<String>> {
+        let p = policy::parse(&v.to_string()).unwrap();
+        plan(&Inputs {
+            guest: Some(Guest {
+                packages: twins,
+                store: "/g/store",
+                names,
+            }),
+            policy: &p,
+            launch: l,
+            paths: &paths(),
+            base_closure: &["/nix/store/c-coreutils".into()],
+            guest_closure: &["/nix/store/g-git".into()],
+            rundir: "/r",
+            limits: crate::config::Config::default().limits().unwrap(),
+            net,
+        })
+    }
+
+    /// The macOS slice, lead decisions 2, 3 and 9 and review M5: each package only as its Linux build, named on PATH;
+    /// any other a gap naming it and its source; no guest launcher; the guest store whole; a fixed file's source in
+    /// it; closure-store and nix refused; the shims' python the guest's.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // every macOS gap, then the plan
+    fn the_macos_gaps() {
+        let mut v = offline(fixture());
+        v["backend"]["proved"] = serde_json::json!(crate::probe::MACOS_GUARANTEES);
+        let all = packages(&v);
+        let twin = |d: &str| d.replace("/nix/store/", "/nix/store/linux-");
+        let twins: BTreeMap<String, String> = all.iter().map(|(d, _)| (d.clone(), twin(d))).collect();
+        let names: BTreeSet<String> = ["s-cfg".to_string()].into();
+        let mut net = tools();
+        net.guest_python = Some("/nix/store/z-linux-python/bin/python3".into());
+        let p = mac_plan(&v, &launch(), &net, &twins, &names).unwrap();
+        assert_eq!(p.pot_bin, None);
+        assert!(p.store.is_empty());
+        assert_eq!(p.guest_store.as_deref(), Some("/g/store"));
+        let set: BTreeMap<_, _> = p.set.iter().cloned().collect();
+        let path: Vec<&str> = set["PATH"].split(':').collect();
+        let want: Vec<String> = all.iter().map(|(d, _)| format!("{}/bin", twin(d))).collect();
+        assert_eq!(path, want.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(!set["PATH"].contains("p-pot") && set["POT_TOOLS"].contains("/nix/store/linux-"));
+        // a package with no Linux build: its path and its source
+        let mut short = twins.clone();
+        let (gone, _) = all.last().unwrap().clone();
+        short.remove(&gone);
+        let e = mac_plan(&v, &launch(), &net, &short, &names).unwrap_err();
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(
+            e[0].starts_with(&format!("a package built for macOS ({gone}, from ")),
+            "{e:?}"
+        );
+        assert!(
+            e[0].ends_with(
+                "): the msb backend on macOS runs the root's standard set only, as its Linux builds"
+            ),
+            "{e:?}"
+        );
+        let mut k = v.clone();
+        k["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "kind": "package",
+            "value": "/nix/store/k-kit-tool", "class": "see", "effective": true,
+            "sources": [{ "kit": "repo:x", "file": "kit.json", "as": "see" }, { "flag": "--package" }] }));
+        assert_eq!(
+            mac_plan(&k, &launch(), &net, &twins, &names).unwrap_err(),
+            [
+                "a package built for macOS (/nix/store/k-kit-tool, from kit repo:x, --package): the msb backend on \
+              macOS runs the root's standard set only, as its Linux builds"
+            ]
+        );
+        // closure-store is not proved on macOS; nix is refused
+        let mut cs = v.clone();
+        cs["backend"]["proved"]
+            .as_array_mut()
+            .unwrap()
+            .push("closure-store".into());
+        assert_eq!(
+            mac_plan(&cs, &launch(), &net, &twins, &names).unwrap_err(),
+            ["the closure-store guarantee"]
+        );
+        let mut l = launch();
+        l.host_tools.nix = Some("/nix/store/x-nix/bin/nix".into());
+        let mut nix = with_bindings(v.clone(), &["nix"]);
+        nix["backend"]["proved"] = serde_json::json!(crate::probe::MACOS_GUARANTEES);
+        assert_eq!(
+            mac_plan(&nix, &l, &net, &twins, &names).unwrap_err(),
+            ["a nix binding (the msb backend on macOS has no nix relay)"]
+        );
+        // a fixed file in the home: its source in the guest store, else a gap
+        let file = |src: &str| {
+            serde_json::json!({ "kind": "file", "value": "~/.cfg", "class": "see", "effective": true,
+                "sources": [{ "root": "default" }], "source": src, "mode": "fixed" })
+        };
+        let mut f = v.clone();
+        f["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(file("/nix/store/s-cfg/c.json"));
+        let fp = mac_plan(&f, &launch(), &net, &twins, &names).unwrap();
+        assert!(
+            fp.pins
+                .iter()
+                .any(|p| matches!(p, Pin::File { source, .. } if source == "/nix/store/s-cfg/c.json"))
+        );
+        let mut f = v.clone();
+        f["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(file("/nix/store/d-darwin-cfg/c.json"));
+        assert_eq!(
+            mac_plan(&f, &launch(), &net, &twins, &names).unwrap_err(),
+            [
+                "the fixed file ~/.cfg (its source /nix/store/d-darwin-cfg/c.json is not in the guest's store: on macOS \
+              the guest shares the root's guest store only)"
+            ]
+        );
+        // the network: the shims' python in the guest is guestPython, the proxy's on the host the host's
+        let mut nb = with_bindings(fixture(), &["status.relay"]);
+        nb["backend"]["proved"] = serde_json::json!(crate::probe::MACOS_GUARANTEES);
+        let n = mac_plan(&nb, &launch(), &net, &twins, &names);
+        let n = n.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(n.relay_args[4], "/nix/store/z-linux-python/bin/python3");
+        assert!(n.helpers.proxy.as_ref().unwrap()[0].ends_with("y-python/bin/python3"));
+        assert_eq!(
+            n.helpers.broker.as_ref().unwrap().last().unwrap(),
+            "--worker-groups"
+        );
+        // a Linux plan.json has no guest_store
+        let linux = try_plan(&offline(fixture()), &launch()).unwrap();
+        assert!(!serde_json::to_string(&linux).unwrap().contains("guest_store"));
     }
 
     /// Design §2: the network passes with the proxy's programs there; else its gap names what is missing.
