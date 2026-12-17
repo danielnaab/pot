@@ -43,7 +43,10 @@ KEEP=1 tests/run.sh              # the same, and keep the work directory to debu
 
 `tests/run.sh` takes minutes; do not run two at once. Runs need unprivileged user namespaces; without them, the
 parts that start runs are skipped, saying so. On macOS the `pot` section runs the Seatbelt backend's own part
-(`pot_seatbelt`).
+(`pot_seatbelt`). It is what proves that a Seatbelt run reads no other process's arguments or environment, with
+`tests/test_seatbelt.py`'s `ProcessInfo` run directly on a Mac under a nix python
+(`python3 -m unittest test_seatbelt` from a folder holding `core/`'s modules and the test): `nix flake check`'s
+`pot-unit` skips it, since a profile can't be applied inside nix's build sandbox.
 
 `nix flake check` runs `shellcheck`, the Rust backends' builds, tests (their unit tests and transcripts),
 clippy, rustfmt and cargo-deny (`pot-container`, `pot-msb`, `pot-container-test`, `-clippy`, `-fmt`, `-deny`, workspace-wide; in `nix develop`, `cargo test`

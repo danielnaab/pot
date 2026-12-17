@@ -29,10 +29,12 @@ own-pidns protected-as-mounts local-listen same-path-clone nest resource-limits 
 separate-kernel. Nesting is refused (pot inside a run on macOS refuses; a narrower child is never
 flattened into its parent).
 
-Residuals (design §16, 12): no process isolation (a run lists this user's processes, and Seatbelt does
-not check KERN_PROCARGS2, so a run can read the arguments and environment of every process of the same
-user, including credentials another program holds in its environment); sockets a run creates are on
-the host's file system; a protected folder is a path rule, not a mount point.
+Residuals (design §16, 12): no process isolation (a run signals and reads the process info of its own
+processes alone, and lists none, but kern.proc.pid. and kern.proc.pgrp. give any process's name, owner,
+parent, process group, terminal and start time, not its arguments or environment); sockets a run creates
+are on the host's file system; a protected folder is a path rule, not a mount point. (deny default) does
+not cover process-info*: until BASE denied it, a run read every process's KERN_PROCARGS2, its arguments
+and environment.
 """
 import json
 import os
@@ -43,6 +45,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 
@@ -66,9 +69,12 @@ BASE = r'''(version 1)
 ; pot's Seatbelt profile (core/seatbelt.py), written at start from the run's policy.json
 (deny default)
 
-; processes: its own; no process-info and no signal toward a process outside the sandbox
+; processes: its own; no process-info and no signal toward a process outside the sandbox. (deny default) does
+; not cover process-info*: without this deny, a run read any process's KERN_PROCARGS2 (its arguments and
+; environment), proc_pidinfo and proc_listpids. proc_listpids and proc_listchildpids stay refused, own or not
 (allow process-fork)
 (allow signal (target same-sandbox))
+(deny process-info*)
 (allow process-info* (target same-sandbox))
 
 ; sysctls that libc, Python, Node and Go read (no kern.proc.all: no listing every process)
@@ -858,18 +864,34 @@ def sandboxed_git(cfg, rundir, clone, args, cwd="/clone", timeout=600):
     tmp = os.path.join(rundir, "gittmp")
     os.makedirs(tmp, exist_ok=True)
     prof = os.path.join(rundir, "git.sb")
-    if not os.path.exists(prof):
-        with open(cfg["gitClosure"]) as f:
-            closure = sorted({l.strip() for l in f if l.strip()})
-        p = Profile()
-        store_rules(p, closure)
-        p.paths("allow file-read-metadata", "literal", ancestors([clone, tmp]))
-        with open(prof, "w") as f:
-            f.write(p.text() + GIT_PROFILE + git_denies())
-        with open(prof + ".params", "w") as f:
-            json.dump(p.params, f)
-    with open(prof + ".params") as f:
-        params = json.load(f)
+    # this pot's profile, written over whatever an earlier pot left in the run's folder (git.sb outlives cleanup, and
+    # v0.13.0's and earlier lack (deny process-info*)): a later look never runs an older profile
+    with open(cfg["gitClosure"]) as f:
+        closure = sorted({l.strip() for l in f if l.strip()})
+    p = Profile()
+    store_rules(p, closure)
+    p.paths("allow file-read-metadata", "literal", ancestors([clone, tmp]))
+    text, params = p.text() + GIT_PROFILE + git_denies(), p.params
+    # the parameters first, then the profile; each through a temporary file of this look's own (two looks at one run
+    # folder, pot review while the run's end stages, never share one, and a name left in the folder is never opened)
+    for path, body in ((prof + ".params", json.dumps(params)), (prof, text)):
+        try:
+            with open(path) as f:
+                same = f.read() == body
+        except OSError:
+            same = False
+        if not same:
+            fd, new = tempfile.mkstemp(dir=rundir, prefix=os.path.basename(path) + ".")
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(body)
+                os.replace(new, path)
+            except BaseException:
+                try:
+                    os.unlink(new)
+                except OSError:
+                    pass
+                raise
     at = lambda a: clone + a[len("/clone"):] if a == "/clone" or a.startswith("/clone/") else a   # noqa: E731
     # cwd is the git directory's top: run git from there (sandbox-exec has no --chdir)
     quiet = "0" if args[:1] == ["upload-pack"] else "1"

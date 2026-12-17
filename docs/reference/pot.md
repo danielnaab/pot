@@ -2859,9 +2859,17 @@ Seatbelt has no mounts, so links and path rules stand in for them:
   run. Each gets TERM, then KILL, pass after pass until one finds none (at most 20). Before v2.20.2 the first test
   asked only for `policy.json`, and every Seatbelt run's end signalled unrelated sandboxed user processes (Tailscale's
   tunnel host among them).
-- **The host's look at a clone** runs git under its own profile (`git.sb`, kept in the run's folder) with the run
-  profile's last denies (`TIOCSTI`, the fcntls), in a session of its own, with stdin `/dev/null` (upload-pack keeps
-  its stdin to speak on).
+- **Process info:** the profile allows process info (`KERN_PROCARGS2` and `KERN_PROCARGS`, `proc_pidinfo`,
+  `proc_pidpath`) for the run's own processes alone, as it does signals. `proc_listpids` and `proc_listchildpids`
+  are refused, even for the run's own children. `(deny default)` does not cover process info, so before the
+  unreleased fix a run could read the arguments and environment of every process of the same user, a credential
+  another program holds in its environment among them (v0.1.0 to v0.13.0, and graft's Seatbelt backend before
+  them). Two sysctls stay open, since libc and runtimes read them: `kern.proc.pid.N` gives any process's name,
+  owner, parent, process group, terminal and start time, and `kern.proc.pgrp.N` lists a process group's members
+  with the same facts. Neither gives arguments or environment.
+- **The host's look at a clone** runs git under its own profile (`git.sb`, kept in the run's folder and rewritten at
+  each look when an earlier pot wrote it) with the run profile's last denies (`TIOCSTI`, the fcntls), in a session
+  of its own, with stdin `/dev/null` (upload-pack keeps its stdin to speak on).
 - **Folders pot makes in HOME** on the way to a link are kept like the link: the run cannot rename or remove them.
 - **Siblings, as on Linux** (v2.20.0): a [wrapped command](#wrapped-commands) with its own, narrower policy starts
   beside the run, under Seatbelt, through the run's broker (`children.sock` in the run's folder, the one socket
@@ -2953,11 +2961,10 @@ first on `PATH` wins; `command -v pot` says which.
     merge it.
 21. **A dispatch clone carries no LFS content.** pot's git runs no filters, so LFS files are pointer files in the
     clone.
-22. **macOS is weaker.** A Seatbelt run shares the host's processes and network stack: it lists this user's
-    processes, and Seatbelt does not check `KERN_PROCARGS2`, so a run can read the arguments and environment of
-    every process of the same user (a credential another program holds in its environment among them; its own
-    siblings' too, whose variables and credentials its own cover). Sockets it creates are on the host's file system;
-    a protected folder is a path rule, not a mount point; there is no resource limit.
+22. **macOS is weaker.** A Seatbelt run shares the host's processes and network stack: it reads the arguments and
+    environment of its own processes alone, but it can look up any process of this user's by pid or process group
+    (its name, owner, parent, group, terminal and start; [On macOS](#on-macos)). Sockets it creates are on the
+    host's file system; a protected folder is a path rule, not a mount point; there is no resource limit.
 23. **Gone in v2.20.0** (a parent held everything its nested children got): a sibling holds nothing of its caller's,
     and its caller nothing of the sibling's ([siblings, not nesting](pot-siblings.md)).
 24. **`by: run` events are claims** their writers can forge. Every line of a sibling's log is the host's (`by: host`).
