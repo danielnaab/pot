@@ -210,6 +210,6 @@ pot (work): policy.json's version is not 1: this backend reads version 1 only
 - [backends/common/src/policy.rs](../../../backends/common/src/policy.rs): `parse`, `check_backend` (shared with
   the container backend)
 - [backends/msb/src/plan.rs](../../../backends/msb/src/plan.rs): `plan` (each gap), `binding_gaps`
-- [backends/msb/src/probe.rs](../../../backends/msb/src/probe.rs): `net_gaps`, `broker_gaps`, `relay_gaps`
+- [backends/msb/src/probe.rs](../../../backends/msb/src/probe.rs): `net_gaps_on`, `broker_gaps_on`, `relay_gaps_on`
 - [backends/msb/src/main.rs](../../../backends/msb/src/main.rs): `load`, `make_plan`
 - [backends/msb/tests/transcripts.rs](../../../backends/msb/tests/transcripts.rs): `refusal_dirs`

@@ -141,7 +141,7 @@ Never cached, and it boots no VM (about 2 s on every run). The checks run in thi
 
 It then lists `separate-kernel`, `own-netns`, `own-pidns`, `no-tiocsti`, `local-listen`, `same-path-clone` and
 `closure-store`, and `private-proxy` too when the network's programs are there: `python` and `proxy` files, `socat` a
-real file (no link) under a path of `netClosure`, and `setpriv` a file (`net_gaps`, which `prepare` shares: a policy
+real file (no link) under a path of `netClosure`, and `setpriv` a file (`net_gaps_on`, which `prepare` shares: a policy
 that proves `private-proxy` without them is refused). It never lists `in-place` (dispatch clones only),
 `protected-as-mounts` (the pins are the guest's mounts, not the host's), `root-files`, `resource-limits` or `nest`. `separate-kernel`
 rests here on KVM being usable and the pinned msb running in its confinement; **every run proves it again**: before

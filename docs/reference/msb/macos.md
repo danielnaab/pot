@@ -95,3 +95,11 @@ GITS='PATH=$1; cd -- "$2" || exit 2; shopt -s globstar dotglob nullglob; for p i
 BUNDLE='PATH=$1 gd=$2 base=$3; [ -d "$gd" ] || exit 3; export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME=/nonexistent; n=$(git --git-dir="$gd" -c core.hooksPath=/dev/null -c core.fsmonitor=false rev-list --count HEAD --branches --not "$base") || exit 2; [ "$n" != 0 ] || exit 3; exec git --git-dir="$gd" -c core.hooksPath=/dev/null -c core.fsmonitor=false bundle create -q - HEAD --branches --not "$base"'   # bundle (the user)
 
 ```
+
+## Sources
+
+- [backends/msb/tests/transcripts.rs](../../../backends/msb/tests/transcripts.rs): writes `macos.in`'s run folders
+  and runs this page on macOS only
+- [backends/msb/src/probe.rs](../../../backends/msb/src/probe.rs) (`probe_macos`, `signing_gap`),
+  [plan.rs](../../../backends/msb/src/plan.rs) (the macOS gaps), [darwin.rs](../../../backends/msb/src/darwin.rs)
+  (the profile, the short paths), [config.rs](../../../backends/msb/src/config.rs) (`platform_gaps`)
