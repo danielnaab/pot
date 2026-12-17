@@ -20,15 +20,13 @@ LAZY_METADATA = {"locked": dict(LOCKED, __final=True), "locks": {"nodes": {"root
 
 
 def fake_nix(store):
-    """A subprocess.run standing in for nix 2.33 with lazy trees on: metadata without `path`, prefetch with
-    `storePath` (STORE, a folder standing in for the copy)."""
+    """A subprocess.run standing in for nix 2.33 with lazy trees on: prefetch with `storePath` (STORE, a folder
+    standing in for the copy); any other command fails (the caller asserts which ran)."""
     calls = []
 
     def run(argv, **kw):
         calls.append(argv)
-        if argv[1:3] == ["flake", "metadata"]:
-            out = LAZY_METADATA
-        elif argv[1:3] == ["flake", "prefetch"]:
+        if argv[1:3] == ["flake", "prefetch"]:
             out = {"hash": "sha256-JXJWLZohkBMbEV7hSeEtDkfFFfT45EPTdng6Bt4zOzw=", "locked": LOCKED, "original": LOCKED,
                    "storePath": store}
         else:

@@ -62,9 +62,11 @@ v2.14.0's `sandbox` on).
   Nothing changes on Linux. [Test](docs/development.md#test).
 
 - **A repository with a flake, under nix's lazy trees.** pot found the repo kit's store copy of the flake directory
-  in `nix flake metadata --json`'s `path`, which lazy trees (Determinate Nix's default) leave out, so every run in a
-  repository with a flake refused (`could not be copied into the store`). pot now asks `nix flake prefetch --json`
-  for the copy (`storePath`), the same store path, with lazy trees on or off. `tests/run.sh` compares nix's stdout
+  in `nix flake metadata --json`'s `path`, which lazy trees (Determinate Nix's default) leave out, so a run whose
+  repo kit pot builds from a flake (one at or above a submodule that `.gitmodules` at `HEAD` names) refused
+  (`could not be copied into the store`) unless the kits cache already held a valid entry for it. pot now asks
+  `nix flake prefetch --json` for the copy (`storePath`), the same store path, with lazy trees on or off; the
+  refusal names `nix flake prefetch`. `tests/run.sh` compares nix's stdout
   alone where it compares a value, so a warning nix prints on stderr no longer fails it.
 
 ## v0.13.0 - 2026-12-16

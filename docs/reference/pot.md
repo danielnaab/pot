@@ -2559,6 +2559,7 @@ The other messages, after `pot (<context>): `:
 | A command whose grant does not match, inside a run (125) | `C: not granted: pot grant NAME (on the host)` |
 | The host's review verbs inside a run (2) | `pot review is the host's: a run's output is reviewed outside it` |
 | A missing lock | `pot (work): ~/…/nix/agent-tools/flake.lock is missing, and pot never writes one into a workspace: run nix flake lock there, on the host, and commit it` |
+| The flake's store copy (1) | `pot (work): the flake at ~/src/w could not be copied into the store (nix flake prefetch, above): fix it, or run pot host CMD`, when `nix flake prefetch --json` fails or names no store folder (0.13.0 and earlier: `nix flake metadata`, which lazy trees leave without the copy) |
 | A binding file (1, v2.17.1) | `pot (work): ~/.config/pot/claude-token-flexion is missing (the credential binding api.anthropic.com kit=claude-code@flexion): claude setup-token, saved with mode 600, then start again`; `is unreadable` for one the user cannot read; before the grant prompts ([the binding check](#key-files)) |
 
 On macOS, a root built before Seatbelt's return (graft v2.18.0): `pot: this root has no backend for darwin (a root
