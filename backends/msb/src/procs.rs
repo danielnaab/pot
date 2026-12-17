@@ -1,8 +1,11 @@
 //! macOS's process facts and signals, for the helpers' supervisor ([`crate::supervise`]) and the VM's machine
 //! ([`crate::machine`]) (lead decisions 5-7). macOS has no PID namespace, no pidfd and no `/proc`: a process is known
 //! by its pid and its start time to the microsecond (`proc_pidinfo`'s BSD info), its executable by `proc_pidpath`,
-//! both through libproc, and its session by `getsid`. Only the caller's processes (its effective uid) are ever
-//! listed.
+//! both through libproc, and its session by `getsid`. The machine's finder lists only the caller's processes (its
+//! effective uid); the helpers' supervisor lists a session's or a group's processes of every user
+//! ([`session_members`], [`group_members`], review L3), so that another user's process in one is seen, and never
+//! signalled. libproc reads no other user's process (`proc_pidinfo` refuses it): one there that can't be read is
+//! taken for another user's ([`Member::mine`] None).
 //!
 //! Every signal goes through a [`Target`], which refuses 0, 1 (launchd), every negative value, and the caller's own
 //! pid, process group and session (msb macOS design review, H1): a parse gone wrong can never become `kill(0)`,
@@ -100,44 +103,84 @@ pub fn uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-/// PID's facts, or why there are none.
-///
-/// # Errors
-///
-/// It is there but can't be read (the message says why).
-pub fn facts(pid: i32) -> Result<Read, String> {
+/// PID read now, by libproc and `getsid`.
+enum Bsd {
+    Gone,
+    Mine(Facts),
+    /// Another user's.
+    Other,
+    /// There, but libproc can't read it (another user's: libproc reads none of them), why.
+    Unread(String),
+}
+
+fn bsd(pid: i32) -> Result<Bsd, String> {
     use libproc::libproc::bsd_info::BSDInfo;
     let Some(p) = Pid::from_raw(pid).filter(|_| pid > 1) else {
-        return Ok(Read::Gone);
+        return Ok(Bsd::Gone);
     };
     let info = match libproc::libproc::proc_pid::pidinfo::<BSDInfo>(pid, 0) {
         Ok(i) => i,
         Err(e) => {
             return if alive(p)? {
-                Err(format!("pid {pid}: {e}"))
+                Ok(Bsd::Unread(format!("pid {pid}: {e}")))
             } else {
-                Ok(Read::Gone)
+                Ok(Bsd::Gone)
             };
         }
     };
     if info.pbi_uid != uid() {
-        return Ok(Read::Other);
+        return Ok(Bsd::Other);
     }
     let sid = match rustix::process::getsid(Some(p)) {
         Ok(s) => s.as_raw_nonzero().get(),
-        Err(rustix::io::Errno::SRCH) => return Ok(Read::Gone),
+        Err(rustix::io::Errno::SRCH) => return Ok(Bsd::Gone),
         Err(e) => return Err(format!("pid {pid}'s session: {e}")),
     };
     let start = info
         .pbi_start_tvsec
         .saturating_mul(1_000_000)
         .saturating_add(info.pbi_start_tvusec);
-    Ok(Read::Facts(Facts {
+    Ok(Bsd::Mine(Facts {
         pid,
         start,
         pgid: i32::try_from(info.pbi_pgid).map_err(|_| format!("pid {pid}'s group {}", info.pbi_pgid))?,
         sid,
     }))
+}
+
+/// PID's facts, or why there are none.
+///
+/// # Errors
+///
+/// It is there but can't be read (the message says why).
+pub fn facts(pid: i32) -> Result<Read, String> {
+    match bsd(pid)? {
+        Bsd::Gone => Ok(Read::Gone),
+        Bsd::Mine(f) => Ok(Read::Facts(f)),
+        Bsd::Other => Ok(Read::Other),
+        Bsd::Unread(e) => Err(e),
+    }
+}
+
+/// A live process of any user's, as the helpers' supervisor reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    pub pid: i32,
+    /// Its facts when it is the caller's; None: another user's, or one libproc can't read (never signalled).
+    pub mine: Option<Facts>,
+}
+
+/// PID read now, whatever its user: None once it is gone (a zombie included).
+///
+/// # Errors
+///
+/// Its session can't be read.
+pub fn look(pid: i32) -> Result<Option<Member>, String> {
+    Ok(match bsd(pid)? {
+        Bsd::Gone => None,
+        Bsd::Mine(f) => Some(Member { pid, mine: Some(f) }),
+        Bsd::Other | Bsd::Unread(_) => Some(Member { pid, mine: None }),
+    })
 }
 
 /// Whether P is there, as `getsid` sees it (a zombie is not).
@@ -167,24 +210,66 @@ pub fn own() -> Result<Vec<i32>, String> {
         .collect())
 }
 
-/// The caller's live processes in session SID, the caller excepted, read now.
+/// Every live process in session SID, any user's, the caller excepted, read now (review L3): every process listed
+/// (`proc_listpids`), its session asked of `getsid`, which answers for any user's.
 ///
 /// # Errors
 ///
-/// They can't be listed, or one of them can't be read.
-pub fn in_session(sid: i32) -> Result<Vec<Facts>, String> {
+/// The processes can't be listed, or a session can't be read.
+pub fn session_members(sid: i32) -> Result<Vec<Member>, String> {
+    let me = std::process::id();
+    let pids = libproc::processes::pids_by_type(libproc::processes::ProcFilter::All)
+        .map_err(|e| format!("can't list the processes: {e}"))?;
     let mut found = vec![];
-    for pid in own()? {
-        // a cheap look first: most of the caller's processes are in other sessions
-        let Some(p) = Pid::from_raw(pid) else { continue };
+    for pid in pids
+        .into_iter()
+        .filter(|p| *p != me)
+        .filter_map(|p| i32::try_from(p).ok())
+    {
+        let Some(p) = Pid::from_raw(pid).filter(|_| pid > 1) else {
+            continue;
+        };
         match rustix::process::getsid(Some(p)) {
             Ok(s) if s.as_raw_nonzero().get() == sid => {}
-            _ => continue,
+            Ok(_) | Err(rustix::io::Errno::SRCH) => continue,
+            Err(e) => return Err(format!("pid {pid}'s session: {e}")),
         }
-        if let Read::Facts(f) = facts(pid)? {
-            if f.sid == sid {
-                found.push(f);
-            }
+        match look(pid)? {
+            // read again: the caller's, still in SID
+            Some(m) if m.mine.is_none_or(|f| f.sid == sid) => found.push(m),
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+/// Every live process in process group PGID, any user's, the caller excepted, read now.
+///
+/// # Errors
+///
+/// The group can't be listed, or a session can't be read.
+pub fn group_members(pgid: i32) -> Result<Vec<Member>, String> {
+    let me = std::process::id();
+    let Ok(g) = u32::try_from(pgid) else {
+        return Ok(vec![]);
+    };
+    let pids = match libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByProgramGroup {
+        pgrpid: g,
+    }) {
+        Ok(p) => p,
+        // no such group: empty
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => return Ok(vec![]),
+        Err(e) => return Err(format!("can't list process group {pgid}: {e}")),
+    };
+    let mut found = vec![];
+    for pid in pids
+        .into_iter()
+        .filter(|p| *p != me)
+        .filter_map(|p| i32::try_from(p).ok())
+    {
+        match look(pid)? {
+            Some(m) if m.mine.is_none_or(|f| f.pgid == pgid) => found.push(m),
+            _ => {}
         }
     }
     Ok(found)
@@ -322,6 +407,49 @@ mod tests {
         if ps_runs() {
             assert_eq!(args(pid), Ok(None));
         }
+    }
+
+    #[test]
+    fn sessions_and_groups_list_every_users_processes() {
+        use std::os::unix::process::CommandExt as _;
+        // the test's own child, in a group of its own; nothing is signalled but it
+        let mut c = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(c.id()).unwrap();
+        let me = rustix::process::getpid().as_raw_nonzero().get();
+        let sid = rustix::process::getsid(None).unwrap().as_raw_nonzero().get();
+        let m = look(pid).unwrap().unwrap();
+        assert_eq!(m.mine.map(|f| (f.pid, f.pgid, f.sid)), Some((pid, pid, sid)));
+        let in_session = session_members(sid).unwrap();
+        assert!(in_session.contains(&m));
+        assert!(in_session.iter().all(|m| m.pid != me));
+        assert_eq!(group_members(pid).unwrap(), [m]);
+        // a process of root's (logd, say): seen, never the caller's (unless the caller is root), its session listed
+        if uid() != 0 {
+            let root = libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByUID { uid: 0 })
+                .unwrap()
+                .into_iter()
+                .filter_map(|p| i32::try_from(p).ok())
+                .find(|p| *p > 1 && look(*p).unwrap().is_some())
+                .unwrap();
+            let theirs = Member {
+                pid: root,
+                mine: None,
+            };
+            assert_eq!(look(root).unwrap(), Some(theirs));
+            let their_sid = rustix::process::getsid(Pid::from_raw(root))
+                .unwrap()
+                .as_raw_nonzero()
+                .get();
+            assert!(session_members(their_sid).unwrap().contains(&theirs));
+        }
+        c.kill().unwrap();
+        c.wait().unwrap();
+        assert_eq!(look(pid).unwrap(), None);
+        assert!(group_members(pid).unwrap().is_empty());
     }
 
     #[test]

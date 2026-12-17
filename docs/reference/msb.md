@@ -413,30 +413,53 @@ keeps, its stdout and stderr files, the sockets it makes), writes `msb/helpers-s
 child, each in a process group of its own in the session (the broker with `--worker-groups`, so its ssh and workmux
 stay in the session too: [the broker](pot.md#capabilities)). Once every socket is there (5 s at most) it answers
 `ready SID`; a helper that exits first is a refusal with its log's last line. `run` then registers each msb client it
-starts (`client PID`). The channel's end (`run` closed it, or `run` is gone, even killed) or SIGTERM ends it: each
-registered client still running the pinned msb with its registered start time gets SIGTERM, then SIGKILL after 2 s;
-then the session is torn down, and the supervisor answers `gone` and removes the record, or `kept WHY` and keeps it.
+starts (`client PID`), right after its spawn: the supervisor takes a client of the caller's that runs sandbox-exec
+(which execs the pinned msb once the profile is applied, keeping its pid and start time) or the pinned msb, and keeps
+its pid and start time; it never waits for the exec. The channel's end (`run` closed it, or `run` is gone, even
+killed) or SIGTERM ends it: each registered client still of its registered start time, running the pinned msb or
+sandbox-exec still, gets SIGTERM, then SIGKILL after 2 s; then the session is torn down, and the supervisor answers
+`gone` and removes the record, or `kept WHY` and keeps it.
 
-`msb/helpers-session` (0600, written whole, as `msb/holder` is) is one line, `session SID START BOOT`: the
-supervisor's pid, which is the session's id, its start time in microseconds (`proc_pidinfo`), and
-`kern.bootsessionuuid`. A record already there refuses a new start, as `msb/helpers-holder` does on Linux.
+`msb/helpers-session` (0600, written whole and renamed into place, as `msb/holder` is) starts with the line
+`session SID START BOOT`: the supervisor's pid, which is the session's id, its start time in microseconds
+(`proc_pidinfo`), and `kern.bootsessionuuid`. It is written before any helper starts, then again as each helper
+starts, with one more line `helper PID START` for it: its pid and start time. A record of the first macOS slice (the
+first line alone) reads as one with no helper. A record already there refuses a new start, as `msb/helpers-holder`
+does on Linux.
 
-**Teardown by the supervisor:** list the caller's processes in the session, SIGKILL each process group of the
-session but the supervisor's own and each other member of its own group, and look again every 50 ms until none but
-the supervisor is left, 10 s at most. A descendant that made a group of its own, became an orphan (reparented to
-launchd, still in the session) or forks while the teardown runs is caught by a later round.
+**Sessions and groups are listed with every user's processes** (`proc_listpids`, each one's session from `getsid`,
+which answers for any user's). libproc reads no other user's process, so one that can't be read is taken for
+another user's. Another user's process in the session (a setuid descendant) is never signalled, nor a group that holds
+one, and the session is not confirmed gone while it is there. Each group is read again immediately before its
+`killpg`, and skipped when it no longer holds only the session's processes of the caller's (its id taken again).
+
+**Teardown by the supervisor:** list the session, SIGKILL each process group of the session but the supervisor's own,
+and, one by one, each while it is still the process listed (its start time), the other members of its own group and
+of a group that holds another user's process; look again every 50 ms until none of the caller's but the supervisor is
+left, 10 s at most. A descendant that made a group of its own, became an orphan (reparented to launchd, still in the
+session) or forks while the teardown runs is caught by a later round. Another user's process left in the session:
+`kept the helpers' session SID holds pid N, another user's process or one this user can't read: it was not signalled;
+run cleanup once it has exited`, and the record stays.
 
 **Teardown from the record** (`after` and `cleanup`, once a supervisor was killed with SIGKILL and its helpers
-outlived it): a record of another boot names a session already gone, and is removed. Else the session is torn down
-as above (every group, every 50 ms, 10 s at most) only while it can be told to be the run's: its leader, if still
-there, has the recorded start time, and every process in it started at or after that time. Else (a process in it
-started earlier, or its leader is another process: the session's id was taken again once the run's session emptied)
-nothing is signalled, the record stays and the message says so: `the helpers' session SID can't be told to be the
-run's (WHY): nothing was signalled; if no helper of the run's runs, remove RUNDIR/msb/helpers-session`.
+outlived it): a record of another boot names a session already gone, and is removed, as is the record of a session
+with nothing in it. Else the session is torn down as above (every group, every 50 ms, 10 s at most) only while it can
+be told to be the run's:
+
+- the process at pid SID, whoever's, if there, is the caller's and has the recorded start time (a root `login` or
+  `sshd` leading a terminal's session with that id is never taken for the run's);
+- every process in the session is the caller's and started at or after that time;
+- at the first look, a helper the record names is in the session, with its recorded start time (a session's id is
+  not taken again while that process lives in it; later looks, once the first round's signals have taken the helpers,
+  need no helper).
+
+Else nothing is signalled, the record stays and the message says so: `the helpers' session SID can't be told to be the
+run's (WHY): nothing was signalled; if no helper of the run's runs, remove RUNDIR/msb/helpers-session` (`after` 75,
+`cleanup` 1). WHY is, for example, `no helper its record names is in it`: the helpers have exited, leaving descendants
+behind, and those are not torn down from the record.
 
 **Every signal is checked**: no process or group id of 0, 1 (launchd) or below, nor the caller's own pid, group or
-session, is ever signalled, whatever a record or a listing says. Only the caller's processes (its effective uid) are
-listed, through libproc (`proc_listpids`, `proc_pidinfo`, `proc_pidpath`); a process's arguments come from
+session, is ever signalled, whatever a record or a listing says. Processes are read through libproc (`proc_listpids`, `proc_pidinfo`, `proc_pidpath`); a process's arguments come from
 `ps -o args=`, never its environment (where `/bin/ps` can't run, finding the machine is an error, never "none
 running").
 
@@ -448,10 +471,14 @@ matching, immediately before the signal.
 
 Limits: a helper's descendant that calls `setsid` itself leaves the session and is not torn down (pot's helpers,
 ssh, git, socat and workmux's client do not; a tmux server that workmux starts because none runs would). A descendant
-that changes its user is not the caller's, and is not listed. The teardown from a record can't tell a session whose
-id was taken again by a process that has itself exited, leaving members that all started later: that needs the run's
-whole session to have emptied, its id reused for a new session, and that session's leader gone. Where macOS differs
-from the rest of this page: [macOS](#macos).
+that changes its user is never signalled, and keeps the record until it exits. Once its supervisor is killed, a
+session whose recorded helpers have all exited, or one whose supervisor was killed between a helper's start and its
+`helper` line, can't be told to be the run's, so what is left in it is not torn down (said, as above). macOS has no
+pidfd: a process or group is read again immediately before its signal, but a pid or group id that changes hands
+between that read and the signal (microseconds, after its process exited and the pid space wrapped) is not seen; and
+between two rounds of a teardown from a record (50 ms) the session could empty and its id be taken again by a new
+session whose leader exited within those 50 ms, every member of it started later. Where macOS differs from the rest
+of this page: [macOS](#macos).
 
 **The guest's relays** run as guest root, started by `RELAYS` after the pins: one `setsid -f socat` per route
 (`TCP-LISTEN:3128,bind=127.0.0.1,fork` or `UNIX-LISTEN:/run/pot/NAME.sock,fork,mode=600` owned by the run's user,
@@ -841,11 +868,12 @@ until it has exited), starts pot's proxy (its log `RUNDIR/proxy.log`, made afres
 its log `RUNDIR/bindings.log`) in `RUNDIR/msb/vsock`, each with the caller's variables the container keeps, and waits
 for their sockets; a helper that does not start is a refusal, and no VM is made (`proxy.py exited (…) before it was
 ready: LAST LOG LINE`, or `… did not make its socket in 5 s`). Each msb client `run` starts (the boot's execs and
-the command's) is registered with the supervisor as soon as it is started, so the supervisor ends it once `run` is
-gone. Should the supervisor itself be killed with `run`, `after` and `cleanup` find the VM's msb clients that are
-left (the pinned msb with `exec … NAME`), once msb confirmed the VM stopped, and end each with SIGTERM, then SIGKILL
-after 2 s, only while it is still that process; until then a killed run's `exec -t` can hold the caller's terminal
-raw. The supervisor's session ends where the Linux holder does (after the command and
+the command's) is registered with the supervisor as soon as it is started (as sandbox-exec, before it runs msb), so
+the supervisor ends it once `run` is gone. A client of a `run` killed before its registration, or of a supervisor
+killed with `run`, is left: `after` and `cleanup` find the VM's msb clients (the pinned msb with `exec … NAME`), once
+msb confirmed the VM stopped, and end each with SIGTERM, then SIGKILL after 2 s, only while it is still that process;
+until then a killed run's `exec -t` can hold the caller's terminal raw. The supervisor's session ends where the Linux
+holder does (after the command and
 the user's processes in the guest, before the collect); `after` and `cleanup` end a killed supervisor's session from
 `msb/helpers-session`, and say so when it can't be told to be the run's (`after` 75, `cleanup` 1). No nix relay.
 

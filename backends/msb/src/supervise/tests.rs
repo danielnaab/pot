@@ -3,6 +3,9 @@
 //! teardown send, goes only to a session one of its supervisors made. Before any teardown it asserts that every
 //! process in that session is the test's: the supervisor, or a process started after it running `/bin/sh`
 //! (bash), `/bin/sleep`, `/usr/bin/nc` or the fake msb. No test signals -1 or 0, or any session it did not make.
+//!
+//! Other users' processes, a session leader of another uid (review H1), a group whose id is taken again (L4), are
+//! simulated through a [`Fake`] source, which records the signals it is asked for and sends none.
 
 use super::*;
 use std::time::SystemTime;
@@ -51,7 +54,7 @@ fn sh(dir: &Path, script: &str) -> Helper {
 }
 
 fn start(dir: &Path, helpers: &[Helper]) -> Result<Session, String> {
-    Session::start_with(&pot_msb(), dir, &lock(dir), None, helpers)
+    Session::start_with(&pot_msb(), dir, &lock(dir), None, None, helpers)
 }
 
 /// The pid a helper wrote to DIR/NAME, waiting for it up to 5 s.
@@ -100,7 +103,10 @@ fn assert_ours(r: &Recorded, also: &[&Path]) {
     .into_iter()
     .chain(also.iter().copied())
     .collect();
-    for m in procs::in_session(r.sid).unwrap() {
+    for m in procs::session_members(r.sid).unwrap() {
+        let m = m
+            .mine
+            .unwrap_or_else(|| panic!("pid {} in the session is not this user's", m.pid));
         assert_eq!(m.sid, r.sid);
         if m.pid == r.sid {
             assert_eq!(m.start, r.start);
@@ -134,16 +140,51 @@ fn remove(dir: &Path) {
 
 #[test]
 fn a_record_reads_back_strictly() {
-    let r = Recorded {
+    let mut r = Recorded {
         sid: 4242,
         start: 1_797_464_871_884_584,
         boot: "2B9F2E0A-5D1C-4C61-9E5E-0D2E7C3B9A11".into(),
+        helpers: vec![],
     };
+    // the first slice's record: its first line alone, read as one with no helper
     assert_eq!(
-        r.line(),
+        r.text(),
         "session 4242 1797464871884584 2B9F2E0A-5D1C-4C61-9E5E-0D2E7C3B9A11\n"
     );
-    assert_eq!(Recorded::parse(&r.line()), Some(r.clone()));
+    assert_eq!(Recorded::parse(&r.text()), Some(r.clone()));
+    r.helpers = vec![
+        Proc {
+            pid: 4243,
+            start: 1_797_464_871_884_590,
+        },
+        Proc {
+            pid: 4250,
+            start: 1_797_464_871_884_600,
+        },
+    ];
+    assert_eq!(
+        r.text(),
+        "session 4242 1797464871884584 2B9F2E0A-5D1C-4C61-9E5E-0D2E7C3B9A11\nhelper 4243 1797464871884590\n\
+         helper 4250 1797464871884600\n"
+    );
+    assert_eq!(Recorded::parse(&r.text()), Some(r.clone()));
+    let first = "session 4242 1 2B9F2E0A-5D1C-4C61-9E5E-0D2E7C3B9A11\n";
+    for bad in [
+        "x\nhelper 4243 1\n",
+        "helper 1 1\n",
+        "helper 0 1\n",
+        "helper -4243 1\n",
+        "helper 4243 -1\n",
+        "helper 4243\n",
+        "helper 4243 1 1\n",
+        "helper 4243 1\n\n",
+        "helper  4243 1\n",
+        "helper 4243 1",
+        "\n",
+    ] {
+        let t = format!("{first}{bad}");
+        assert_eq!(Recorded::parse(&t), None, "{t:?}");
+    }
     for bad in [
         "session 4242 1797464871884584 2B9F2E0A-5D1C-4C61-9E5E-0D2E7C3B9A11",
         "session 0 1 2B9F2E0A-5D1C-4C61-9E5E-0D2E7C3B9A11\n",
@@ -159,30 +200,6 @@ fn a_record_reads_back_strictly() {
     ] {
         assert_eq!(Recorded::parse(bad), None, "{bad:?}");
     }
-}
-
-#[test]
-fn a_session_is_the_runs_only_when_nothing_in_it_predates_its_leader() {
-    let r = Recorded {
-        sid: 500,
-        start: 1000,
-        boot: String::new(),
-    };
-    let m = |pid, start| procs::Facts {
-        pid,
-        start,
-        pgid: pid,
-        sid: 500,
-    };
-    assert_eq!(untold(&r, &[m(500, 1000), m(501, 1001), m(502, 1000)]), Ok(()));
-    assert_eq!(untold(&r, &[m(501, 5000)]), Ok(()));
-    assert!(untold(&r, &[m(500, 999)]).unwrap_err().contains("another time"));
-    assert!(untold(&r, &[m(500, 1001)]).unwrap_err().contains("another time"));
-    assert!(
-        untold(&r, &[m(501, 1001), m(502, 999)])
-            .unwrap_err()
-            .contains("pid 502")
-    );
 }
 
 #[test]
@@ -269,7 +286,7 @@ fn helpers_that_fork_while_the_teardown_runs_are_all_torn_down() {
     // forking, under whatever load the other tests make: more than 10 in the session, 10 s at most
     let mut before = 0;
     for _ in 0..200 {
-        before = procs::in_session(r.sid).unwrap().len();
+        before = procs::session_members(r.sid).unwrap().len();
         if before > 10 {
             break;
         }
@@ -278,7 +295,7 @@ fn helpers_that_fork_while_the_teardown_runs_are_all_torn_down() {
     assert!(before > 10, "{before}");
     assert_ours(&r, &[]);
     s.end().unwrap();
-    assert!(procs::in_session(r.sid).unwrap().is_empty());
+    assert!(procs::session_members(r.sid).unwrap().is_empty());
     remove(&dir);
 }
 
@@ -307,7 +324,7 @@ fn a_killed_supervisors_session_is_ended_from_its_record() {
     assert_ours(&r, &[]);
     end_recorded(&dir.join(RECORD)).unwrap();
     assert!(facts_or_none(a).is_none() && facts_or_none(b).is_none());
-    assert!(procs::in_session(r.sid).unwrap().is_empty());
+    assert!(procs::session_members(r.sid).unwrap().is_empty());
     assert_eq!(read_record(&dir.join(RECORD)), Ok(Record::None));
     drop(s);
     remove(&dir);
@@ -326,7 +343,7 @@ fn a_session_that_cant_be_told_to_be_the_runs_is_never_signalled() {
         start: r.start - 1,
         ..r.clone()
     };
-    write_whole(&copy, earlier.line().as_bytes(), 0o600).unwrap();
+    write_whole(&copy, earlier.text().as_bytes(), 0o600).unwrap();
     let e = end_recorded(&copy).unwrap_err();
     assert!(
         e.contains("can't be told") && e.contains("another time") && e.contains("nothing was signalled"),
@@ -342,7 +359,7 @@ fn a_session_that_cant_be_told_to_be_the_runs_is_never_signalled() {
         start: r.start + 3_600_000_000,
         ..r.clone()
     };
-    write_whole(&path, later.line().as_bytes(), 0o600).unwrap();
+    write_whole(&path, later.text().as_bytes(), 0o600).unwrap();
     let e = end_recorded(&path).unwrap_err();
     assert!(
         e.contains("started before its supervisor") && e.contains("nothing was signalled"),
@@ -355,12 +372,12 @@ fn a_session_that_cant_be_told_to_be_the_runs_is_never_signalled() {
         boot: "00000000-0000-0000-0000-000000000000".into(),
         ..r.clone()
     };
-    write_whole(&path, other.line().as_bytes(), 0o600).unwrap();
+    write_whole(&path, other.text().as_bytes(), 0o600).unwrap();
     end_recorded(&path).unwrap();
     assert_eq!(read_record(&path), Ok(Record::None));
     assert_eq!(facts(a).sid, r.sid);
     // the true record: torn down
-    write_whole(&path, r.line().as_bytes(), 0o600).unwrap();
+    write_whole(&path, r.text().as_bytes(), 0o600).unwrap();
     assert_ours(&r, &[]);
     end_recorded(&path).unwrap();
     assert!(facts_or_none(a).is_none());
@@ -403,7 +420,7 @@ fn the_lock_is_held_while_the_supervisor_lives() {
     use rustix::fs::{FlockOperation, flock};
     let dir = scratch("lock");
     let held = lock(&dir);
-    let s = Session::start_with(&pot_msb(), &dir, &held, None, &[]).unwrap();
+    let s = Session::start_with(&pot_msb(), &dir, &held, None, None, &[]).unwrap();
     // run's own descriptor closed: the supervisor's, the same open file, holds the lock still
     drop(held);
     let fresh = fs::File::open(dir.join("run.lock")).unwrap();
@@ -426,6 +443,7 @@ fn a_supervisor_whose_stdin_is_not_the_runs_lock_refuses() {
         &dir,
         &other,
         None,
+        None,
         &[sh(&dir, "echo $$ > a.pid; exec /bin/sleep 600")],
     )
     .err()
@@ -443,7 +461,7 @@ fn registered_msb_clients_are_ended_with_the_session() {
         return;
     };
     let held = lock(&dir);
-    let mut s = Session::start_with(&pot_msb(), &dir, &held, Some(&msb), &[]).unwrap();
+    let mut s = Session::start_with(&pot_msb(), &dir, &held, Some(&msb), None, &[]).unwrap();
     let mut client = Command::new(&msb)
         .args(["exec", "pot-7446-dead001f"])
         .spawn()
@@ -496,5 +514,488 @@ fn a_record_already_there_is_a_refusal() {
     assert_eq!(read_record(&dir.join(RECORD)), Ok(Record::Other));
     let e = end_recorded(&dir.join(RECORD)).unwrap_err();
     assert!(e.contains("is not a helpers' session's record"), "{e}");
+    remove(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// a simulated source: other users' processes, reused ids; signals recorded, never sent
+
+/// A simulated process.
+#[derive(Debug, Clone, Copy)]
+struct P {
+    pid: i32,
+    start: u64,
+    pgid: i32,
+    sid: i32,
+    mine: bool,
+}
+
+impl P {
+    fn member(self) -> Member {
+        Member {
+            pid: self.pid,
+            mine: self.mine.then_some(procs::Facts {
+                pid: self.pid,
+                start: self.start,
+                pgid: self.pgid,
+                sid: self.sid,
+            }),
+        }
+    }
+}
+
+/// The simulated processes; the signals asked for (`killpg N`, `kill N`), each applied to the table (the caller's
+/// processes it reaches die), none sent. Asking to signal another user's process, or a group holding one, panics.
+#[derive(Default)]
+struct Fake {
+    procs: std::cell::RefCell<Vec<P>>,
+    signals: std::cell::RefCell<Vec<String>>,
+    /// Processes that appear in the group named, at its next read alone (its id taken again since it was listed).
+    reused: std::cell::RefCell<Vec<(i32, P)>>,
+    /// Processes that appear after the first signal (forked meanwhile).
+    forked: std::cell::RefCell<Vec<P>>,
+}
+
+impl Fake {
+    fn new(procs: &[P]) -> Fake {
+        Fake {
+            procs: std::cell::RefCell::new(procs.to_vec()),
+            ..Fake::default()
+        }
+    }
+    fn signals(&self) -> Vec<String> {
+        self.signals.borrow().clone()
+    }
+    fn after_signal(&self) {
+        let f: Vec<P> = self.forked.borrow_mut().drain(..).collect();
+        self.procs.borrow_mut().extend(f);
+    }
+}
+
+impl Procs for Fake {
+    fn look(&self, pid: i32) -> Result<Option<Member>, String> {
+        Ok(self
+            .procs
+            .borrow()
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.member()))
+    }
+    fn session(&self, sid: i32) -> Result<Vec<Member>, String> {
+        Ok(self
+            .procs
+            .borrow()
+            .iter()
+            .filter(|p| p.sid == sid)
+            .map(|p| p.member())
+            .collect())
+    }
+    fn group(&self, pgid: i32) -> Result<Vec<Member>, String> {
+        let mut v: Vec<Member> = self
+            .procs
+            .borrow()
+            .iter()
+            .filter(|p| p.pgid == pgid)
+            .map(|p| p.member())
+            .collect();
+        let mut reused = self.reused.borrow_mut();
+        if let Some(i) = reused.iter().position(|(g, _)| *g == pgid) {
+            v = vec![reused.remove(i).1.member()];
+        }
+        Ok(v)
+    }
+    fn kill(&self, t: Target) {
+        let pid = t.raw();
+        let mut procs = self.procs.borrow_mut();
+        let p = procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .expect("a signal to no process");
+        assert!(p.mine, "pid {pid}, another user's, signalled");
+        procs.retain(|p| p.pid != pid);
+        drop(procs);
+        self.signals.borrow_mut().push(format!("kill {pid}"));
+        self.after_signal();
+    }
+    fn killpg(&self, t: Target) {
+        let g = t.raw();
+        let mut procs = self.procs.borrow_mut();
+        assert!(
+            procs.iter().filter(|p| p.pgid == g).all(|p| p.mine),
+            "group {g}, holding another user's process, signalled"
+        );
+        procs.retain(|p| p.pgid != g);
+        drop(procs);
+        self.signals.borrow_mut().push(format!("killpg {g}"));
+        self.after_signal();
+    }
+    fn boot(&self) -> Result<String, String> {
+        Ok(BOOT.into())
+    }
+}
+
+const BOOT: &str = "2B9F2E0A-5D1C-4C61-9E5E-0D2E7C3B9A11";
+
+/// Simulated pid N: N above a base none of this process's own ids is near (Target refuses those).
+fn sim(n: i32) -> i32 {
+    let own = [
+        rustix::process::getpid().as_raw_nonzero().get(),
+        rustix::process::getpgrp().as_raw_nonzero().get(),
+        rustix::process::getsid(None).unwrap().as_raw_nonzero().get(),
+    ];
+    let base = [70_000, 80_000, 90_000]
+        .into_iter()
+        .find(|b| own.iter().all(|o| !(*b..b + 1000).contains(o)))
+        .unwrap();
+    base + n
+}
+
+/// A simulated record: session sim(0) started at 1000, its helpers sim(1) and sim(2), in DIR.
+fn sim_record(dir: &Path, helpers: &[(i32, u64)]) -> (PathBuf, Recorded) {
+    let r = Recorded {
+        sid: sim(0),
+        start: 1000,
+        boot: BOOT.into(),
+        helpers: helpers
+            .iter()
+            .map(|(n, s)| Proc {
+                pid: sim(*n),
+                start: *s,
+            })
+            .collect(),
+    };
+    let path = dir.join(RECORD);
+    write_whole(&path, r.text().as_bytes(), 0o600).unwrap();
+    (path, r)
+}
+
+/// The caller's process sim(N), started at START, in group sim(G) of session sim(0).
+fn mine(n: i32, start: u64, g: i32) -> P {
+    P {
+        pid: sim(n),
+        start,
+        pgid: sim(g),
+        sid: sim(0),
+        mine: true,
+    }
+}
+
+#[test]
+fn a_recorded_session_is_torn_down_only_while_a_recorded_helper_lives() {
+    let dir = scratch("sim-helper");
+    // a recorded helper (sim 1, its start) and a descendant: torn down, group by group, the record removed
+    let (path, _) = sim_record(&dir, &[(1, 1001), (2, 1002)]);
+    let f = Fake::new(&[mine(1, 1001, 1), mine(3, 1003, 3)]);
+    end_recorded_with(&f, &path, Duration::ZERO).unwrap();
+    assert_eq!(
+        f.signals(),
+        [format!("killpg {}", sim(1)), format!("killpg {}", sim(3))]
+    );
+    assert_eq!(read_record(&path), Ok(Record::None));
+    // the helpers gone, a descendant left (started after the supervisor): can't be told, nothing signalled
+    let (path, _) = sim_record(&dir, &[(1, 1001), (2, 1002)]);
+    let f = Fake::new(&[mine(3, 1003, 3)]);
+    let e = end_recorded_with(&f, &path, Duration::ZERO).unwrap_err();
+    assert!(
+        e.contains("no helper its record names is in it") && e.contains("nothing was signalled"),
+        "{e}"
+    );
+    assert!(f.signals().is_empty());
+    assert!(matches!(read_record(&path), Ok(Record::Session(_))));
+    // a pid a helper had, now another process (another start time): the same
+    let f = Fake::new(&[mine(1, 1500, 1)]);
+    assert!(end_recorded_with(&f, &path, Duration::ZERO).is_err());
+    assert!(f.signals().is_empty());
+    // a record with no helper (the first slice's, or a supervisor killed before its first helper's line): can't be
+    // told while the session has a member; an empty session is gone, the record removed
+    let (path, _) = sim_record(&dir, &[]);
+    let f = Fake::new(&[mine(1, 1001, 1)]);
+    let e = end_recorded_with(&f, &path, Duration::ZERO).unwrap_err();
+    assert!(e.contains("its record names no helper"), "{e}");
+    assert!(f.signals().is_empty());
+    let f = Fake::new(&[]);
+    end_recorded_with(&f, &path, Duration::ZERO).unwrap();
+    assert_eq!(read_record(&path), Ok(Record::None));
+    // the helper killed by the first round, a process forked meanwhile: later rounds need no helper
+    let (path, _) = sim_record(&dir, &[(1, 1001)]);
+    let f = Fake::new(&[mine(1, 1001, 1)]);
+    f.forked.borrow_mut().push(mine(4, 1004, 4));
+    end_recorded_with(&f, &path, Duration::ZERO).unwrap();
+    assert_eq!(
+        f.signals(),
+        [format!("killpg {}", sim(1)), format!("killpg {}", sim(4))]
+    );
+    remove(&dir);
+}
+
+#[test]
+fn a_recorded_sessions_id_held_by_another_users_leader_is_never_signalled() {
+    let dir = scratch("sim-leader");
+    let (path, _) = sim_record(&dir, &[(1, 1001)]);
+    // review H1: Terminal's login (root) leads a session with the recorded id; every member of it the caller's,
+    // started later, one even at a recorded helper's pid and start time
+    let mut login = mine(0, 5, 0);
+    login.mine = false;
+    let f = Fake::new(&[login, mine(1, 1001, 1), mine(3, 2000, 3)]);
+    let e = end_recorded_with(&f, &path, Duration::ZERO).unwrap_err();
+    assert!(
+        e.contains(&format!("pid {} is another user's process", sim(0)))
+            && e.contains("nothing was signalled"),
+        "{e}"
+    );
+    assert!(f.signals().is_empty());
+    // the leader the caller's, started at another time: the same
+    let f = Fake::new(&[mine(0, 999, 0), mine(1, 1001, 1)]);
+    let e = end_recorded_with(&f, &path, Duration::ZERO).unwrap_err();
+    assert!(e.contains("started at another time"), "{e}");
+    assert!(f.signals().is_empty());
+    // the pid the leader had, now another user's process in another session: still never told
+    let other = P {
+        pid: sim(0),
+        start: 5,
+        pgid: sim(0),
+        sid: sim(0) + 1,
+        mine: false,
+    };
+    let f = Fake::new(&[other, mine(1, 1001, 1)]);
+    assert!(end_recorded_with(&f, &path, Duration::ZERO).is_err());
+    assert!(f.signals().is_empty());
+    // a member started before the supervisor: the same
+    let f = Fake::new(&[mine(1, 1001, 1), mine(3, 999, 3)]);
+    let e = end_recorded_with(&f, &path, Duration::ZERO).unwrap_err();
+    assert!(e.contains("started before its supervisor"), "{e}");
+    assert!(f.signals().is_empty());
+    assert!(matches!(read_record(&path), Ok(Record::Session(_))));
+    remove(&dir);
+}
+
+#[test]
+fn another_users_process_in_the_session_is_never_signalled() {
+    let dir = scratch("sim-foreign");
+    let (path, _) = sim_record(&dir, &[(1, 1001)]);
+    // review L3: a setuid descendant (root) in a helper's group
+    let mut root = mine(5, 1005, 1);
+    root.mine = false;
+    let f = Fake::new(&[mine(1, 1001, 1), root]);
+    let e = end_recorded_with(&f, &path, Duration::ZERO).unwrap_err();
+    assert!(
+        e.contains(&format!("pid {} in it is another user's process", sim(5))),
+        "{e}"
+    );
+    assert!(f.signals().is_empty());
+    // the live leader (sim 0): the group holding it is never killpg'd; the caller's members of it, one by one; then
+    // the session is kept, saying why
+    let f = Fake::new(&[mine(1, 1001, 1), mine(2, 1002, 2), root]);
+    let e = teardown_with(&f, sim(0), &mut || {}, Duration::ZERO).unwrap_err();
+    assert!(
+        e.contains(&format!("holds pid {}, another user's process", sim(5))) && e.contains("not signalled"),
+        "{e}"
+    );
+    assert_eq!(
+        f.signals(),
+        [format!("killpg {}", sim(2)), format!("kill {}", sim(1))]
+    );
+    // none: gone
+    let f = Fake::new(&[mine(1, 1001, 1), mine(6, 1006, 0)]);
+    teardown_with(&f, sim(0), &mut || {}, Duration::ZERO).unwrap();
+    assert_eq!(
+        f.signals(),
+        [format!("killpg {}", sim(1)), format!("kill {}", sim(6))]
+    );
+    remove(&dir);
+}
+
+#[test]
+fn a_group_whose_id_was_taken_again_since_it_was_listed_is_skipped() {
+    let dir = scratch("sim-reused");
+    // review L4: group sim 3 emptied after it was listed, its id now another session's group
+    let (path, _) = sim_record(&dir, &[(1, 1001)]);
+    let f = Fake::new(&[mine(1, 1001, 1), mine(3, 1003, 3)]);
+    let elsewhere = P {
+        pid: sim(3),
+        start: 9000,
+        pgid: sim(3),
+        sid: sim(3),
+        mine: true,
+    };
+    f.reused.borrow_mut().push((sim(3), elsewhere));
+    end_recorded_with(&f, &path, Duration::ZERO).unwrap();
+    // the first round skipped it; the next listed it again (still the session's) and killed it
+    assert_eq!(
+        f.signals(),
+        [format!("killpg {}", sim(1)), format!("killpg {}", sim(3))]
+    );
+    // another user's now: skipped too
+    let (path, _) = sim_record(&dir, &[(1, 1001)]);
+    let f = Fake::new(&[mine(1, 1001, 1), mine(3, 1003, 3)]);
+    let theirs = P {
+        pid: sim(3),
+        start: 9000,
+        pgid: sim(3),
+        sid: sim(3),
+        mine: false,
+    };
+    f.reused.borrow_mut().push((sim(3), theirs));
+    end_recorded_with(&f, &path, Duration::ZERO).unwrap();
+    assert_eq!(
+        f.signals(),
+        [format!("killpg {}", sim(1)), format!("killpg {}", sim(3))]
+    );
+    // the live leader's teardown: the same, its members then killed one by one while they are the processes listed
+    let f = Fake::new(&[mine(3, 1003, 3)]);
+    f.reused.borrow_mut().push((sim(3), elsewhere));
+    teardown_with(&f, sim(0), &mut || {}, Duration::ZERO).unwrap();
+    assert_eq!(f.signals(), [format!("kill {}", sim(3))]);
+    remove(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the record's helpers, for real
+
+#[test]
+fn the_record_names_each_helper_and_a_session_whose_helpers_are_gone_cant_be_told() {
+    let dir = scratch("helpers-gone");
+    let mut s = start(
+        &dir,
+        &[
+            sh(&dir, "echo $$ > a.pid; exec /bin/sleep 600"),
+            // leaves a descendant in the session, then exits once told to (a file, no signal)
+            sh(
+                &dir,
+                "/bin/sleep 600 & echo $! > d.pid; echo $$ > b.pid; while [ ! -e stop ]; do /bin/sleep 0.05; done",
+            ),
+        ],
+    )
+    .unwrap();
+    let r = recorded(&dir);
+    let (a, b, d) = (
+        pid_in(&dir, "a.pid"),
+        pid_in(&dir, "b.pid"),
+        pid_in(&dir, "d.pid"),
+    );
+    assert_eq!(
+        r.helpers,
+        [
+            Proc {
+                pid: a,
+                start: facts(a).start
+            },
+            Proc {
+                pid: b,
+                start: facts(b).start
+            }
+        ]
+    );
+    assert_ours(&r, &[]);
+    procs::kill(Target::new(r.sid).unwrap(), Signal::KILL).unwrap();
+    exited(&mut s);
+    // a lives: torn down from the record would be allowed; first, a ends (the test's own, in its session) and b exits
+    assert_ours(&r, &[]);
+    procs::kill(Target::new(a).unwrap(), Signal::KILL).unwrap();
+    fs::write(dir.join("stop"), "").unwrap();
+    for _ in 0..250 {
+        if facts_or_none(a).is_none() && facts_or_none(b).is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(facts_or_none(a).is_none() && facts_or_none(b).is_none());
+    // only d, no recorded helper: can't be told, nothing signalled, the record kept
+    let e = end_recorded(&dir.join(RECORD)).unwrap_err();
+    assert!(
+        e.contains("no helper its record names is in it") && e.contains("nothing was signalled"),
+        "{e}"
+    );
+    assert_eq!(facts(d).sid, r.sid);
+    assert_eq!(read_record(&dir.join(RECORD)), Ok(Record::Session(r.clone())));
+    // the first slice's record of the same session: names no helper, the same
+    let first = Recorded {
+        helpers: vec![],
+        ..r.clone()
+    };
+    write_whole(&dir.join(RECORD), first.text().as_bytes(), 0o600).unwrap();
+    let e = end_recorded(&dir.join(RECORD)).unwrap_err();
+    assert!(e.contains("its record names no helper"), "{e}");
+    assert_eq!(facts(d).sid, r.sid);
+    // d, the test's own: ended by the test, by pid, once checked; the empty session is gone, the record removed
+    let df = facts(d);
+    assert!(df.sid == r.sid && df.start >= r.start);
+    assert_eq!(procs::exe(d).as_deref(), Some(Path::new("/bin/sleep")));
+    procs::kill(Target::new(d).unwrap(), Signal::KILL).unwrap();
+    for _ in 0..250 {
+        if facts_or_none(d).is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    end_recorded(&dir.join(RECORD)).unwrap();
+    assert_eq!(read_record(&dir.join(RECORD)), Ok(Record::None));
+    drop(s);
+    remove(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// msb clients registered as sandbox-exec (review M2)
+
+/// DIR/sandbox-exec, a stand-in: waits MS milliseconds, then execs the rest of its arguments (as sandbox-exec execs
+/// msb, keeping its pid and start time); None without a C compiler.
+fn fake_sandbox(dir: &Path) -> Option<PathBuf> {
+    let src = dir.join("sandbox.c");
+    fs::write(
+        &src,
+        "#include <stdlib.h>\n#include <unistd.h>\n\
+         int main(int c, char **v) { usleep(atoi(v[1]) * 1000); execv(v[2], v + 2); return 127; }\n",
+    )
+    .unwrap();
+    let out = dir.join("sandbox-exec");
+    match Command::new("cc").arg("-o").arg(&out).arg(&src).status() {
+        Ok(st) if st.success() => Some(out),
+        _ => {
+            eprintln!("no C compiler (cc): the fake sandbox-exec can't be built, so this test is skipped");
+            None
+        }
+    }
+}
+
+#[test]
+fn a_client_registered_as_sandbox_exec_is_ended_with_the_session() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let dir = scratch("sandbox");
+    let Some(msb) = crate::machine::tests::fake_msb(&dir) else {
+        return;
+    };
+    let Some(sandbox) = fake_sandbox(&dir) else { return };
+    let held = lock(&dir);
+    let mut s = Session::start_with(&pot_msb(), &dir, &held, Some(&msb), Some(&sandbox), &[]).unwrap();
+    let spawn = |ms: &str, prog: &Path, args: &[&str]| {
+        Command::new(&sandbox)
+            .arg(ms)
+            .arg(prog)
+            .args(args)
+            .spawn()
+            .unwrap()
+    };
+    let exec = ["exec", "pot-7446-dead001f"];
+    // registered right after its spawn, while it is sandbox-exec: one that becomes the pinned msb, one that is
+    // sandbox-exec still at the end, one that becomes another program (never signalled)
+    let mut becomes_msb = spawn("300", &msb, &exec);
+    let mut stays = spawn("60000", &msb, &exec);
+    let mut other = spawn("300", Path::new("/bin/sleep"), &["600"]);
+    let t = Instant::now();
+    for c in [&becomes_msb, &stays, &other] {
+        s.register(c.id()).unwrap();
+    }
+    assert!(t.elapsed() < Duration::from_millis(100), "register waited");
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        procs::exe(i32::try_from(becomes_msb.id()).unwrap()).as_deref(),
+        Some(msb.as_path())
+    );
+    s.end().unwrap();
+    assert_eq!(becomes_msb.wait().unwrap().signal(), Some(15));
+    assert_eq!(stays.wait().unwrap().signal(), Some(15));
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
     remove(&dir);
 }
