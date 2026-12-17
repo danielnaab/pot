@@ -42,7 +42,11 @@ expect() { local d=$1; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 refuse() { local d=$1; shift; if "$@"; then fail "$d"; else pass "$d"; fi; }
 quiet() { "$@" >/dev/null 2>&1; }
 # ran <description> <command...>: the command must succeed; its output (both streams) in $out
-ran() { local d=$1; shift; if out=$("$@" 2>&1); then pass "$d"; else echo "$out" >&2; fail "$d"; fi; }
+# (with stdout_of, its stdout alone; its stderr, shown on a failure, in $work/stderr)
+ran() {
+  local d=$1; shift; rm -f "$work/stderr"
+  if out=$("$@" 2>&1); then pass "$d"; else echo "$out" >&2; [ ! -s "$work/stderr" ] || cat "$work/stderr" >&2; fail "$d"; fi
+}
 # refused <description> <command...>: the command must fail; its output (both streams) in $out
 refused() { local d=$1; shift; if out=$("$@" 2>&1); then echo "$out" >&2; fail "$d"; else pass "$d"; fi; }
 # has TEXT: $out holds TEXT as a whole line; holds TEXT: anywhere
@@ -78,7 +82,8 @@ valid_lines() {
   [ "$n" -gt 0 ] || { echo "valid_lines: no lines in $*" >&2; return 1; }
   valid "$s" "$d"/*.json
 }
-# stdout_of CMD...: CMD's stdout alone (its stderr in $work/stderr), for ran: a JSON document to parse
+# stdout_of CMD...: CMD's stdout alone (its stderr in $work/stderr), for ran: a JSON document to parse, or a value to
+# compare that a warning on stderr (nix's) must not change
 stdout_of() { "$@" 2>"$work/stderr"; }
 # exit_of CMD...: CMD's exit status, printed (its output in $work/exit.out)
 exit_of() { local rc=0; "$@" >"$work/exit.out" 2>&1 || rc=$?; echo "$rc"; }
@@ -293,7 +298,7 @@ sec_kits() {
   expect "has the kit's recipe, its words quoted" holds 'exec "{{tools}}/bin/kk-tool" '"'"'--all'"'"' "$@"'
   expect "and the producer's own" holds 'exec "{{tools}}/bin/hello" '"'"'-g'"'"' '"'"'hi'"'"' "$@"'
   expect "with its description" has "# The producer's own"
-  ran "kits: passthru.kitsJust is the same text, without a build" nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs;
+  ran "kits: passthru.kitsJust is the same text, without a build" stdout_of nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs;
     scions.kk = { file = \"scions/kk/kit.nix\"; kit = { commands.kk-tool.program = \"/bin/true\"; recipes.kk = \"kk-tool --all\"; }; };
     recipes.mine = { run = \"hello -g hi\"; description = \"The producer's own\"; }; }).passthru.kitsJust"
   expect "byte for byte" test "$out" = "$(cat "$b/kits.just")"
@@ -324,15 +329,19 @@ sec_kits() {
   refused "kits: claude-code's provider and region" nix eval --impure --json --expr "$ex (p.kits.claude-code { inherit pkgs; provider = \"bedrock\"; region = \"us-east-1\"; }).version"
   expect "names api" holds 'pot.kits.claude-code: provider and region are gone (v2.17.0): api = pot.apis.bedrock { region = "…"; } (or pot.apis.anthropic)'
   # pot.apis.gateway takes an https url on 443 (the kit reaches its host there)
-  ran "kits: pot.apis.gateway" nix eval --impure --raw --expr "$ex (p.kits.claude-code { inherit pkgs; api = p.apis.gateway { url = \"https://llm.example.test/\"; }; }).env.set.ANTHROPIC_BASE_URL"
+  ran "kits: pot.apis.gateway" stdout_of nix eval --impure --raw --expr "$ex (p.kits.claude-code { inherit pkgs; api = p.apis.gateway { url = \"https://llm.example.test/\"; }; }).env.set.ANTHROPIC_BASE_URL"
   expect "sets the base URL under /anthropic" test "$out" = "https://llm.example.test/anthropic"
   refused "kits: a gateway url that is not https" nix eval --impure --json --expr "$ex (p.apis.gateway { url = \"http://llm.example.test\"; }).url"
   expect "names the form" holds 'pot.apis.gateway: url = "http://llm.example.test": give https://HOST[/PATH] (pot reaches HOST on port 443)'
   refused "kits: a gateway url on another port" nix eval --impure --json --expr "$ex (p.apis.gateway { url = \"https://llm.example.test:8443\"; }).url"
   expect "is refused the same way" holds 'pot.apis.gateway: url = "https://llm.example.test:8443": give https://HOST[/PATH] (pot reaches HOST on port 443)'
   # pot phase 2: a root offers the container backend (container = { engine; program; image; }), and may make it the
-  # default (defaultBackend); what it names is checked as the root evaluates
-  local mr="$ex (p.lib.mkRoot { inherit pkgs;"
+  # default (defaultBackend); what it names is checked as the root evaluates. The container backend is Linux's (on
+  # Darwin mkRoot refuses it, below): on Darwin these roots are the same machine's Linux twin's, evaluated, not built
+  local lsys=$sys
+  [ "$(uname)" != Darwin ] || lsys="${sys%-darwin}-linux"
+  local lx="let p = builtins.getFlake \"path:$pot\"; pkgs = p.inputs.nixpkgs.legacyPackages.$lsys; in"
+  local mr="$lx (p.lib.mkRoot { inherit pkgs;"
   ran "kits: a root that offers the container backend" stdout_of nix eval --impure --json --expr "$mr container = { engine = \"podman\"; program = \"/x/podman\"; }; }).passthru.root"
   expect "names it, its kind and its engine" test "$(jq -c '.backends.container | {kind, engine}' <<<"$out")" = '{"kind":"container","engine":"podman"}'
   expect "beside bubblewrap, still the default" test "$(jq -r '[(.backends | keys | join(" ")), .defaultBackend] | join(";")' <<<"$out")" = "bubblewrap container;bubblewrap"
@@ -341,9 +350,9 @@ sec_kits() {
   # QA B2: the root always pins the engine, which pot never looks up on PATH (a program a run could plant there):
   # podman's default is the root's nixpkgs podman; docker's must be named; a program is absolute or a package
   ran "kits: podman with no program" stdout_of nix eval --impure --raw --expr "$mr container.engine = \"podman\"; }).passthru.root.backends.container.enginePath"
-  expect "is the root's nixpkgs podman" test "$out" = "$(nix eval --impure --raw --expr "$ex pkgs.podman.outPath" 2>/dev/null)/bin/podman"
+  expect "is the root's nixpkgs podman" test "$out" = "$(nix eval --impure --raw --expr "$lx pkgs.podman.outPath" 2>/dev/null)/bin/podman"
   ran "kits: a package as the program" stdout_of nix eval --impure --raw --expr "$mr container = { engine = \"docker\"; program = pkgs.docker-client; }; }).passthru.root.backends.container.enginePath"
-  expect "is its bin/ENGINE" test "$out" = "$(nix eval --impure --raw --expr "$ex pkgs.docker-client.outPath" 2>/dev/null)/bin/docker"
+  expect "is its bin/ENGINE" test "$out" = "$(nix eval --impure --raw --expr "$lx pkgs.docker-client.outPath" 2>/dev/null)/bin/docker"
   refused "kits: docker with no program" nix eval --impure --raw --expr "$mr container.engine = \"docker\"; }).drvPath"
   expect "names what to give" holds 'pot.lib.mkRoot: container.program: give docker'"'"'s program (pkgs.docker-client, or an absolute path such as "/run/current-system/sw/bin/docker"): pot never runs an engine it finds on PATH'
   refused "kits: a program that is not an absolute path" nix eval --impure --raw --expr "$mr container = { engine = \"podman\"; program = \"podman\"; }; }).drvPath"
@@ -502,13 +511,13 @@ STUB
   ran "pot: and a root with no agent kit" nix build -o "$work/sbr0" "path:$r#packages.$sys.pot0"
   ran "pot: and one whose nix binding lacks trustDaemon" nix build -o "$work/sbrnt" "path:$r#packages.$sys.potnt"
   ran "pot: on aarch64-darwin, the root evaluates" nix eval --raw "path:$r#packages.aarch64-darwin.pot.drvPath"
-  ran "and it is darwin's" nix eval --json "path:$r#packages.aarch64-darwin.pot.passthru.root.darwin"
+  ran "and it is darwin's" stdout_of nix eval --json "path:$r#packages.aarch64-darwin.pot.passthru.root.darwin"
   expect "(its backend is Seatbelt)" has "true"
-  ran "pot: the default root" nix eval --raw "path:$pot#packages.$sys.default.drvPath"
-  expect "is packages.pot too" test "$out" = "$(nix eval --raw "path:$pot#packages.$sys.pot.drvPath")"
-  ran "pot: apps.default" nix eval --raw "path:$pot#apps.$sys.default.program"
+  ran "pot: the default root" stdout_of nix eval --raw "path:$pot#packages.$sys.default.drvPath"
+  expect "is packages.pot too" test "$out" = "$(nix eval --raw "path:$pot#packages.$sys.pot.drvPath" 2>/dev/null)"
+  ran "pot: apps.default" stdout_of nix eval --raw "path:$pot#apps.$sys.default.program"
   expect "runs pot" holds "/bin/pot"
-  ran "pot: apps.pot" nix eval --raw "path:$pot#apps.$sys.pot.program"
+  ran "pot: apps.pot" stdout_of nix eval --raw "path:$pot#apps.$sys.pot.program"
   expect "is the same" holds "/bin/pot"
 
   # macOS: the Seatbelt backend's runs (pot_seatbelt); the rest of this section is bubblewrap's
@@ -2629,6 +2638,10 @@ EOF
   done
 
   # the root: an agent kit with reach (network, a variable); bubblewrap from the test's nixpkgs
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip nest: runs (bubblewrap's, which is Linux's; the pot section's Seatbelt runs cover wrapped commands on macOS)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip nest: runs (bubblewrap can't create an unprivileged user namespace here)"
@@ -3317,8 +3330,12 @@ done
 STUB
   (cd "$r" && quiet nix flake lock)
   ran "pi: a root with the pi kit builds" nix build -o "$work/pir" "path:$r#packages.$sys.pot"
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip pi: runs (bubblewrap's, which is Linux's)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
-  if [ "$(uname)" = Darwin ] || ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
+  if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip pi: runs (bubblewrap's, which need an unprivileged user namespace)"
     return 0
   fi
@@ -3513,6 +3530,10 @@ PROBE
 # in the work directory, never the person's own.
 sec_rollback() {
   local from=${POT_ROLLBACK_FROM:-github:danielnaab/graft/v2.21.0}
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip rollback (its runs are bubblewrap's, which is Linux's)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip rollback (bubblewrap can't create an unprivileged user namespace here)"
