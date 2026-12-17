@@ -3645,15 +3645,22 @@ EOF
 # paths go through its short links, 51 bytes at most), no nix relay (the nix binding is refused there), and the repo
 # kit's own package refused (refuse-only: only the root's standard set runs, as its Linux builds).
 msb_reap() {
-  local f n
+  local f n p exe
   for f in "${msb_state:-$work/mstate}"/runs/*/msb/name; do
     [ -f "$f" ] || continue
     n=$(cat "$f")
     case "$n" in
       pot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*)
         # Linux: each run's holder names its VM; macOS: its msb machine does (machine … --name NAME)
+        # (macOS: by pid, each candidate only while its executable is the root's pinned msb, msb_bin, its real path;
+        # none before the root is built)
         if [ "$sys" = aarch64-darwin ]; then
-          pkill -KILL -f -- "machine .*--name $n( |\$)" 2>/dev/null || true
+          [ -n "${msb_bin:-}" ] || continue
+          for p in $(pgrep -U "$(id -u)" -f -- "machine .*--name $n( |\$)" 2>/dev/null); do
+            exe=$(/usr/sbin/lsof -a -p "$p" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+            [ "$exe" = "$msb_bin" ] || continue
+            kill -KILL "$p" 2>/dev/null || true
+          done
         else
           pkill -KILL -f -- "POT_MSB_VM $n " 2>/dev/null || true
         fi ;;
@@ -3684,7 +3691,7 @@ sec_msb() {
       return 0 ;;
   esac
   # the runs' state: on macOS a short folder of its own (msb's sockets, through STATEDIR/m, must fit 104 bytes)
-  msb_state=$work/mstate
+  msb_state=$work/mstate msb_bin=""
   [ -z "$mac" ] || msb_state=$(mktemp -d /tmp/pmsb.XXXXXX)
   # a failed case exits through fail: every VM of this section's runs is reaped then, before the work folder goes
   # (each run's holder names its VM on its command line: --setenv POT_MSB_VM NAME, NAME from msb/name)
@@ -3714,6 +3721,14 @@ sec_msb() {
 EOF
   (cd "$r" && quiet nix flake lock)
   ran "msb: a root offering the msb backend builds" nix build -o "$work/mr" "path:$r#packages.$sys.pot"
+  if [ -n "$mac" ]; then
+    # the pinned msb's real path, which msb_reap's kills check each machine's executable against
+    local mm mb
+    mm=$(grep -o '/nix/store/[^ ]*-pot-root-[^ ]*\.json' "$(readlink -f "$work/mr/bin/pot")" | head -1)
+    mb=$(jq -r .backends.msb.program "$mm")
+    msb_bin=$(realpath "$(jq -r .msb "$(grep -o -- '--config [^ ]*' "$mb" | cut -d' ' -f2)")")
+    expect "msb: its msb is a file" test -f "$msb_bin"
+  fi
   refused "msb: a root whose msb context is not a clone does not" nix build --no-link "path:$r#packages.$sys.inplace"
   expect "it says why" holds 'contexts: vmw: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")'
   # shellcheck disable=SC2317 # run through ran, expect and refuse
