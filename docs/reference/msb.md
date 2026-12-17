@@ -553,7 +553,9 @@ already collected kept; pot leaves the run's `after` pending, shows the line, an
 - the collect is still incomplete: an item failed again (`the collect is still incomplete (its disk is kept): FILE
   failed: …`);
 - the run's holder could not be started, or the recorded one could not be joined though it may still run (`the
-  run's holder (pid N) could not be joined, so it is kept: …`): nothing replaces it or its record.
+  run's holder (pid N) could not be joined, so it is kept: …`): nothing replaces it or its record. A holder caught
+  exiting (its PID 1 killed, the kernel still ending its namespace, or PID 1's exit not yet reaped) can't be joined
+  either, its sleep gone; it is gone, and replaced, only once PID 1's pidfd reports the exit, awaited up to 10 s.
 
 **Final**, then the event: every item collected (or `none`), an item over its cap (collecting again would find the
 same), or msb listing the VMs without it (`gone: msb has no such VM`, what was collected before kept). Its plan gone
