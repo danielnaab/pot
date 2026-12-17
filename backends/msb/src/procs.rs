@@ -95,6 +95,9 @@ pub enum Read {
     Gone,
     /// Another user's: never one of the caller's.
     Other,
+    /// There, but libproc refuses to read it (why): another user's, or one of the caller's that exec'd a setuid
+    /// program (`/bin/ps`, say) since it was listed. Never signalled; each caller says what it means for it.
+    Unread(String),
 }
 
 /// The caller's effective uid.
@@ -148,18 +151,18 @@ fn bsd(pid: i32) -> Result<Bsd, String> {
     }))
 }
 
-/// PID's facts, or why there are none.
+/// PID's facts, or why there are none: [`Read::Unread`] when it is there but can't be read, for the caller to judge.
 ///
 /// # Errors
 ///
-/// It is there but can't be read (the message says why).
+/// Its session can't be read, or its group is out of range.
 pub fn facts(pid: i32) -> Result<Read, String> {
-    match bsd(pid)? {
-        Bsd::Gone => Ok(Read::Gone),
-        Bsd::Mine(f) => Ok(Read::Facts(f)),
-        Bsd::Other => Ok(Read::Other),
-        Bsd::Unread(e) => Err(e),
-    }
+    Ok(match bsd(pid)? {
+        Bsd::Gone => Read::Gone,
+        Bsd::Mine(f) => Read::Facts(f),
+        Bsd::Other => Read::Other,
+        Bsd::Unread(e) => Read::Unread(e),
+    })
 }
 
 /// A live process of any user's, as the helpers' supervisor reads it.

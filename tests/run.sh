@@ -3644,11 +3644,13 @@ EOF
 # On Apple-silicon macOS (aarch64-darwin, sysctl kern.hv_support 1) the same, with a short stateDir (msb's socket
 # paths go through its short links, 51 bytes at most), no nix relay (the nix binding is refused there), and the repo
 # kit's own package refused (refuse-only: only the root's standard set runs, as its Linux builds).
+# It runs in the EXIT trap, where errexit still applies: no command in it may fail it part-way (review round 3, M2),
+# so each one that can fail (a name file gone, a candidate exited, no txt entry) moves on to the next.
 msb_reap() {
-  local f n p exe
+  local f n p txt
   for f in "${msb_state:-$work/mstate}"/runs/*/msb/name; do
     [ -f "$f" ] || continue
-    n=$(cat "$f")
+    n=$(cat "$f" 2>/dev/null) || continue
     case "$n" in
       pot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*)
         # Linux: each run's holder names its VM; macOS: its msb machine does (machine … --name NAME)
@@ -3657,8 +3659,10 @@ msb_reap() {
         if [ "$sys" = aarch64-darwin ]; then
           [ -n "${msb_bin:-}" ] || continue
           for p in $(pgrep -U "$(id -u)" -f -- "machine .*--name $n( |\$)" 2>/dev/null); do
-            exe=$(/usr/sbin/lsof -a -p "$p" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
-            [ "$exe" = "$msb_bin" ] || continue
+            # any of its txt entries, not the first; exited, or none: not one (lsof's whole output is read first, so
+            # no grep can cut lsof off with SIGPIPE, which pipefail would take for a failure)
+            txt=$(/usr/sbin/lsof -a -p "$p" -d txt -Fn 2>/dev/null) || continue
+            grep -qxF "n$msb_bin" <<<"$txt" || continue
             kill -KILL "$p" 2>/dev/null || true
           done
         else
@@ -3695,7 +3699,7 @@ sec_msb() {
   [ -z "$mac" ] || msb_state=$(mktemp -d /tmp/pmsb.XXXXXX)
   # a failed case exits through fail: every VM of this section's runs is reaped then, before the work folder goes
   # (each run's holder names its VM on its command line: --setenv POT_MSB_VM NAME, NAME from msb/name)
-  trap 'msb_reap; [ -n "${KEEP:-}" ] || rm -rf "$work"; case "$msb_state" in /tmp/pmsb.*) [ -n "${KEEP:-}" ] || rm -rf "$msb_state" ;; esac' EXIT
+  trap 'msb_reap || true; [ -n "${KEEP:-}" ] || rm -rf "$work"; case "$msb_state" in /tmp/pmsb.*) [ -n "${KEEP:-}" ] || rm -rf "$msb_state" ;; esac' EXIT
   prov smb && release smb v1.0.0
   local c=$work/mc && mkdir -p "$c" && git_ -C "$c" init -q && cd "$c"
   echo "# vm" > README.md

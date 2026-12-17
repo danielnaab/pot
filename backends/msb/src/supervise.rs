@@ -750,11 +750,16 @@ impl Supervisor {
             let pid = i32::try_from(c.id()).map_err(|_| format!("pid {}", c.id()))?;
             self.children.push(c);
             // its unreaped child: the pid is its until reaped; gone already (exited): nothing to record
-            if let Read::Facts(f) = procs::facts(pid)? {
-                r.helpers.push(Proc { pid, start: f.start });
-                write_whole(&record, r.text().as_bytes(), 0o600)
-                    .map_err(|e| format!("{}: {e}", record.display()))?;
-                self.record = Some((record.clone(), r.clone()));
+            match procs::facts(pid)? {
+                Read::Facts(f) => {
+                    r.helpers.push(Proc { pid, start: f.start });
+                    write_whole(&record, r.text().as_bytes(), 0o600)
+                        .map_err(|e| format!("{}: {e}", record.display()))?;
+                    self.record = Some((record.clone(), r.clone()));
+                }
+                // a helper there but unrecordable fails the start, as before (review round 3, M1)
+                Read::Unread(e) => return Err(format!("helper {}: {e}", h.argv[0])),
+                Read::Gone | Read::Other => {}
             }
         }
         self.wait_sockets(&spec.helpers)?;

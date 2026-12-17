@@ -219,7 +219,8 @@ impl Seatbelt {
     ///
     /// A machine still runs, or the caller's processes can't be read.
     pub fn wait_machine(&self, name: &str) -> Result<(), String> {
-        let left = crate::machine::find(&self.msb, name)?;
+        let left =
+            crate::machine::find(&self.msb, name).map_err(|e| format!("finding the VM's machine: {e}"))?;
         if left.is_empty() {
             return Ok(());
         }
@@ -242,7 +243,8 @@ impl Seatbelt {
     ///
     /// One is still there after SIGKILL, or the caller's processes can't be read.
     pub fn end_clients(&self, name: &str) -> Result<(), String> {
-        let left = crate::machine::clients(&self.msb, name)?;
+        let left = crate::machine::clients(&self.msb, name)
+            .map_err(|e| format!("finding the VM's msb clients: {e}"))?;
         if left.is_empty() {
             return Ok(());
         }

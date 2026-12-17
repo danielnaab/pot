@@ -1658,7 +1658,10 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     // macOS: the VM's machine daemonized out of pot-msb's reach; msb returned once it runs, found by its command line
     #[cfg(target_os = "macos")]
     if let Jail::Seatbelt(s) = &vm.jail {
-        if machine::find(&s.msb, &vm.name)?.is_empty() {
+        if machine::find(&s.msb, &vm.name)
+            .map_err(|e| format!("finding the VM's machine: {e}"))?
+            .is_empty()
+        {
             return Err("msb create returned, but no machine of the VM runs".into());
         }
     }
