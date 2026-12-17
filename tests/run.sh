@@ -42,7 +42,11 @@ expect() { local d=$1; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 refuse() { local d=$1; shift; if "$@"; then fail "$d"; else pass "$d"; fi; }
 quiet() { "$@" >/dev/null 2>&1; }
 # ran <description> <command...>: the command must succeed; its output (both streams) in $out
-ran() { local d=$1; shift; if out=$("$@" 2>&1); then pass "$d"; else echo "$out" >&2; fail "$d"; fi; }
+# (with stdout_of, its stdout alone; its stderr, shown on a failure, in $work/stderr)
+ran() {
+  local d=$1; shift; rm -f "$work/stderr"
+  if out=$("$@" 2>&1); then pass "$d"; else echo "$out" >&2; [ ! -s "$work/stderr" ] || cat "$work/stderr" >&2; fail "$d"; fi
+}
 # refused <description> <command...>: the command must fail; its output (both streams) in $out
 refused() { local d=$1; shift; if out=$("$@" 2>&1); then echo "$out" >&2; fail "$d"; else pass "$d"; fi; }
 # has TEXT: $out holds TEXT as a whole line; holds TEXT: anywhere
@@ -78,7 +82,8 @@ valid_lines() {
   [ "$n" -gt 0 ] || { echo "valid_lines: no lines in $*" >&2; return 1; }
   valid "$s" "$d"/*.json
 }
-# stdout_of CMD...: CMD's stdout alone (its stderr in $work/stderr), for ran: a JSON document to parse
+# stdout_of CMD...: CMD's stdout alone (its stderr in $work/stderr), for ran: a JSON document to parse, or a value to
+# compare that a warning on stderr (nix's) must not change
 stdout_of() { "$@" 2>"$work/stderr"; }
 # exit_of CMD...: CMD's exit status, printed (its output in $work/exit.out)
 exit_of() { local rc=0; "$@" >"$work/exit.out" 2>&1 || rc=$?; echo "$rc"; }
@@ -293,7 +298,7 @@ sec_kits() {
   expect "has the kit's recipe, its words quoted" holds 'exec "{{tools}}/bin/kk-tool" '"'"'--all'"'"' "$@"'
   expect "and the producer's own" holds 'exec "{{tools}}/bin/hello" '"'"'-g'"'"' '"'"'hi'"'"' "$@"'
   expect "with its description" has "# The producer's own"
-  ran "kits: passthru.kitsJust is the same text, without a build" nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs;
+  ran "kits: passthru.kitsJust is the same text, without a build" stdout_of nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs;
     scions.kk = { file = \"scions/kk/kit.nix\"; kit = { commands.kk-tool.program = \"/bin/true\"; recipes.kk = \"kk-tool --all\"; }; };
     recipes.mine = { run = \"hello -g hi\"; description = \"The producer's own\"; }; }).passthru.kitsJust"
   expect "byte for byte" test "$out" = "$(cat "$b/kits.just")"
@@ -324,7 +329,7 @@ sec_kits() {
   refused "kits: claude-code's provider and region" nix eval --impure --json --expr "$ex (p.kits.claude-code { inherit pkgs; provider = \"bedrock\"; region = \"us-east-1\"; }).version"
   expect "names api" holds 'pot.kits.claude-code: provider and region are gone (v2.17.0): api = pot.apis.bedrock { region = "…"; } (or pot.apis.anthropic)'
   # pot.apis.gateway takes an https url on 443 (the kit reaches its host there)
-  ran "kits: pot.apis.gateway" nix eval --impure --raw --expr "$ex (p.kits.claude-code { inherit pkgs; api = p.apis.gateway { url = \"https://llm.example.test/\"; }; }).env.set.ANTHROPIC_BASE_URL"
+  ran "kits: pot.apis.gateway" stdout_of nix eval --impure --raw --expr "$ex (p.kits.claude-code { inherit pkgs; api = p.apis.gateway { url = \"https://llm.example.test/\"; }; }).env.set.ANTHROPIC_BASE_URL"
   expect "sets the base URL under /anthropic" test "$out" = "https://llm.example.test/anthropic"
   refused "kits: a gateway url that is not https" nix eval --impure --json --expr "$ex (p.apis.gateway { url = \"http://llm.example.test\"; }).url"
   expect "names the form" holds 'pot.apis.gateway: url = "http://llm.example.test": give https://HOST[/PATH] (pot reaches HOST on port 443)'
@@ -502,13 +507,13 @@ STUB
   ran "pot: and a root with no agent kit" nix build -o "$work/sbr0" "path:$r#packages.$sys.pot0"
   ran "pot: and one whose nix binding lacks trustDaemon" nix build -o "$work/sbrnt" "path:$r#packages.$sys.potnt"
   ran "pot: on aarch64-darwin, the root evaluates" nix eval --raw "path:$r#packages.aarch64-darwin.pot.drvPath"
-  ran "and it is darwin's" nix eval --json "path:$r#packages.aarch64-darwin.pot.passthru.root.darwin"
+  ran "and it is darwin's" stdout_of nix eval --json "path:$r#packages.aarch64-darwin.pot.passthru.root.darwin"
   expect "(its backend is Seatbelt)" has "true"
-  ran "pot: the default root" nix eval --raw "path:$pot#packages.$sys.default.drvPath"
-  expect "is packages.pot too" test "$out" = "$(nix eval --raw "path:$pot#packages.$sys.pot.drvPath")"
-  ran "pot: apps.default" nix eval --raw "path:$pot#apps.$sys.default.program"
+  ran "pot: the default root" stdout_of nix eval --raw "path:$pot#packages.$sys.default.drvPath"
+  expect "is packages.pot too" test "$out" = "$(nix eval --raw "path:$pot#packages.$sys.pot.drvPath" 2>/dev/null)"
+  ran "pot: apps.default" stdout_of nix eval --raw "path:$pot#apps.$sys.default.program"
   expect "runs pot" holds "/bin/pot"
-  ran "pot: apps.pot" nix eval --raw "path:$pot#apps.$sys.pot.program"
+  ran "pot: apps.pot" stdout_of nix eval --raw "path:$pot#apps.$sys.pot.program"
   expect "is the same" holds "/bin/pot"
 
   # macOS: the Seatbelt backend's runs (pot_seatbelt); the rest of this section is bubblewrap's

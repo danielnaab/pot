@@ -1073,7 +1073,7 @@ person granted. The requests are still compared: a kit that asks for more asks, 
     as after it. Up to 0.11.0 the gitlink had to be `HEAD`'s, so a commit hook run through pot asked for every
     staged move (`the gitlink is not the committed submodule`).
   - **What binds the submodule:** the files the bundle was built from, not its `HEAD`. pot copies the flake
-    directory into the store once (`nix flake metadata`, as a `path:` flake copies it), builds the bundle from that
+    directory into the store once (`nix flake prefetch`, as a `path:` flake copies it), builds the bundle from that
     copy, and judges the copy, so what is judged is what runs: a file changed on disk during or after the build
     changes nothing. If that copy is gone (collected since the build), a move asks
     (`the store copy the bundle was built from is gone (collected): start again, which builds it anew`) and is
