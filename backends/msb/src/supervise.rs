@@ -5,29 +5,39 @@
 //! `run` starts it ([`Session::start`]) with `RUNDIR/msb/run.lock`'s open file as its stdin (so the lock, which is the
 //! open file's, stays held while the supervisor lives: `after` and `cleanup` see 75 until it has exited, M3) and one
 //! end of a socket pair as its stdout, the channel both ways. It calls `setsid`, reads the helpers to start (one JSON
-//! line, [`Spec`]), writes `msb/helpers-session` (0600, whole: `session SID START BOOT`, its pid, which is the
+//! line, [`Spec`]), writes `msb/helpers-session` (0600, whole, renamed into place: [`Recorded`], its pid, which is the
 //! session's id, its start time in microseconds, `kern.bootsessionuuid`), starts each helper as its child, each in a
-//! process group of its own in the session, waits for their sockets and answers `ready SID`. Then `client PID` lines
-//! register each msb client `run` starts (M2). The channel's end (EOF: `run` ended it, or `run` is gone) or SIGTERM
-//! ends it: the registered clients that are still the same process (the pinned msb, the same start time) get SIGTERM,
-//! then SIGKILL after 2 s, and the session is torn down. Then it answers `gone` (and removes the record) or `kept WHY`
-//! (and keeps it), and exits.
+//! process group of its own in the session, writing the record again with each helper's pid and start time as it
+//! starts, waits for their sockets and answers `ready SID`. Then `client PID` lines register each msb client `run`
+//! starts, right after its spawn, while it runs sandbox-exec (which execs the pinned msb, keeping its pid and start
+//! time) or the pinned msb (M2). The channel's end (EOF: `run` ended it, or `run` is gone) or SIGTERM ends it: the
+//! registered clients that are still the same process (the same start time, running the pinned msb or sandbox-exec
+//! still) get SIGTERM, then SIGKILL after 2 s, and the session is torn down. Then it answers `gone` (and removes the
+//! record) or `kept WHY` (and keeps it), and exits.
 //!
-//! **Teardown, live leader** ([`teardown`]): list the caller's processes in the session; SIGKILL each process group
-//! but the supervisor's own, and the members of its own group one by one; again, every 50 ms, until none but the
-//! supervisor is left, 10 s at most (M6). A descendant that moved to a group of its own, or forks while the teardown
-//! runs, is in the session still, and caught by a later round. One that called `setsid` itself has left the session,
-//! and is not torn down (documented).
+//! Sessions and groups are listed with every user's processes in them (review L3): another user's process (a setuid
+//! descendant), or one libproc can't read, is never signalled, nor a group that holds one, and it keeps the session.
+//! Each group is read again immediately before its `killpg` and skipped when it no longer holds only the session's
+//! processes (L4).
 //!
-//! **Teardown from the record** ([`end_recorded`], the supervisor gone: SIGKILLed): only while the boot session is the
-//! recorded one, the session's leader, if there, has the recorded start time, and every process in the session started
-//! at or after it (H1: a session id names nothing once its last member is gone, and could be taken again); else
-//! whether the session is the run's can't be told, and nothing is signalled. A record of another boot is a session
-//! already gone.
+//! **Teardown, live leader** ([`teardown_with`]): list the session; SIGKILL each process group but the supervisor's
+//! own, and the members of its own group (and of a group holding another user's process) one by one, each while it is
+//! still the process listed; again, every 50 ms, until none of the caller's but the supervisor is left, 10 s at most
+//! (M6). A descendant that moved to a group of its own, or forks while the teardown runs, is in the session still,
+//! and caught by a later round. One that called `setsid` itself has left the session, and is not torn down
+//! (documented).
+//!
+//! **Teardown from the record** ([`end_recorded`], [`judge`]: the supervisor killed with SIGKILL): only while the boot
+//! session is the recorded one; the process at the recorded session id, whoever's, if there, is the caller's with the
+//! recorded start time; every process in the session is the caller's and started at or after it; and, at the first
+//! look, a helper the record names is in it at its recorded start time (H1: a session id names nothing once its last
+//! member is gone, and could be taken again, even by a root `login`). Else whether the session is the run's can't be
+//! told, and nothing is signalled. A record of another boot, or an empty session, is a session already gone.
 //!
 //! Every signal goes through [`Target`], which refuses 0, 1, negative values and the caller's own pid, group and
 //! session.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::fd::OwnedFd;
@@ -43,7 +53,7 @@ use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 
 use crate::machine::Proc;
-use crate::procs::{self, Read, Target};
+use crate::procs::{self, Member, Read, Target};
 
 /// `msb/helpers-session`: the supervisor's record.
 pub const RECORD: &str = "helpers-session";
@@ -70,47 +80,86 @@ pub struct Helper {
     pub sockets: Vec<PathBuf>,
 }
 
-/// What `run` sends first: the pinned msb (a registered client must be it) and the helpers.
+/// What `run` sends first: the pinned msb and the sandbox-exec that starts it (a registered client must run one of
+/// them), and the helpers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Spec {
     msb: Option<PathBuf>,
+    sandbox: Option<PathBuf>,
     helpers: Vec<Helper>,
 }
 
-/// The record's line: the session's id (the supervisor's pid), the supervisor's start time, the boot session.
+/// The sandbox-exec every msb client starts as (it execs the pinned msb once the profile is applied, keeping its pid
+/// and start time).
+pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The record: the session's id (the supervisor's pid), the supervisor's start time, the boot session, and each
+/// helper the supervisor started, by its pid and start time (review H1: what ties the session to the run once its
+/// leader is gone).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recorded {
     pub sid: i32,
     pub start: u64,
     pub boot: String,
+    pub helpers: Vec<Proc>,
 }
 
 impl Recorded {
+    /// Its text: `session SID START BOOT`, then one `helper PID START` line for each helper.
     #[must_use]
-    pub fn line(&self) -> String {
-        format!("session {} {} {}\n", self.sid, self.start, self.boot)
+    pub fn text(&self) -> String {
+        let mut t = format!("session {} {} {}\n", self.sid, self.start, self.boot);
+        for h in &self.helpers {
+            let _ = writeln!(t, "helper {} {}", h.pid, h.start);
+        }
+        t
     }
 
-    /// The line [`Recorded::line`] wrote, read back strictly.
+    /// The text [`Recorded::text`] wrote, read back strictly. A record of the first slice (its first line alone) reads
+    /// as one with no helper.
     #[must_use]
     pub fn parse(s: &str) -> Option<Recorded> {
         let s = s.strip_suffix('\n')?;
-        let f: Vec<&str> = s.split(' ').collect();
+        let mut lines = s.split('\n');
+        let f: Vec<&str> = lines.next()?.split(' ').collect();
         let [tag, sid, start, boot] = f[..] else {
             return None;
         };
-        let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
-        if !digits(sid) || !digits(start) {
+        let sid = pid(sid)?;
+        let start = number(start)?;
+        if tag != "session" || !procs::is_uuid(boot) {
             return None;
         }
-        let sid: i32 = sid.parse().ok().filter(|p| *p > 1)?;
-        let start: u64 = start.parse().ok()?;
-        (tag == "session" && procs::is_uuid(boot)).then(|| Recorded {
+        let mut helpers = vec![];
+        for l in lines {
+            let f: Vec<&str> = l.split(' ').collect();
+            let ["helper", p, start] = f[..] else {
+                return None;
+            };
+            helpers.push(Proc {
+                pid: pid(p)?,
+                start: number(start)?,
+            });
+        }
+        Some(Recorded {
             sid,
             start,
             boot: boot.to_string(),
+            helpers,
         })
     }
+}
+
+/// Decimal digits alone, as a u64.
+fn number(x: &str) -> Option<u64> {
+    (!x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| x.parse().ok())
+        .flatten()
+}
+
+/// Decimal digits alone, a pid above 1.
+fn pid(x: &str) -> Option<i32> {
+    number(x).and_then(|n| i32::try_from(n).ok()).filter(|p| *p > 1)
 }
 
 /// What the record at a path holds.
@@ -138,9 +187,9 @@ pub fn read_record(path: &Path) -> Result<Record, String> {
     }
 }
 
-/// Remove the record at PATH while it still holds R's line.
+/// Remove the record at PATH while it still holds R.
 fn remove_record(path: &Path, r: &Recorded) -> Result<(), String> {
-    if read_own(path).ok().as_deref() == Some(r.line().as_bytes()) {
+    if read_own(path).ok().as_deref() == Some(r.text().as_bytes()) {
         fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
@@ -166,15 +215,23 @@ impl Session {
     /// The supervisor or a helper did not start (said why); what did start is torn down.
     pub fn start(msb_dir: &Path, lock: &fs::File, msb: &Path, helpers: &[Helper]) -> Result<Session, String> {
         let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
-        Session::start_with(&exe, msb_dir, lock, Some(msb), helpers)
+        Session::start_with(
+            &exe,
+            msb_dir,
+            lock,
+            Some(msb),
+            Some(Path::new(SANDBOX_EXEC)),
+            helpers,
+        )
     }
 
-    /// [`Session::start`], with EXE as pot-msb.
+    /// [`Session::start`], with EXE as pot-msb and SANDBOX as sandbox-exec.
     pub(crate) fn start_with(
         exe: &Path,
         msb_dir: &Path,
         lock: &fs::File,
         msb: Option<&Path>,
+        sandbox: Option<&Path>,
         helpers: &[Helper],
     ) -> Result<Session, String> {
         let record = msb_dir.join(RECORD);
@@ -202,6 +259,7 @@ impl Session {
         };
         let spec = Spec {
             msb: msb.map(Path::to_path_buf),
+            sandbox: sandbox.map(Path::to_path_buf),
             helpers: helpers.to_vec(),
         };
         let answer = s
@@ -259,7 +317,9 @@ impl Session {
         }
     }
 
-    /// Register PID, an msb client `run` started: killed at the session's end while it is still that process.
+    /// Register PID, an msb client `run` started, right after its spawn (it runs sandbox-exec, or already the pinned
+    /// msb): killed at the session's end while it is still that process. It never waits: the supervisor reads the
+    /// process when the line arrives.
     ///
     /// # Errors
     ///
@@ -317,14 +377,58 @@ impl Drop for Session {
 // ---------------------------------------------------------------------------------------------------------------
 // after's and cleanup's side
 
+/// What a teardown reads of processes and does to them: the host's ([`Host`]), or a test's, which simulates other
+/// users' processes and signals nothing.
+pub(crate) trait Procs {
+    /// PID now, whatever its user; None once it is gone.
+    fn look(&self, pid: i32) -> Result<Option<Member>, String>;
+    /// Every process in session SID, any user's, the caller excepted.
+    fn session(&self, sid: i32) -> Result<Vec<Member>, String>;
+    /// Every process in group PGID, any user's, the caller excepted.
+    fn group(&self, pgid: i32) -> Result<Vec<Member>, String>;
+    fn kill(&self, t: Target);
+    fn killpg(&self, t: Target);
+    /// `kern.bootsessionuuid`.
+    fn boot(&self) -> Result<String, String>;
+}
+
+/// This Mac's processes.
+pub(crate) struct Host;
+
+impl Procs for Host {
+    fn look(&self, pid: i32) -> Result<Option<Member>, String> {
+        procs::look(pid)
+    }
+    fn session(&self, sid: i32) -> Result<Vec<Member>, String> {
+        procs::session_members(sid)
+    }
+    fn group(&self, pgid: i32) -> Result<Vec<Member>, String> {
+        procs::group_members(pgid)
+    }
+    fn kill(&self, t: Target) {
+        let _ = procs::kill(t, Signal::KILL);
+    }
+    fn killpg(&self, t: Target) {
+        let _ = procs::killpg(t, Signal::KILL);
+    }
+    fn boot(&self) -> Result<String, String> {
+        procs::boot_session()
+    }
+}
+
 /// End the helpers' session RECORD names (a killed supervisor's, for `after` and `cleanup`): none recorded is done;
-/// a record of another boot names a session already gone (removed); else the session is torn down only while it can
-/// be told to be the run's, then the record is removed.
+/// a record of another boot names a session already gone (removed), as does an empty session; else the session is torn
+/// down only while it can be told to be the run's ([`judge`]), then the record is removed.
 ///
 /// # Errors
 ///
 /// Not confirmed gone, the record kept, saying what to do.
 pub fn end_recorded(record: &Path) -> Result<(), String> {
+    end_recorded_with(&Host, record, POLL)
+}
+
+/// [`end_recorded`], through P, looking again every POLL.
+pub(crate) fn end_recorded_with(p: &impl Procs, record: &Path, poll: Duration) -> Result<(), String> {
     let r = match read_record(record)? {
         Record::None => return Ok(()),
         Record::Other => {
@@ -335,16 +439,18 @@ pub fn end_recorded(record: &Path) -> Result<(), String> {
         }
         Record::Session(r) => r,
     };
-    if procs::boot_session()? != r.boot {
+    if p.boot()? != r.boot {
         return remove_record(record, &r);
     }
     let deadline = Instant::now() + TEARDOWN;
+    let mut first = true;
     loop {
-        let members = procs::in_session(r.sid)?;
+        let members = p.session(r.sid)?;
         if members.is_empty() {
             return remove_record(record, &r);
         }
-        untold(&r, &members).map_err(|why| {
+        let leader = p.look(r.sid)?;
+        let groups = judge(&r, leader.as_ref(), &members, first).map_err(|why| {
             format!(
                 "the helpers' session {} can't be told to be the run's ({why}): nothing was signalled; if no helper \
                  of the run's runs, remove {}",
@@ -352,46 +458,158 @@ pub fn end_recorded(record: &Path) -> Result<(), String> {
                 record.display()
             )
         })?;
+        first = false;
         if Instant::now() >= deadline {
             return Err(still(&members));
         }
-        let mut groups: Vec<i32> = members.iter().map(|m| m.pgid).collect();
-        groups.sort_unstable();
-        groups.dedup();
         for g in groups {
             let t = Target::new(g).map_err(|e| format!("the helpers' session {}: {e}", r.sid))?;
-            let _ = procs::killpg(t, Signal::KILL);
+            // read again immediately before the signal (review L4): a group that emptied since it was listed, its id
+            // taken again, is skipped
+            if p.group(g)?.iter().all(|m| recorded_member(&r, m).is_ok()) {
+                p.killpg(t);
+            }
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(poll);
     }
 }
 
-/// Why MEMBERS can't be told to be R's session, if they can't: the leader there with another start time, or a member
-/// that started before the leader did.
-fn untold(r: &Recorded, members: &[procs::Facts]) -> Result<(), String> {
+/// Whether M may be in R's session: the caller's, in it, started at or after its supervisor; else why not.
+fn recorded_member(r: &Recorded, m: &Member) -> Result<procs::Facts, String> {
+    let Some(f) = m.mine else {
+        return Err(format!(
+            "pid {} in it is another user's process, or one this user can't read",
+            m.pid
+        ));
+    };
+    if f.sid != r.sid {
+        return Err(format!("pid {} has left it", m.pid));
+    }
+    if f.start < r.start {
+        return Err(format!("pid {} in it started before its supervisor", m.pid));
+    }
+    Ok(f)
+}
+
+/// The groups of R's session to SIGKILL, read now (LEADER the process at pid `r.sid`, MEMBERS the session's), or why it
+/// can't be told to be the run's (review H1): the process at pid `r.sid`, whoever's, there with another start time
+/// than the recorded one, or not the caller's; a member not the caller's (L3), or started before the supervisor; or,
+/// on the FIRST look, no member a helper the record names, at its recorded start time. Later looks need no helper:
+/// the session was the run's at the first, and a session's id is not taken again while it has a member.
+fn judge(r: &Recorded, leader: Option<&Member>, members: &[Member], first: bool) -> Result<Vec<i32>, String> {
+    if let Some(l) = leader {
+        match l.mine {
+            None => {
+                return Err(format!(
+                    "pid {} is another user's process, or one this user can't read",
+                    l.pid
+                ));
+            }
+            Some(f) if f.start != r.start => {
+                return Err(format!(
+                    "pid {} is there, started at another time than the recorded one",
+                    l.pid
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let mut facts = vec![];
     for m in members {
-        if m.pid == r.sid && m.start != r.start {
-            return Err(format!(
-                "pid {} leads it, started at another time than the recorded one",
-                m.pid
-            ));
-        }
-        if m.start < r.start {
-            return Err(format!("pid {} in it started before its supervisor", m.pid));
-        }
+        facts.push(recorded_member(r, m)?);
     }
-    Ok(())
+    if first
+        && !facts.iter().any(|f| {
+            r.helpers.contains(&Proc {
+                pid: f.pid,
+                start: f.start,
+            })
+        })
+    {
+        return Err(if r.helpers.is_empty() {
+            "its record names no helper".to_string()
+        } else {
+            "no helper its record names is in it".to_string()
+        });
+    }
+    let mut groups: Vec<i32> = facts.iter().map(|f| f.pgid).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    Ok(groups)
 }
 
-fn still(members: &[procs::Facts]) -> String {
+fn still(members: &[Member]) -> String {
     format!(
         "the helpers' session still holds pid {} after SIGKILL; run cleanup again once they have exited",
-        members
-            .iter()
-            .map(|m| m.pid.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+        pids(members)
     )
+}
+
+fn pids(members: &[Member]) -> String {
+    members
+        .iter()
+        .map(|m| m.pid.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// SID's teardown by its live leader (this process), through P: REAP called first each round (its children reaped as
+/// they exit). Each round SIGKILLs every other group of the session whose members, read again just before (L4), are
+/// all the caller's and in the session, and one by one, each while it is still the process listed, the members of its
+/// own group and of a group that holds another user's process; every POLL, until none of the caller's but it is left,
+/// 10 s at most. Another user's process in the session (L3) is never signalled, and keeps it: not confirmed gone.
+pub(crate) fn teardown_with(
+    p: &impl Procs,
+    sid: i32,
+    reap: &mut dyn FnMut(),
+    poll: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + TEARDOWN;
+    loop {
+        reap();
+        let members = p.session(sid)?;
+        let mine: Vec<procs::Facts> = members.iter().filter_map(|m| m.mine).collect();
+        if mine.is_empty() {
+            let foreign: Vec<Member> = members.into_iter().filter(|m| m.mine.is_none()).collect();
+            if foreign.is_empty() {
+                return Ok(());
+            }
+            return Err(format!(
+                "the helpers' session {sid} holds pid {}, another user's process or one this user can't read: it was \
+                 not signalled; run cleanup once it has exited",
+                pids(&foreign)
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(still(&members));
+        }
+        let mut groups: Vec<i32> = mine.iter().map(|f| f.pgid).filter(|g| *g != sid).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        let mut one_by_one: Vec<procs::Facts> = mine.iter().filter(|f| f.pgid == sid).copied().collect();
+        for g in groups {
+            let Ok(t) = Target::new(g) else { continue };
+            let now = p.group(g)?;
+            if now.iter().all(|m| m.mine.is_some_and(|f| f.sid == sid)) {
+                if !now.is_empty() {
+                    p.killpg(t);
+                }
+            } else {
+                one_by_one.extend(mine.iter().filter(|f| f.pgid == g));
+            }
+        }
+        for f in one_by_one {
+            // still the process listed, in the session
+            if let Ok(Some(Member { mine: Some(n), .. })) = p.look(f.pid) {
+                if n.start == f.start && n.sid == sid {
+                    if let Ok(t) = Target::new(f.pid) {
+                        p.kill(t);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -415,7 +633,9 @@ pub fn main(dir: &Path) -> ExitCode {
         children: vec![],
         clients: vec![],
         msb: None,
+        sandbox: None,
         me: 0,
+        record: None,
     };
     // first, so a SIGTERM while the helpers start ends the session once they have
     let term = Arc::new(AtomicBool::new(false));
@@ -426,12 +646,10 @@ pub fn main(dir: &Path) -> ExitCode {
         Ok(x) => x,
         Err(e) => {
             // whatever started is torn down, then the record (if this supervisor wrote it) removed
-            let left = sup
-                .teardown()
-                .and_then(|()| match read_record(&dir.join(RECORD)) {
-                    Ok(Record::Session(r)) if r.sid == sup.me => remove_record(&dir.join(RECORD), &r),
-                    _ => Ok(()),
-                });
+            let left = sup.teardown().and_then(|()| match sup.record.take() {
+                Some((path, r)) => remove_record(&path, &r),
+                None => Ok(()),
+            });
             let _ = sup.say(&format!("error {e}"));
             return ExitCode::from(if left.is_ok() { 2 } else { 1 });
         }
@@ -457,8 +675,12 @@ struct Supervisor {
     clients: Vec<Proc>,
     /// The pinned msb's real path.
     msb: Option<PathBuf>,
+    /// sandbox-exec's real path.
+    sandbox: Option<PathBuf>,
     /// This process's pid: the session's id once `setsid` is done.
     me: i32,
+    /// The record as last written, and where.
+    record: Option<(PathBuf, Recorded)>,
 }
 
 impl Supervisor {
@@ -508,17 +730,22 @@ impl Supervisor {
             Err(e) => return Err(format!("the channel: {e}")),
         };
         let spec: Spec = serde_json::from_str(&spec).map_err(|e| format!("the helpers sent: {e}"))?;
-        self.msb = match &spec.msb {
-            Some(m) => Some(fs::canonicalize(m).map_err(|e| format!("the pinned msb {}: {e}", m.display()))?),
-            None => None,
+        let real = |p: &Option<PathBuf>, what: &str| match p {
+            Some(m) => fs::canonicalize(m)
+                .map(Some)
+                .map_err(|e| format!("{what} {}: {e}", m.display())),
+            None => Ok(None),
         };
+        self.msb = real(&spec.msb, "the pinned msb")?;
+        self.sandbox = real(&spec.sandbox, "sandbox-exec")?;
         let Read::Facts(f) = procs::facts(self.me)? else {
             return Err("this process can't be read".into());
         };
-        let r = Recorded {
+        let mut r = Recorded {
             sid: self.me,
             start: f.start,
             boot: procs::boot_session()?,
+            helpers: vec![],
         };
         let record = dir.join(RECORD);
         if record.symlink_metadata().is_ok() {
@@ -527,10 +754,22 @@ impl Supervisor {
                 record.display()
             ));
         }
-        write_whole(&record, r.line().as_bytes(), 0o600).map_err(|e| format!("{}: {e}", record.display()))?;
+        // written whole before any helper starts, and again (renamed into place) as each starts: a supervisor
+        // SIGKILLed between a helper's start and its line leaves that helper unrecorded, and its session can't be
+        // told to be the run's unless another recorded helper lives (H1)
+        write_whole(&record, r.text().as_bytes(), 0o600).map_err(|e| format!("{}: {e}", record.display()))?;
+        self.record = Some((record.clone(), r.clone()));
         for h in &spec.helpers {
             let c = start_helper(h)?;
+            let pid = i32::try_from(c.id()).map_err(|_| format!("pid {}", c.id()))?;
             self.children.push(c);
+            // its unreaped child: the pid is its until reaped; gone already (exited): nothing to record
+            if let Read::Facts(f) = procs::facts(pid)? {
+                r.helpers.push(Proc { pid, start: f.start });
+                write_whole(&record, r.text().as_bytes(), 0o600)
+                    .map_err(|e| format!("{}: {e}", record.display()))?;
+                self.record = Some((record.clone(), r.clone()));
+            }
         }
         self.wait_sockets(&spec.helpers)?;
         self.say(&format!("ready {}", self.me))
@@ -591,15 +830,29 @@ impl Supervisor {
         }
     }
 
-    /// PID as a client: the pinned msb's, the caller's, a pid that may be signalled.
+    /// PID as a client: the caller's, a pid that may be signalled, running sandbox-exec (which execs the pinned msb,
+    /// keeping its pid and start time) or the pinned msb itself (M2); kept by its start time.
     fn client(&self, pid: i32) -> Result<Proc, String> {
         Target::new(pid)?;
-        let msb = self.msb.as_deref().ok_or("no msb was named")?;
+        if self.msb.is_none() {
+            return Err("no msb was named".into());
+        }
         let Read::Facts(f) = procs::facts(pid)? else {
             return Err("not a live process of this user's".into());
         };
-        if procs::exe(pid).as_deref() != Some(msb) {
-            return Err("not the pinned msb".into());
+        // its executable: none for a moment while sandbox-exec execs msb
+        let mut runs = false;
+        for _ in 0..5 {
+            match procs::exe(pid) {
+                Some(e) => {
+                    runs = self.is_client_exe(&e);
+                    break;
+                }
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        if !runs {
+            return Err("runs neither sandbox-exec nor the pinned msb".into());
         }
         // the same process before and after its executable was read
         match procs::facts(pid)? {
@@ -608,10 +861,15 @@ impl Supervisor {
         }
     }
 
-    /// Whether P is still the client registered: the pinned msb, the same start time.
+    /// Whether EXE (a real path) is the pinned msb or sandbox-exec.
+    fn is_client_exe(&self, exe: &Path) -> bool {
+        [self.msb.as_deref(), self.sandbox.as_deref()].contains(&Some(exe))
+    }
+
+    /// Whether P is still the client registered: the same start time, running the pinned msb or still sandbox-exec.
     fn same_client(&self, p: Proc) -> bool {
         matches!(procs::facts(p.pid), Ok(Read::Facts(f)) if f.start == p.start)
-            && procs::exe(p.pid).as_deref() == self.msb.as_deref()
+            && procs::exe(p.pid).is_some_and(|e| self.is_client_exe(&e))
     }
 
     /// SIGTERM to every registered client that is still the same process, SIGKILL to those left after 2 s.
@@ -640,39 +898,17 @@ impl Supervisor {
             // setsid never ran: nothing was started
             return Ok(());
         }
-        teardown(self.me, &mut self.children)
-    }
-}
-
-/// SID's teardown by its live leader (this process; its CHILDREN reaped as they exit): SIGKILL each other group of the
-/// session and each other member of its own, every 50 ms, until none but it is left, 10 s at most.
-fn teardown(sid: i32, children: &mut [Child]) -> Result<(), String> {
-    let deadline = Instant::now() + TEARDOWN;
-    loop {
-        for c in children.iter_mut() {
-            let _ = c.try_wait();
-        }
-        let members = procs::in_session(sid)?;
-        if members.is_empty() {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(still(&members));
-        }
-        let mut groups: Vec<i32> = members.iter().map(|m| m.pgid).filter(|g| *g != sid).collect();
-        groups.sort_unstable();
-        groups.dedup();
-        for g in groups {
-            if let Ok(t) = Target::new(g) {
-                let _ = procs::killpg(t, Signal::KILL);
-            }
-        }
-        for m in members.iter().filter(|m| m.pgid == sid) {
-            if let Ok(t) = Target::new(m.pid) {
-                let _ = procs::kill(t, Signal::KILL);
-            }
-        }
-        std::thread::sleep(POLL);
+        let children = &mut self.children;
+        teardown_with(
+            &Host,
+            self.me,
+            &mut || {
+                for c in children.iter_mut() {
+                    let _ = c.try_wait();
+                }
+            },
+            POLL,
+        )
     }
 }
 
