@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::darwin::{self, Params, Short};
@@ -78,10 +78,7 @@ impl Seatbelt {
             .msb_signing_id
             .clone()
             .ok_or("the backend's --config names no msbSigningId (the pinned msb's signing identifier)")?;
-        let pkg = crate::confine::store_top(&msb.to_string_lossy()).map_or_else(
-            || msb.parent().and_then(Path::parent).unwrap_or(&msb).to_path_buf(),
-            PathBuf::from,
-        );
+        let pkg = darwin::msb_package(&msb)?;
         let image = cfg.image.as_deref().map_or_else(
             || PathBuf::from("/nonexistent"),
             |i| fs::canonicalize(i).unwrap_or_else(|_| i.into()),
@@ -102,6 +99,8 @@ impl Seatbelt {
                 store: real(store, "the guest store")?,
                 vsock,
                 vsock_link: short_dir,
+                link_home: short.home.clone(),
+                link_vsock: short.vsock.clone(),
                 msb_id,
                 tty: "/dev/null".into(),
             },
@@ -142,21 +141,16 @@ impl Seatbelt {
         c
     }
 
-    /// PID, an msb client just started, registered with the run's helpers' supervisor once it runs msb (it starts as
-    /// sandbox-exec, which execs msb once the profile is applied): killed at the session's end while it is still
-    /// that process. No session (after, cleanup): nothing.
+    /// PID, an msb client just started (still sandbox-exec, which execs msb once the profile is applied), registered
+    /// with the run's helpers' supervisor at once (review round 1, M2: no window between its start and its
+    /// registration): killed at the session's end while it is still that process. No session (after, cleanup):
+    /// nothing; they end a killed run's clients themselves ([`Seatbelt::end_clients`]).
     pub fn register(&self, pid: u32) {
-        let Ok(mut s) = self.session.lock() else { return };
-        let Some(session) = s.as_mut() else { return };
-        let Ok(raw) = i32::try_from(pid) else { return };
-        let start = Instant::now();
-        while crate::procs::exe(raw).as_deref() != Some(self.msb.as_path()) {
-            if start.elapsed() > Duration::from_secs(2) {
-                return;
+        if let Ok(mut s) = self.session.lock() {
+            if let Some(session) = s.as_mut() {
+                let _ = session.register(pid);
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
-        let _ = session.register(pid);
     }
 
     /// Wait until no machine of VM NAME runs (msb's VM process outlives `stop` for a moment); SIGKILL after 30 s, each
@@ -181,6 +175,33 @@ impl Seatbelt {
     }
 }
 
+impl Seatbelt {
+    /// The msb clients of VM NAME a killed `run` left (review round 1, M2), once msb confirmed the VM stopped: each
+    /// SIGTERM, then SIGKILL after 2 s, each only while it is still that client.
+    ///
+    /// # Errors
+    ///
+    /// One is still there after SIGKILL, or the caller's processes can't be read.
+    pub fn end_clients(&self, name: &str) -> Result<(), String> {
+        let left = crate::machine::clients(&self.msb, name)?;
+        if left.is_empty() {
+            return Ok(());
+        }
+        let signal = |sig| {
+            for p in &left {
+                let _ = crate::machine::signal_client(&self.msb, name, *p, sig);
+            }
+        };
+        signal(rustix::process::Signal::TERM);
+        if crate::machine::wait_gone(&left, Duration::from_secs(2)).is_ok() {
+            return Ok(());
+        }
+        signal(rustix::process::Signal::KILL);
+        crate::machine::wait_gone(&left, Duration::from_secs(5))
+            .map_err(|_| format!("the VM's msb clients still run (pid {})", pids(&left)))
+    }
+}
+
 /// The pids, for a message.
 pub fn pids(ps: &[crate::machine::Proc]) -> String {
     ps.iter().map(|p| p.pid.to_string()).collect::<Vec<_>>().join(" ")
@@ -199,7 +220,7 @@ pub fn probe_seatbelt(cfg: &Config, msb: &str, sandbox: &str, dir: &Path) -> Res
     let profile = dir.join("msb.sb");
     place_profile(&profile)?;
     let msb = real(msb, "msb")?;
-    let pkg = crate::confine::store_top(&msb.to_string_lossy()).map_or_else(|| dir.clone(), PathBuf::from);
+    let pkg = darwin::msb_package(&msb)?;
     let or_dir = |p: &Option<String>| {
         p.as_deref()
             .and_then(|p| fs::canonicalize(p).ok())
@@ -212,6 +233,8 @@ pub fn probe_seatbelt(cfg: &Config, msb: &str, sandbox: &str, dir: &Path) -> Res
         store: or_dir(&cfg.guest_store),
         vsock: dir.join("vsock"),
         vsock_link: dir.clone(),
+        link_home: dir.join("l"),
+        link_vsock: dir.join("lv"),
         msb_id: cfg.msb_signing_id.clone().unwrap_or_default(),
         tty: "/dev/null".into(),
     };

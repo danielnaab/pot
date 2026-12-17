@@ -234,9 +234,43 @@ pub fn is_machine(cmdline: &[u8], name: &str) -> bool {
             .any(|w| w[0] == b"--name" && w[1] == name.as_bytes())
 }
 
+/// An msb client of this run's VM (review round 1, M2): its arguments are `exec …`, NAME among them before any `--`
+/// (the guest command's own arguments, after it, never count).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn is_client(cmdline: &[u8], name: &str) -> bool {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    args.get(1) == Some(&&b"exec"[..])
+        && args[2..]
+            .iter()
+            .take_while(|a| **a != b"--")
+            .any(|a| *a == name.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_msb_client_of_the_vm() {
+        let c = |s: &str| s.replace(' ', "\0").into_bytes();
+        assert!(is_client(
+            &c("/n/msb exec --stream -u 0:0 pot-7446-0a1b2c3d -- /b/bash -c x"),
+            "pot-7446-0a1b2c3d"
+        ));
+        assert!(is_client(
+            &c("/n/msb exec -t -u 1:1 pot-7446-0a1b2c3d"),
+            "pot-7446-0a1b2c3d"
+        ));
+        assert!(!is_client(
+            &c("/n/msb exec --stream other -- pot-7446-0a1b2c3d"),
+            "pot-7446-0a1b2c3d"
+        ));
+        assert!(!is_client(
+            &c("/n/msb machine --name pot-7446-0a1b2c3d"),
+            "pot-7446-0a1b2c3d"
+        ));
+        assert!(!is_client(&c("/n/msb"), "pot-7446-0a1b2c3d"));
+    }
 
     #[test]
     fn names_are_random_and_read_back_strictly() {

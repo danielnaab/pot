@@ -32,7 +32,9 @@ $ pot-msb --config config.json probe .
 
 ## Refusals
 
-A package with no Linux build (here a kit's), the nix binding and `closure-store` are refused before anything is
+Refuse-only on macOS, until composition for the guest's system: a repo kit's own bundle (`pot-kits`) is a darwin
+build with no Linux one, so **every run under a repo kit is refused**, as is any other package outside the root's
+standard set. A package with no Linux build (here a kit's), the nix binding and `closure-store` are refused before anything is
 placed:
 
 ```console
@@ -62,7 +64,7 @@ its Linux build on `PATH`; no guest launcher:
 ```console
 $ pot-msb --config config.json prepare --print clone
 # the msb backend's commands for this run (pot explain --backend-command); NAME is pot-RUN and 8 random hex digits
-# each msb runs under Seatbelt, with umask 077 and an environment of HOME and MSB_HOME (SHORTDIR/ID, a link to $RUNDIR/msb/home; ID is NAME's random part), TMPDIR (SHORTDIR/ID/tmp) and PATH=/nonexistent, as: /usr/bin/sandbox-exec -f '$RUNDIR/msb/msb.sb' -D MSB_PKG=[CWD]/bin/msb -D 'MSB_HOME=$RUNDIR/msb/home' -D IMAGE=/nix/store/4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4-docker-image-pot-msb-default.tar -D STORE=[CWD]/guest-store -D 'VSOCK=$RUNDIR/msb/vsock' -D VSOCK_LINK=SHORTDIR -D MSB_ID=msb-55554944e6c7309cd30536eaadec7def3171b8a4 -D TTY=/dev/null [CWD]/bin/msb ARGS
+# each msb runs under Seatbelt, with umask 077 and an environment of HOME and MSB_HOME (SHORTDIR/ID, a link to $RUNDIR/msb/home; ID is NAME's random part), TMPDIR (SHORTDIR/ID/tmp) and PATH=/nonexistent, as: /usr/bin/sandbox-exec -f '$RUNDIR/msb/msb.sb' -D MSB_PKG=[CWD]/bin/msb -D 'MSB_HOME=$RUNDIR/msb/home' -D IMAGE=/nix/store/4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4-docker-image-pot-msb-default.tar -D STORE=[CWD]/guest-store -D 'VSOCK=$RUNDIR/msb/vsock' -D VSOCK_LINK=SHORTDIR -D LINK_HOME=SHORTDIR/ID -D LINK_VSOCK=SHORTDIR/IDv -D MSB_ID=msb-55554944e6c7309cd30536eaadec7def3171b8a4 -D TTY=/dev/null [CWD]/bin/msb ARGS
 # SHORTDIR is /tmp/pot-test/m; $RUNDIR/msb/msb.sb is the backend's profile (prepare writes it); exec -t gives TTY the caller's terminal, and an exec without one runs in a process group of its own
 # the helpers' supervisor, pot-msb supervise $RUNDIR/msb, in a session of its own, starts the host helpers in it and kills that session, and the run's msb clients, when run ends
 msb load -i /nix/store/4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4-docker-image-pot-msb-default.tar -t localhost/pot-msb-default:4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4

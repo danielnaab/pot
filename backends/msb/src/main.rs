@@ -367,7 +367,7 @@ fn make_plan(cfg: &Config, rundir: &Path, print: bool) -> Result<(Policy, Launch
         paths: &paths,
         base_closure: &base,
         guest_closure: &guest,
-        rundir: &abs.to_string_lossy(),
+        rundir: &named_rundir(&p, &abs),
         limits,
         // --print reads the config and its closure files only
         net: &probe::net_tools(cfg, !print),
@@ -387,6 +387,21 @@ fn make_plan(cfg: &Config, rundir: &Path, print: bool) -> Result<(Policy, Launch
         }
     }
     Ok((p, l, plan))
+}
+
+/// The run folder as the policy names it: the folder of its clone (`workspace[].clone`) when that is the run folder
+/// ABS (its real path) reached through a link (a stateDir under `/tmp` on macOS, a linked home), else ABS. pot names the
+/// clone by the stateDir it was given, never resolved, and the plan compares the two as text.
+fn named_rundir(p: &Policy, abs: &Path) -> String {
+    p.workspace
+        .iter()
+        .filter_map(|w| w.clone.as_deref())
+        .filter_map(|c| Path::new(c).parent())
+        .find(|d| fs::canonicalize(d).is_ok_and(|r| r == abs))
+        .map_or_else(
+            || abs.to_string_lossy().into_owned(),
+            |d| d.to_string_lossy().into_owned(),
+        )
 }
 
 /// The host's look by pot's own code: `python -I -S SCRIPT VERB GIT RUNDIR` (`pins.py clone|before`) or `python -I -S
@@ -763,6 +778,8 @@ fn print_seatbelt(out: &mut String, plan: &Plan, cfg: &Config) {
         store: plan.guest_store.clone().unwrap_or_default().into(),
         vsock: "$RUNDIR/msb/vsock".into(),
         vsock_link: "SHORTDIR".into(),
+        link_home: "SHORTDIR/ID".into(),
+        link_vsock: "SHORTDIR/IDv".into(),
         msb_id: cfg.msb_signing_id.clone().unwrap_or_default(),
         tty: "/dev/null".into(),
     };
@@ -1273,6 +1290,20 @@ impl Vm {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// macOS: the msb clients a killed `run` left of this VM, once msb confirmed it stopped (review round 1, M2), each
+    /// ended only while it is still that client; Linux: bubblewrap's `--die-with-parent` ended them with `run`.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
+    fn end_clients(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Jail::Seatbelt(s) = &self.jail {
+            return s.end_clients(&self.name);
+        }
+        Ok(())
     }
 
     /// Every process of the run's user in the guest: SIGTERM, then SIGKILL after SECS.
@@ -2470,6 +2501,7 @@ fn recover(cfg: &Config, f: &Files) -> Result<(), Again> {
     let _ = vm.kill_user(2);
     let c = vm.collect(f, prev.as_ref()).map_err(Again::Later)?;
     vm.stop().map_err(Again::Later)?;
+    vm.end_clients().map_err(Again::Later)?;
     if c.complete() {
         return vm.remove().map_err(Again::Later);
     }
@@ -2620,7 +2652,8 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
         match cfg.map_err(Clone::clone).and_then(|c| vm_for(c, &f, plan, false)) {
             Ok(vm) => {
                 // a VM msb could not stop stays running, in its holder (round 2, finding 3)
-                let ok = vm.stop().map_err(|e| kept.push(e)).is_ok();
+                let ok = vm.stop().map_err(|e| kept.push(e)).is_ok()
+                    && vm.end_clients().map_err(|e| kept.push(e)).is_ok();
                 if discard || lifecycle::may_remove_vm(collected, started) {
                     home_free = ok && vm.remove().map_err(|e| kept.push(e)).is_ok();
                 } else {
@@ -3276,6 +3309,33 @@ mod tests {
         }
         assert!(j.ends_with(" 3 --exclude=./.git/config --exclude=./.git/modules/a/config --exclude=./.git/modules/missing/config ./.git/config"), "{j}");
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o600)).unwrap();
+        remove_tree(&d).unwrap();
+    }
+
+    /// The run folder as the policy names it: through a link (a stateDir under macOS's `/tmp`), the plan compares the
+    /// clone with that path, not the resolved one, which pot never wrote.
+    #[test]
+    fn the_run_folder_as_the_policy_names_it() {
+        let d = std::env::temp_dir().join(format!("pot-msb-named-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        fs::create_dir_all(d.join("real/run")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("ln")).unwrap();
+        let abs = fs::canonicalize(d.join("real/run")).unwrap();
+        let with_clone = |c: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../contracts/fixtures/policy-1/dispatch-clone.json"
+            ))
+            .unwrap();
+            v["backend"]["name"] = "msb".into();
+            v["workspace"][0]["clone"] = c.into();
+            policy::parse(&v.to_string()).unwrap()
+        };
+        let linked = d.join("ln/run");
+        let p = with_clone(&format!("{}/clone", linked.display()));
+        assert_eq!(named_rundir(&p, &abs), linked.display().to_string());
+        // another run's folder, or none: the real path
+        let p = with_clone("/elsewhere/run/clone");
+        assert_eq!(named_rundir(&p, &abs), abs.display().to_string());
         remove_tree(&d).unwrap();
     }
 

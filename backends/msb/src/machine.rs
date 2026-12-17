@@ -27,6 +27,12 @@ const POLL: Duration = Duration::from_millis(50);
 /// Whether PID, read now, is a machine of NAME run by MSB (a real path): Some(its start time) when it is, the start
 /// time the same before and after its executable and arguments were read.
 fn is_machine_now(msb: &Path, name: &str, pid: i32) -> Result<Option<u64>, String> {
+    is_now(msb, pid, |args| crate::lifecycle::is_machine(args, name))
+}
+
+/// Whether PID, read now, runs MSB (a real path) with arguments IS accepts: Some(its start time) when it does, the
+/// start time the same before and after its executable and arguments were read.
+fn is_now(msb: &Path, pid: i32, is: impl Fn(&[u8]) -> bool) -> Result<Option<u64>, String> {
     let Read::Facts(before) = procs::facts(pid)? else {
         return Ok(None);
     };
@@ -36,12 +42,48 @@ fn is_machine_now(msb: &Path, name: &str, pid: i32) -> Result<Option<u64>, Strin
     let Some(args) = procs::args(pid)? else {
         return Ok(None);
     };
-    if !crate::lifecycle::is_machine(&args, name) {
+    if !is(&args) {
         return Ok(None);
     }
     match procs::facts(pid)? {
         Read::Facts(after) if after.start == before.start => Ok(Some(before.start)),
         _ => Ok(None),
+    }
+}
+
+/// The msb clients of the VM NAME (review round 1, M2): the caller's processes whose executable is MSB and whose
+/// arguments are `exec … NAME …` (NAME before any `--`), each with its start time. A killed `run`'s `msb exec -t`
+/// would otherwise keep the caller's terminal raw.
+///
+/// # Errors
+///
+/// The caller's processes can't be listed, or one's facts can't be read.
+pub fn clients(msb: &Path, name: &str) -> Result<Vec<Proc>, String> {
+    let msb = real(msb)?;
+    let mut found = vec![];
+    for pid in procs::own()? {
+        if let Some(start) = is_now(&msb, pid, |a| crate::lifecycle::is_client(a, name))? {
+            found.push(Proc { pid, start });
+        }
+    }
+    Ok(found)
+}
+
+/// SIG to P, a client of VM NAME [`clients`] found, only while it still is that client (its executable, arguments
+/// and start time read again, before and after); false when it is not (gone, or another process).
+///
+/// # Errors
+///
+/// Its facts can't be read, or the signal failed otherwise.
+pub fn signal_client(msb: &Path, name: &str, p: Proc, sig: Signal) -> Result<bool, String> {
+    let msb = real(msb)?;
+    if is_now(&msb, p.pid, |a| crate::lifecycle::is_client(a, name))? != Some(p.start) {
+        return Ok(false);
+    }
+    match procs::kill(Target::new(p.pid)?, sig) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(e) => Err(format!("the VM's msb client (pid {}): {e}", p.pid)),
     }
 }
 

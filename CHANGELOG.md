@@ -13,7 +13,8 @@ v2.14.0's `sandbox` on).
   `git.fetch` over vsock). pot-msb reads the darwin root's config (and refuses the other OS's keys, each way); probe
   checks msb's signature and hypervisor entitlement, Hypervisor.framework and msb under Seatbelt, and lists no
   `closure-store` there; every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP,
-  no reads of the caller's files beyond the run's, no other process's environment); msb's sockets reach the run
+  no other process's environment, no reads of the caller's files beyond the run's own and the names in each folder
+  above it: a guest that escapes into msb's VMM can list `~` and the other runs' folders); msb's sockets reach the run
   folder through short links in `STATEDIR/m`; the helpers and the run's msb clients run under the helpers'
   supervisor, and the VM's machine is found by its command line. Refused there: packages with no Linux build (only
   the standard set's Linux builds run), the nix binding, `closure-store`, fixed files outside the guest store; the

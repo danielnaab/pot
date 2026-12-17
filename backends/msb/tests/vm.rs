@@ -24,6 +24,23 @@ const BIN: &str = env!("CARGO_BIN_EXE_pot-msb");
 #[cfg(target_os = "macos")]
 #[path = "vm/macos.rs"]
 mod macos;
+// the backend's own process logic, for the macOS tests' checked signals (review round 1, M1): never a kill by ps text
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/lifecycle.rs"]
+mod lifecycle;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/machine.rs"]
+mod machine;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/procs.rs"]
+mod procs;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/vsock.rs"]
+mod vsock;
 
 /// mkRoot's msb config for a root offering the msb backend (what `tests/run.sh msb` builds): pot-msb itself is the
 /// cargo build's, so the root's own backend program is never built (`msbFor` names coreutils, unused). Beside it the
