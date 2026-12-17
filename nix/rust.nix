@@ -27,6 +27,9 @@ let
     inherit src;
     inherit (crate) pname version;
     strictDeps = true;
+  } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+    # pot-msb's libproc (macOS only) runs bindgen on the SDK's libproc.h in its build script: libclang for it
+    nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
   };
   cargoArtifacts = craneLib.buildDepsOnly commonArgs;
   # one member's binary (cargo -p), its pname and version its own Cargo.toml's; the tests run once, workspace-wide,
@@ -52,7 +55,8 @@ in
       inherit cargoArtifacts;
       # unshare: the guest's scripts are tested in a PID namespace of their own (backends/msb/src/guest.rs);
       # bubblewrap: the helpers' holder is started for real (backends/msb/src/holder.rs), util-linux's setsid in it
-      nativeBuildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.util-linux pkgs.bubblewrap ];
+      nativeBuildInputs = (commonArgs.nativeBuildInputs or [ ])
+        ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.util-linux pkgs.bubblewrap ];
       POT_TEST_BWRAP = lib.optionalString pkgs.stdenv.hostPlatform.isLinux "${pkgs.bubblewrap}/bin/bwrap";
     });
     pot-container-clippy = craneLib.cargoClippy (commonArgs // {

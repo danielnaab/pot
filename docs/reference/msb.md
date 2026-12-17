@@ -368,12 +368,63 @@ confirmed gone`) and `cleanup` exits 1 (`kept RUNDIR/msb/vsock: the run's helper
 to do (`run cleanup again once it has exited`, or for a record that is no holder's, `if no helper of the run's runs,
 remove it`).
 
-Limits: Linux only (macOS has no PID namespace: its backend needs its own supervisor). A `run` SIGKILLed between
+Limits: Linux only (macOS has no PID namespace: [The helpers' supervisor (macOS)](#the-helpers-supervisor-macos)). A `run` SIGKILLed between
 bubblewrap's start and its `--die-with-parent` taking effect (before the record is written) can leave a holder with
 only its sleep in it, unrecorded, until `SECS` end; it holds no helper. A process in the namespace that can't be
 killed (stuck in the kernel) or a zombie whose host parent never reaps it keeps PID 1 from exiting: the teardown
 then says so and keeps the record. The helpers are pot's own code and get no confinement from the holder: it is for
 their lifetime only.
+
+### The helpers' supervisor (macOS)
+
+macOS has no PID namespace, so on macOS the helpers run in a session of their own instead, led by a supervisor,
+`pot-msb supervise RUNDIR/msb` (a hidden verb). `run` starts it with `RUNDIR/msb/run.lock`'s open file as its stdin, so
+the lock stays held while the supervisor lives and `after` and `cleanup` wait (75) until it has exited, and one end of
+a socket pair as its stdout, the channel both ways. The supervisor checks that its stdin is that `run.lock`, calls
+`setsid`, reads the helpers to start (one JSON line: each one's argv, folder, the names of the caller's variables it
+keeps, its stdout and stderr files, the sockets it makes), writes `msb/helpers-session` and starts each helper as its
+child, each in a process group of its own in the session (the broker with `--worker-groups`, so its ssh and workmux
+stay in the session too: [the broker](pot.md#capabilities)). Once every socket is there (5 s at most) it answers
+`ready SID`; a helper that exits first is a refusal with its log's last line. `run` then registers each msb client it
+starts (`client PID`). The channel's end (`run` closed it, or `run` is gone, even killed) or SIGTERM ends it: each
+registered client still running the pinned msb with its registered start time gets SIGTERM, then SIGKILL after 2 s;
+then the session is torn down, and the supervisor answers `gone` and removes the record, or `kept WHY` and keeps it.
+
+`msb/helpers-session` (0600, written whole, as `msb/holder` is) is one line, `session SID START BOOT`: the
+supervisor's pid, which is the session's id, its start time in microseconds (`proc_pidinfo`), and
+`kern.bootsessionuuid`. A record already there refuses a new start, as `msb/helpers-holder` does on Linux.
+
+**Teardown by the supervisor:** list the caller's processes in the session, SIGKILL each process group of the
+session but the supervisor's own and each other member of its own group, and look again every 50 ms until none but
+the supervisor is left, 10 s at most. A descendant that made a group of its own, became an orphan (reparented to
+launchd, still in the session) or forks while the teardown runs is caught by a later round.
+
+**Teardown from the record** (`after` and `cleanup`, once a supervisor was killed with SIGKILL and its helpers
+outlived it): a record of another boot names a session already gone, and is removed. Else the session is torn down
+as above (every group, every 50 ms, 10 s at most) only while it can be told to be the run's: its leader, if still
+there, has the recorded start time, and every process in it started at or after that time. Else (a process in it
+started earlier, or its leader is another process: the session's id was taken again once the run's session emptied)
+nothing is signalled, the record stays and the message says so: `the helpers' session SID can't be told to be the
+run's (WHY): nothing was signalled; if no helper of the run's runs, remove RUNDIR/msb/helpers-session`.
+
+**Every signal is checked**: no process or group id of 0, 1 (launchd) or below, nor the caller's own pid, group or
+session, is ever signalled, whatever a record or a listing says. Only the caller's processes (its effective uid) are
+listed, through libproc (`proc_listpids`, `proc_pidinfo`, `proc_pidpath`); a process's arguments come from
+`ps -o args=`, never its environment (where `/bin/ps` can't run, finding the machine is an error, never "none
+running").
+
+**The VM's machine** (`msb machine --name NAME …`) daemonizes into a session of its own under launchd, outside any
+group pot-msb makes. It is found by its command line every time, never by a record: a process of the caller's whose
+executable is the pinned msb (real paths compared) and whose arguments are `machine --name NAME …`. It is signalled
+only while it is still that process: its start time read before and after its executable and arguments, all
+matching, immediately before the signal.
+
+Limits: a helper's descendant that calls `setsid` itself leaves the session and is not torn down (pot's helpers,
+ssh, git, socat and workmux's client do not; a tmux server that workmux starts because none runs would). A descendant
+that changes its user is not the caller's, and is not listed. The teardown from a record can't tell a session whose
+id was taken again by a process that has itself exited, leaving members that all started later: that needs the run's
+whole session to have emptied, its id reused for a new session, and that session's leader gone. This page's other
+sections are Linux's until the backend runs on macOS.
 
 **The guest's relays** run as guest root, started by `RELAYS` after the pins: one `setsid -f socat` per route
 (`TCP-LISTEN:3128,bind=127.0.0.1,fork` or `UNIX-LISTEN:/run/pot/NAME.sock,fork,mode=600` owned by the run's user,

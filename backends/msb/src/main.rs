@@ -12,8 +12,17 @@ mod confine;
 mod guest;
 mod holder;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // until run, after and cleanup use it on macOS (the slice's work package 4)
+mod machine;
 mod plan;
 mod probe;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // until run, after and cleanup use it on macOS (the slice's work package 4)
+mod procs;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // until run, after and cleanup use it on macOS (the slice's work package 4)
+mod supervise;
 mod vsock;
 
 use std::fmt::Write as _;
@@ -77,6 +86,9 @@ enum Verb {
         #[arg(long)]
         discard: bool,
     },
+    /// The helpers' supervisor (macOS; `run` starts it, its stdin run.lock and its stdout a socket to `run`)
+    #[command(hide = true)]
+    Supervise { msb_dir: PathBuf },
 }
 
 /// The command's status as a shell, bwrap's `run` and pot record it: its exit code, or 128 + the signal.
@@ -2375,6 +2387,19 @@ fn empty_plan() -> Plan {
     }
 }
 
+/// `pot-msb supervise MSB_DIR`: macOS's helpers' supervisor ([`supervise::main`]).
+#[cfg(target_os = "macos")]
+fn supervise(msb_dir: &Path) -> ExitCode {
+    supervise::main(msb_dir)
+}
+
+/// `pot-msb supervise` off macOS: refused (Linux's helpers run in a holder: `msb/helpers-holder`).
+#[cfg(not(target_os = "macos"))]
+fn supervise(_msb_dir: &Path) -> ExitCode {
+    eprintln!("pot-msb supervise is macOS's helpers' supervisor; on Linux the helpers run in a holder");
+    ExitCode::from(2)
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
@@ -2389,6 +2414,9 @@ fn main() -> ExitCode {
     };
     // msb's files and the run's are the caller's alone (msb follows the caller's umask: GHSA-p3pm)
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    if let Verb::Supervise { msb_dir } = &cli.verb {
+        return supervise(msb_dir);
+    }
     let cfg = config::read(cli.config.as_deref());
     let mut exit = 0;
     let result = match &cli.verb {
@@ -2413,6 +2441,7 @@ fn main() -> ExitCode {
             Err(m) => Err(Refusal::new(&context_of(rundir), m.clone())),
         },
         Verb::Cleanup { rundir, discard } => cleanup(cfg.as_ref(), rundir, *discard).map(|code| exit = code),
+        Verb::Supervise { msb_dir } => return supervise(msb_dir),
     };
     match result {
         Ok(()) => ExitCode::from(exit),
