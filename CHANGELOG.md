@@ -50,12 +50,11 @@ v2.14.0's `sandbox` on).
 - **The msb backend under a stateDir reached through a link** (`/tmp` on macOS, a linked home): `prepare` refused
   every run, `a clone that is not the run folder's`, comparing pot's path of the clone with the run folder's resolved
   one. It now takes the run folder as the policy names it when that is the same folder.
-
 - **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`
   used calls only Linux has (pidfds, `mkfifoat`, its device numbers). Both build there now, and their tests pass. At
-  run time both stay Linux's: off Linux, pot-msb's `probe` still says `the msb backend runs on Linux only in this
-  release`, and the container backend, which mkRoot offers on Linux only, can't make its named pipe. The tests that
-  need Linux (`/proc`, pidfds, the holders' PID namespaces, the container's run folders, the msb `probe` transcripts)
+  run time the container backend stays Linux's: mkRoot offers it on Linux only, and off Linux it can't make its named
+  pipe. pot-msb runs on aarch64-darwin as well (Added: **The msb backend runs on Apple-silicon macOS**). The tests
+  that need Linux (`/proc`, pidfds, the holders' PID namespaces, the container's run folders, the msb `probe` transcripts)
   are compiled there only, and so is every test that runs a guest's script: those end with `kill -KILL -1`, and off
   Linux no PID namespace holds them. Nothing changes on Linux.
   [Test](docs/development.md#test).
@@ -78,7 +77,6 @@ v2.14.0's `sandbox` on).
   `/proc` to see whether a process runs ask `ps` there; until now several passed there without checking anything.
   The one for `PR_SET_PDEATHSIG` (a SIGKILLed broker takes its workers with it) is Linux's and skipped elsewhere.
   Nothing changes on Linux. [Test](docs/development.md#test).
-
 - **A repository with a flake, under nix's lazy trees.** pot found the repo kit's store copy of the flake directory
   in `nix flake metadata --json`'s `path`, which lazy trees (Determinate Nix's default) leave out, so a run whose
   repo kit pot builds from a flake (one at or above a submodule that `.gitmodules` at `HEAD` names) refused
