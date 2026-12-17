@@ -461,15 +461,21 @@ run's (WHY): nothing was signalled; if no helper of the run's runs, remove RUNDI
 behind, and those are not torn down from the record.
 
 **Every signal is checked**: no process or group id of 0, 1 (launchd) or below, nor the caller's own pid, group or
-session, is ever signalled, whatever a record or a listing says. Processes are read through libproc (`proc_listpids`, `proc_pidinfo`, `proc_pidpath`); a process's arguments come from
-`ps -o args=`, never its environment (where `/bin/ps` can't run, finding the machine is an error, never "none
-running").
+session, is ever signalled, whatever a record or a listing says. Processes are read through libproc
+(`proc_listpids`, `proc_pidinfo`, `proc_pidpath`); a process's arguments come from `ps -o args=`, never its
+environment (where `/bin/ps` can't run, finding the machine is an error, never "none running").
 
 **The VM's machine** (`msb machine --name NAME …`) daemonizes into a session of its own under launchd, outside any
 group pot-msb makes. It is found by its command line every time, never by a record: a process of the caller's whose
 executable is the pinned msb (real paths compared) and whose arguments are `machine --name NAME …`. It is signalled
 only while it is still that process: its start time read before and after its executable and arguments, all
 matching, immediately before the signal.
+
+A process of the caller's that libproc can't read, before or after (one that exec'd a setuid program such as
+`/bin/ps` since it was listed), is never taken for the machine or one of the VM's msb clients, and is never
+signalled: msb is not setuid, so a machine or a client is always readable. A wait for the machine or the clients to
+end does not count such a process gone; it looks again until it is gone or the wait times out, which keeps the VM.
+An error in finding them names the step (`finding the VM's machine: …`, `finding the VM's msb clients: …`).
 
 Limits: a helper's descendant that calls `setsid` itself leaves the session and is not torn down (pot's helpers,
 ssh, git, socat and workmux's client do not; a tmux server that workmux starts because none runs would). A descendant
@@ -887,9 +893,10 @@ the user's processes in the guest, before the collect); `after` and `cleanup` en
   backstop likewise.
 - **`separate-kernel` rests on Hypervisor.framework** (above).
 - **The `MSB_ID` scope** of the Seatbelt profile (above), and the names of the folders above `msb/home`.
-- **Other processes' names are readable:** the profile allows the `kern.proc.pid.` sysctls libc reads, so a guest
-  that escapes into msb's VMM can walk pids and read each process's `kinfo_proc` (its command name, uid and parent),
-  any user's; never its arguments or environment (`kern.procargs2` is denied).
+- **Other processes' names are readable:** the profile allows the `kern.proc.pid.` and `kern.proc.pgrp.` sysctls
+  libc reads, so a guest that escapes into msb's VMM can walk pids and process groups and read each process's
+  `kinfo_proc` (its command name, uid and parent), any user's; never its arguments or environment (`kern.procargs2`
+  is denied).
 - A helper's descendant that calls `setsid` itself leaves the session and outlives the supervisor's teardown
   ([The helpers' supervisor (macOS)](#the-helpers-supervisor-macos)).
 

@@ -16,9 +16,10 @@ v2.14.0's `sandbox` on).
   no other process's arguments or environment, though its name, uid and parent can be read; no reads of the caller's
   files beyond the run's own and the names in each folder above it: a guest that escapes into msb's VMM can list `~`
   and the other runs' folders); msb's sockets reach the run folder through short links in `STATEDIR/m`; the helpers
-  and the run's msb clients run under the helpers' supervisor, and the VM's machine is found by its command line. Refused there: packages with no Linux build (only
-  the standard set's Linux builds run), the nix binding, `closure-store`, fixed files outside the guest store; the
-  run's pot is not placed in the VM. Linux is unchanged. [macOS](docs/reference/msb.md#macos).
+  and the run's msb clients run under the helpers' supervisor, and the VM's machine is found by its command line.
+  Refused there: packages with no Linux build (only the standard set's Linux builds run), the nix binding,
+  `closure-store`, fixed files outside the guest store; the run's pot is not placed in the VM. Linux is unchanged.
+  [macOS](docs/reference/msb.md#macos).
 - **A root on Apple-silicon macOS offers the msb backend's inputs.** mkRoot's `msb = { }` evaluates and builds on
   aarch64-darwin (x86_64-darwin and aarch64-linux are still refused, now with `pinned for x86_64-linux and
   aarch64-darwin only`). `nix/msb.nix` pins msb 0.8.5's darwin tarball by the release's sha256, installed as shipped
@@ -27,21 +28,25 @@ v2.14.0's `sandbox` on).
   Linux builds from the binary cache (no Linux builder), and the Mac builds the image, the closure lists and the
   guest store, one folder of exactly those closures (cloned on APFS). The config names host paths (darwin) and guest
   paths (Linux) apart, maps the standard set's darwin paths to their Linux builds (`guestPackages`), and has no
-  bubblewrap, KVM or setpriv. Seatbelt stays the default backend, and msb is never one. Nothing changes on Linux (every Linux check's derivation
-  is the same). [msb's inputs](docs/reference/msb.md#inputs).
+  bubblewrap, KVM or setpriv. Seatbelt stays the default backend, and msb is never one. Nothing changes on Linux
+  (every Linux check's derivation is the same). [msb's inputs](docs/reference/msb.md#inputs).
 - **The msb backend's helpers' supervisor and machine finder for macOS** (`run`, `after` and `cleanup` use them
   there). `pot-msb supervise` leads the host helpers' session, records it and each helper's pid and start time in
   `msb/helpers-session` and ends everything in it, also from its record once the supervisor was killed, but only
   while the session can be told to be the run's (a recorded helper still in it, nothing in it another user's or older
   than the supervisor, the session's id not held by another process, such as a terminal's root `login`); another
-  user's process in the session is never signalled, and each group is read again just before its signal. The run's
-  msb clients are registered from their spawn, as sandbox-exec, and ended with the session; the VM's `msb machine` is found by its executable and command line, and signalled only while it is still
-  that process. No signal ever goes to pid 0, 1, a negative id or the caller's own pid, group or session. pot-msb takes
-  libproc on macOS only, to read processes without unsafe code. [The helpers' supervisor
+  user's process in the session is never signalled, and each group is read again just before its signal (an emptied
+  group is skipped, from a record too: its id may have been taken again). The run's msb clients are registered from
+  their spawn, as the root's `sandboxExec`, and ended with the session; the VM's `msb machine` is found by its
+  executable and command line, and signalled only while it is still that process. A process of the caller's that
+  libproc can't read (one that exec'd a setuid program such as `/bin/ps` since it was listed) is never taken for the
+  machine or a client, nor for gone. No signal ever goes to pid 0, 1, a negative id or the caller's own pid, group or
+  session. pot-msb takes libproc on macOS only, to read processes without unsafe code. [The helpers' supervisor
   (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
 - **The broker's `--worker-groups`.** With it, each worker (host ssh, its `-G`, host workmux) leads a process group of
   its own in the broker's session, not a new session, so a supervisor that ends the broker's session ends them too;
-  the request's end still kills the worker's whole group. Without it, nothing changes. [Capabilities](docs/reference/pot.md#capabilities).
+  the request's end still kills the worker's whole group. Without it, nothing changes.
+  [Capabilities](docs/reference/pot.md#capabilities).
 
 ### Fixed
 
@@ -50,14 +55,6 @@ v2.14.0's `sandbox` on).
 - **The msb backend under a stateDir reached through a link** (`/tmp` on macOS, a linked home): `prepare` refused
   every run, `a clone that is not the run folder's`, comparing pot's path of the clone with the run folder's resolved
   one. It now takes the run folder as the policy names it when that is the same folder.
-- **The msb backend's teardown from a killed supervisor's record on macOS** sent `killpg` to a group that had
-  emptied since the session was listed (every member of an empty group passed the check), so a group id taken again
-  meanwhile could be signalled. An empty group is skipped now, as the live supervisor's teardown already did.
-  [The helpers' supervisor (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
-- **The msb backend's helpers' supervisor on macOS takes the config's `sandboxExec`.** It accepted only msb clients
-  running `/usr/bin/sandbox-exec`, while `run` starts them with the root's `sandboxExec`; a root naming another one
-  had its clients refused, so the supervisor would not end them. It now takes the one the clients are started with.
-  [The helpers' supervisor (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
 - **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`
   used calls only Linux has (pidfds, `mkfifoat`, its device numbers). Both build there now, and their tests pass. At
   run time the container backend stays Linux's: mkRoot offers it on Linux only, and off Linux it can't make its named
