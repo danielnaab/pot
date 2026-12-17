@@ -2,6 +2,7 @@
 where a ~/ entry lands, the run's folder in the command's arguments, and the profile's parameters. Runs on any
 system: sandbox-exec itself is tested by tests/run.sh on macOS (pot_seatbelt)."""
 import os
+import sys
 import tempfile
 import unittest
 
@@ -62,6 +63,10 @@ class Profile(unittest.TestCase):
         self.assertNotIn("allow default", t.split(S.BASE, 1)[1])     # a name never adds a rule
         self.assertEqual(p.params, ['-DP0=/a "b") (allow default', "-DP1=/c"])
         self.assertIn('(subpath (param "P0"))', t)
+
+    def test_process_info_is_denied_but_its_own(self):
+        # (deny default) does not cover process-info*: denied explicitly, then its own allowed (ProcessInfo runs it)
+        self.assertLess(S.BASE.index("(deny process-info*)"), S.BASE.index("(allow process-info* (target same-sandbox))"))
 
     def test_store_paths_are_checked(self):
         with self.assertRaisesRegex(S.Stop, "not a store path"):
@@ -170,6 +175,97 @@ class FixRound4(unittest.TestCase):
         made = []
         S.link(d, "a/b/c/x", "/nix/store/y", made)
         self.assertEqual(made, [os.path.join(d, "a/b"), os.path.join(d, "a/b/c"), os.path.join(d, "a/b/c/x")])
+
+
+# What a sandboxed process reads of another process (PROBE PID): for each of KERN_PROCARGS2 and KERN_PROCARGS, the
+# sysctl's result, its errno and whether the markers are in what it returned (never the buffer itself: it holds the
+# process's environment), then proc_listpids and proc_pidpath's results.
+PROBE = r'''
+import ctypes, ctypes.util, json, sys
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+pid, marks, out = int(sys.argv[1]), [m.encode() for m in sys.argv[2:]], {}
+for name, mib in (("procargs2", (1, 49, pid)), ("procargs", (1, 38, pid))):
+    m = (ctypes.c_int * 3)(*mib); size = ctypes.c_size_t(1 << 18); buf = ctypes.create_string_buffer(1 << 18)
+    ctypes.set_errno(0)
+    rc = libc.sysctl(m, 3, buf, ctypes.byref(size), None, 0)
+    got = buf.raw[:size.value] if rc == 0 else b""
+    out[name] = [rc, ctypes.get_errno(), [mk in got for mk in marks]]
+path = ctypes.create_string_buffer(4096)
+ctypes.set_errno(0)
+out["pidpath"] = [libc.proc_pidpath(pid, path, 4096), ctypes.get_errno()]
+print(json.dumps(out))
+'''
+# A harmless argument and variable of the process the test starts: what a leak would show
+ARG_MARK, ENV_MARK = "pot-procargs-arg-5c1e", "pot-procargs-env-9b7d"
+
+
+@unittest.skipUnless(os.uname().sysname == "Darwin", "sandbox-exec is macOS's")
+class ProcessInfo(unittest.TestCase):
+    """A run reads nothing of a process outside it: `(deny default)` does not cover process-info*, so BASE denies it
+    (KERN_PROCARGS2 is a process's arguments and environment). v0.1.0 to v0.13.0 only allowed its own."""
+
+    def setUp(self):
+        import subprocess
+        try:
+            ok = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                                capture_output=True).returncode == 0
+        except OSError:
+            ok = False
+        if not ok:
+            self.skipTest("sandbox-exec can't apply a profile here (nix's build sandbox is itself Seatbelt); "
+                          "tests/run.sh's pot_seatbelt covers it")
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
+
+    def outside(self):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-I", "-S", "-c", "import time; time.sleep(60)", ARG_MARK],
+                             env={"POT_TEST_MARK": ENV_MARK}, stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p.pid
+
+    def sandboxed(self, code, *args):
+        """CODE in python under BASE, with python's files readable and runnable (as a run's closure is: the store
+        stands in for python's closure)"""
+        import json
+        import subprocess
+        prof = S.Profile()
+        prof.paths("allow file-read* process-exec", "subpath",
+                   ["/nix/store"] + [os.path.realpath(p) for p in (sys.prefix, sys.base_prefix)])
+        with open(os.path.join(self.d, "p.sb"), "w") as f:
+            f.write(prof.text())
+        r = subprocess.run(["/usr/bin/sandbox-exec", "-f", os.path.join(self.d, "p.sb"), *prof.params,
+                            sys.executable, "-I", "-S", "-c", code, *args], capture_output=True, text=True, timeout=60,
+                           env={"PATH": "/usr/bin:/bin"})
+        if "sandbox_apply: Operation not permitted" in r.stderr:
+            # a process already under a profile that denies by default (nix's builder, here and on most Macs) can't
+            # apply another
+            self.skipTest("sandbox-exec can't apply pot's profile here (already sandboxed); tests/run.sh's "
+                          "pot_seatbelt covers it")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_another_process_s_arguments_and_environment_are_not_read(self):
+        out = self.sandboxed(PROBE, str(self.outside()), ARG_MARK, ENV_MARK)
+        for name in ("procargs2", "procargs"):
+            rc, errno, found = out[name]
+            self.assertEqual(found, [False, False], f"{name}: an outside process's arguments or environment were read")
+            self.assertEqual((rc, errno), (-1, 1), name)                          # EPERM
+        self.assertEqual(out["pidpath"], [0, 1])                                  # nor its program's path
+
+    def test_its_own_processes_are_still_read(self):
+        # the run's own child: process-info for the same sandbox stays allowed (ps, a Node pty, a supervisor)
+        code = ("import subprocess, sys\n"
+                "p = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)', sys.argv[1]])\n"
+                "sys.argv[1:] = [str(p.pid), sys.argv[1]]\n"
+                "try:\n"
+                f"    exec({PROBE!r}, {{}})\n"
+                "finally:\n"
+                "    p.kill(); p.wait()\n")
+        out = self.sandboxed(code, ARG_MARK)
+        self.assertEqual(out["procargs2"][:2], [0, 0])
+        self.assertEqual(out["procargs2"][2], [True])
+        self.assertGreater(out["pidpath"][0], 0)
 
 
 if __name__ == "__main__":

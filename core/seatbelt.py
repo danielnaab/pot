@@ -29,10 +29,11 @@ own-pidns protected-as-mounts local-listen same-path-clone nest resource-limits 
 separate-kernel. Nesting is refused (pot inside a run on macOS refuses; a narrower child is never
 flattened into its parent).
 
-Residuals (design §16, 12): no process isolation (a run lists this user's processes, and Seatbelt does
-not check KERN_PROCARGS2, so a run can read the arguments and environment of every process of the same
-user, including credentials another program holds in its environment); sockets a run creates are on
-the host's file system; a protected folder is a path rule, not a mount point.
+Residuals (design §16, 12): no process isolation (a run signals and reads the process info of its own
+processes alone, but it can look up any process of this user's by pid, kern.proc.pid: its name, owner,
+parent and start, not its arguments or environment); sockets a run creates are on the host's file system;
+a protected folder is a path rule, not a mount point. (deny default) does not cover process-info*: until
+BASE denied it, a run read every process's KERN_PROCARGS2, its arguments and environment.
 """
 import json
 import os
@@ -66,9 +67,12 @@ BASE = r'''(version 1)
 ; pot's Seatbelt profile (core/seatbelt.py), written at start from the run's policy.json
 (deny default)
 
-; processes: its own; no process-info and no signal toward a process outside the sandbox
+; processes: its own; no process-info and no signal toward a process outside the sandbox. (deny default) does
+; not cover process-info*: without this deny, a run read any process's KERN_PROCARGS2 (its arguments and
+; environment), proc_pidinfo and proc_listpids
 (allow process-fork)
 (allow signal (target same-sandbox))
+(deny process-info*)
 (allow process-info* (target same-sandbox))
 
 ; sysctls that libc, Python, Node and Go read (no kern.proc.all: no listing every process)
