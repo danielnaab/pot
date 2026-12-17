@@ -159,6 +159,8 @@ struct Opts {
 /// its VM.
 struct World {
     top: PathBuf,
+    /// The test run's short folder.
+    short: PathBuf,
     run: PathBuf,
     config: PathBuf,
     name: String,
@@ -176,6 +178,8 @@ impl World {
             for pid in machines(&prefix) {
                 kill(pid);
             }
+            // an earlier run of this test's short links (one that panicked before its cleanup)
+            unlink_into(&s.short, &top);
             fs::remove_dir_all(&top).unwrap();
         }
         let (src, run) = (top.join("src"), top.join("run"));
@@ -281,6 +285,7 @@ impl World {
         fs::write(run.join("launch.json"), l.to_string()).unwrap();
         let mut world = World {
             top,
+            short: s.short.clone(),
             run,
             config: config_path,
             name: String::new(),
@@ -375,6 +380,23 @@ impl Drop for World {
         let _ = self.output("cleanup");
         for pid in machines(&self.name) {
             kill(pid);
+        }
+        // the links a cleanup kept (its VM's disk kept, or a failed test's): only this test's own
+        unlink_into(&self.short, &self.top);
+    }
+}
+
+/// Each link in SHORT (the test run's short folder) that names a path in TOP (one test's folder) removed; nothing
+/// else in it, and nothing followed.
+fn unlink_into(short: &Path, top: &Path) {
+    let top = fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf());
+    let Ok(entries) = fs::read_dir(short) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        let ours = p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+            && fs::read_link(&p).is_ok_and(|t| t.starts_with(&top));
+        if ours {
+            let _ = fs::remove_file(&p);
         }
     }
 }

@@ -52,6 +52,7 @@ def alive(pid):
 
 
 @unittest.skipUnless(REAL_SSH, "no ssh on PATH: the broker asks ssh -G")
+@unittest.skipUnless(hasattr(os, "waitid"), "no os.waitid in this Python (macOS before 3.13): broker.py refuses to start (Refused)")
 class WorkerGroups(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
