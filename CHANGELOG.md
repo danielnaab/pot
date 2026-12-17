@@ -7,6 +7,20 @@ v2.14.0's `sandbox` on).
 
 ## Unreleased
 
+### Added
+
+- **A root on Apple-silicon macOS offers the msb backend's inputs.** mkRoot's `msb = { }` evaluates and builds on
+  aarch64-darwin (x86_64-darwin and aarch64-linux are still refused, now with `pinned for x86_64-linux and
+  aarch64-darwin only`). `nix/msb.nix` pins msb 0.8.5's darwin tarball by the release's sha256, installed as shipped
+  so its ad-hoc signature holds; the build checks the files against the tarball's, the hypervisor entitlement and
+  the signing identifier (`passthru.signingId`). The guest is aarch64-linux: its programs are the root's nixpkgs'
+  Linux builds from the binary cache (no Linux builder), and the Mac builds the image, the closure lists and the
+  guest store, one folder of exactly those closures (cloned on APFS). The config names host paths (darwin) and guest
+  paths (Linux) apart, maps the standard set's darwin paths to their Linux builds (`guestPackages`), and has no
+  bubblewrap, KVM or setpriv. Seatbelt stays the default backend, and msb is never one. pot-msb does not read this
+  config yet: on macOS it still says it runs on Linux only. Nothing changes on Linux (every Linux check's derivation
+  is the same). [msb's inputs](docs/reference/msb.md#inputs).
+
 ### Fixed
 
 - **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`

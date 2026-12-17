@@ -48,10 +48,18 @@ Then `pot vm CMD` runs CMD in a VM, in a dispatch clone of the repository. The r
 ([Inputs](#inputs)) and a `pot-backend-msb` wrapper, and adds `backends.msb = { kind = "msb"; program = …; }` to its
 manifest. Checked when the root evaluates ([Home-manager options](pot.md#home-manager-options)):
 
-- x86_64 Linux only in this release: `nix/msb.nix` pins msb's x86_64 build. On another Linux, `pot.lib.mkRoot: msb:
-  the msb backend's msb is pinned for x86_64-linux only in this release (this root is aarch64-linux's)`; on Darwin,
-  `pot.lib.mkRoot: msb: the msb backend is Linux's in this release (this root is aarch64-darwin's)`. A pot-msb built
-  for another OS proves nothing: `the msb backend runs on Linux only in this release`.
+- x86_64 Linux and Apple-silicon macOS (aarch64-darwin, unreleased): `nix/msb.nix` pins msb's build for each, by its
+  sha256 in the release's `checksums.sha256`; the macOS one as shipped, its ad-hoc signature, hypervisor entitlement
+  and signing identifier checked when it builds. Elsewhere, `pot.lib.mkRoot: msb: the msb backend's msb is pinned for
+  x86_64-linux and aarch64-darwin only in this release (this root is aarch64-linux's)`. A pot-msb built for another
+  OS proves nothing: `the msb backend runs on Linux only in this release` (on macOS too, until pot-msb reads the
+  macOS config below: today it refuses that config's keys).
+- On macOS the guest is aarch64-linux, and every program it runs is the root's nixpkgs' aarch64-linux build
+  (`pkgs.pkgsLinux`), from the binary cache: no Linux builder is needed. What pot makes for the guest is built on
+  the Mac: the image, the closure lists and the guest store, one folder of exactly those closures (cloned, not
+  copied, on APFS), which the VM sees as its `/nix/store` through one read-only share. It is the root's, the same
+  for every run, so `closure-store` is not claimed on macOS. The root's `tools`, kits' packages and `--package` have
+  no Linux build there: only the standard set's ([Inputs](#inputs): `guestPackages`).
 - Never the default backend, which runs every context: `pot.lib.mkRoot: defaultBackend = "msb": the msb backend runs
   dispatch clones only, …`. A context under it that is not a clone fails when the root builds: `the root's contexts:
   vm: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")`.
@@ -78,6 +86,22 @@ a cache: KVM's and msb's state change under one build ([Which backend](pot.md#wh
 | `python`, `pins`, `msblook` | The host's look: `python -I -S PINS clone\|before GIT RUNDIR` at `prepare`, `python -I -S MSBLOOK GIT RUNDIR` at `after` |
 | `proxy`, `broker`, `shim`, `socat`, `setpriv`, `netClosure`, `shimClosure` | The network's and the relays' programs (bwrap's names). pot's proxy and broker run on the host; the shims (python, `shim.py`) run in the guest under `shimClosure`; socat is a real file under `netClosure` (the guest's relays, and the host's nix relay under setpriv's `--pdeathsig`). `netClosure` joins the guest's store with any route, `shimClosure` with `status.relay` or `git.fetch` |
 | `cpus`, `memory`, `disk`, `maxDuration`, `bundleMax` | The VM's limits ([Limits](#limits)) |
+
+On macOS (aarch64-darwin, unreleased) the host and the guest have different store paths, so each shared name keeps
+its meaning by side, and the config has no `msbClosure`, `kvm`, `bwrap` or `setpriv` (a Linux config has none of
+the keys below):
+
+| Key | Side | What |
+|---|---|---|
+| `msb`, `python`, `pins`, `msblook`, `proxy`, `broker`, `git`, `tar` | host (darwin) | As on Linux; `git` is pot's staging's, `tar` GNU tar (the seed) |
+| `msbSigningId` | host | msb's ad-hoc signing identifier (`msb-55554944e6c7309cd30536eaadec7def3171b8a4`), which pot-msb's Seatbelt profile scopes msb's process rules to |
+| `sandboxExec` | host | `/usr/bin/sandbox-exec`, which wraps every msb process in place of bubblewrap |
+| `shortDir` | host | The root's `stateDir` and `/m` (`~/.local/state/pot/m`, `~` as the root gives it): the folder of short links for msb's sockets (macOS refuses socket paths of 104 bytes or more) |
+| `sh`, `shell`, `env`, `cacert`, `terminfo`, `tzdir`, `mount`, `socat`, `shim` | guest (aarch64-linux) | As on Linux, the guest's builds; `shim` is pot's `shim.py`, run by `guestPython` |
+| `guestGit`, `guestTar`, `guestPython` | guest | git and tar in the guest (the seed's check, the collect) and the shims' python |
+| `baseClosure`, `guestClosure`, `netClosure`, `shimClosure` | guest | Closure lists of the guest's programs: the base set, git, tar and util-linux, socat, and python with pot's sources |
+| `guestStore` | host folder, guest `/nix/store` | One folder holding exactly the union of those closures and `guestPackages`' builds, shared read-only as the guest's `/nix/store` |
+| `guestPackages` | both | Each standard package's darwin store path, mapped to the aarch64-linux build of the same nixpkgs attribute: a run's `package` item is carried out only when it is one of these |
 
 ### Limits
 
