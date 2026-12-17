@@ -41,6 +41,12 @@ v2.14.0's `sandbox` on).
 
 ### Fixed
 
+- **pot doctor's msb row on macOS** says `Hypervisor.framework and msb work`, never KVM (Linux's row is unchanged).
+  [pot doctor](docs/reference/pot.md).
+- **The msb backend under a stateDir reached through a link** (`/tmp` on macOS, a linked home): `prepare` refused
+  every run, `a clone that is not the run folder's`, comparing pot's path of the clone with the run folder's resolved
+  one. It now takes the run folder as the policy names it when that is the same folder.
+
 - **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`
   used calls only Linux has (pidfds, `mkfifoat`, its device numbers). Both build there now, and their tests pass. At
   run time both stay Linux's: off Linux, pot-msb's `probe` still says `the msb backend runs on Linux only in this

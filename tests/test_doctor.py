@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import tempfile
 import types
 import unittest
@@ -178,11 +179,16 @@ class DoctorJson(unittest.TestCase):
             self.assertEqual((b["marked"], rc), (False, 0))
             self.assertEqual(b["text"], "git.fetch ssh://git@forge.example/*: key file ~/.ssh/forge (not the ssh agent)")
 
+    def test_the_msb_rows_words(self):
+        # on macOS the msb backend runs under Hypervisor.framework: its row never names KVM
+        self.assertEqual(pot.msb_works("linux"), "KVM and msb work")
+        self.assertEqual(pot.msb_works("darwin"), "Hypervisor.framework and msb work")
+
     def test_the_msb_row(self):
         self.root["backends"]["msb"] = {"kind": "msb", "program": self.vm}
         rc, text = self.doctor(False)
         line = next(x for x in text.splitlines() if "msb:" in x)
-        self.assertIn("msb: KVM and msb work; proves separate-kernel own-netns same-path-clone; lacks closure-store", line)
+        self.assertIn(f"msb: {pot.msb_works(sys.platform)}; proves separate-kernel own-netns same-path-clone; lacks closure-store", line)
         self.assertNotIn("(", line.split("msb:")[0])
         m = next(b for b in json.loads(self.doctor(True)[1])["backends"] if b["name"] == "msb")
         self.assertEqual((m["kind"], m["engine"], m["works"], m["proves"], m["selected"]),

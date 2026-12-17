@@ -3726,7 +3726,12 @@ EOF
   # shellcheck disable=SC2317
   doctor_() { m_ doctor; [ $? -le 1 ]; }
   ran "msb: pot doctor" doctor_
-  expect "lists the msb backend, working" holds "msb: KVM and msb work; proves"
+  if [ -n "$mac" ]; then
+    expect "lists the msb backend, working" holds "msb: Hypervisor.framework and msb work; proves"
+    refuse "never naming KVM on macOS" holds "msb: KVM"
+  else
+    expect "lists the msb backend, working" holds "msb: KVM and msb work; proves"
+  fi
   refuse "its msb row is not marked" holds "! msb:"
   refused "msb: pot work under it" m_ --backend msb true
   expect "is refused: clones only" holds "pot (work): the msb backend runs dispatch clones only: pot dispatch CMD, or pot --clone CMD"
