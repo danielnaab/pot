@@ -953,7 +953,8 @@ fn after_recovers_a_killed_run() {
     assert_eq!(o.status.code(), Some(75), "{}", lines(&o));
     assert!(o.stdout.is_empty(), "{}", lines(&o));
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("msb ls failed, so the VM may be there still"),
+        String::from_utf8_lossy(&o.stderr).contains("msb ls failed, so the VM may be there still")
+            && String::from_utf8_lossy(&o.stderr).contains("database is locked"),
         "{}",
         lines(&o)
     );
@@ -1067,12 +1068,15 @@ fn failing_ls(s: &Setup, w: &World) -> PathBuf {
 }
 
 /// A config whose msb fails (exit 1, saying WHY) when SUBJECT (`$1`, `$*`) matches the case pattern PATTERN, and is
-/// msb otherwise: a script, with bash's closure beside msb's in its bubblewrap.
+/// msb otherwise: a script, with bash's closure beside msb's in its bubblewrap. The script is added to the store, as
+/// `msbClosure` holds store paths: a folder of the checkout's is hidden in that bubblewrap when it is under `/tmp`
+/// (its `--tmpfs /tmp`), and msb could not be run at all.
 fn failing(s: &Setup, w: &World, tag: &str, subject: &str, pattern: &str, why: &str) -> PathBuf {
     let dir = w.top.join(format!("failing-{tag}"));
-    fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join(format!("pot-test-failing-{tag}"));
+    fs::create_dir_all(&bin).unwrap();
     let shell = cfg(s, "shell");
-    let script = dir.join("msb");
+    let script = bin.join("msb");
     fs::write(
         &script,
         format!(
@@ -1082,17 +1086,20 @@ fn failing(s: &Setup, w: &World, tag: &str, subject: &str, pattern: &str, why: &
     )
     .unwrap();
     fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let added = Command::new("nix-store").arg("--add").arg(&bin).output().unwrap();
+    assert!(added.status.success(), "nix-store --add: {}", lines(&added));
+    let stored = String::from_utf8(added.stdout).unwrap().trim().to_string();
     let bash = Command::new("nix-store")
         .args(["-qR", &top_of(&shell)])
         .output()
         .unwrap();
     let mut closure = fs::read_to_string(cfg(s, "msbClosure")).unwrap();
     closure.push_str(&String::from_utf8(bash.stdout).unwrap());
-    closure.push_str(&dir.display().to_string());
+    closure.push_str(&stored);
     closure.push('\n');
     fs::write(dir.join("closure"), closure).unwrap();
     let mut c: serde_json::Value = serde_json::from_str(&fs::read_to_string(&w.config).unwrap()).unwrap();
-    c["msb"] = script.display().to_string().into();
+    c["msb"] = format!("{stored}/msb").into();
     c["msbClosure"] = dir.join("closure").display().to_string().into();
     let path = dir.join("config.json");
     fs::write(&path, c.to_string()).unwrap();

@@ -83,6 +83,14 @@ v2.14.0's `sandbox` on).
   `nix flake prefetch --json` for the copy (`storePath`), the same store path, with lazy trees on or off; the
   refusal names `nix flake prefetch`. `tests/run.sh` compares nix's stdout
   alone where it compares a value, so a warning nix prints on stderr no longer fails it.
+- **The msb backend's VM tests from a checkout under `/tmp`.** The tests' failing msb (`failing` in
+  `backends/msb/tests/vm.rs`) was a script in the checkout, named in `msbClosure`, which holds store paths; the
+  bubblewrap around every msb process mounts a tmpfs on `/tmp` after binding that closure, so from a checkout under
+  `/tmp` the script was hidden and bubblewrap could not run it (`execvp …/failing-*/msb: No such file or directory`).
+  `recovery_keeps_what_came_back`, `a_bundle_renamed_before_the_manifest_is_kept` and
+  `cleanup_without_a_name_keeps_a_running_vm` failed, and the tests that expect msb to fail passed without running
+  it. The script is now added to the store (`nix-store --add`), and `after_recovers_a_killed_run` checks that the
+  failing msb's own message reached its output. pot itself is unchanged.
 
 ## v0.13.0 - 2026-12-16
 
