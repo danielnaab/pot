@@ -19,6 +19,12 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_pot-msb");
 
+// macOS (Apple silicon): its own VM tests, gated on Hypervisor.framework and POT_TEST_MSB; the tests below are
+// Linux's, gated on /dev/kvm, and skip there
+#[cfg(target_os = "macos")]
+#[path = "vm/macos.rs"]
+mod macos;
+
 /// mkRoot's msb config for a root offering the msb backend (what `tests/run.sh msb` builds): pot-msb itself is the
 /// cargo build's, so the root's own backend program is never built (`msbFor` names coreutils, unused). Beside it the
 /// root's own `pot` (its launcher in the guest), a kit bundle with one command, `nk` (a wrapper's manifest), and curl
@@ -151,7 +157,12 @@ fn top_of(p: &str) -> String {
 }
 
 fn git(s: &Setup, dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(cfg(s, "git"))
+    git_at(&cfg(s, "git"), dir, args)
+}
+
+/// GIT ARGS in DIR, as a test's user (no config of the caller's); its stdout, trimmed.
+fn git_at(git: &str, dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(git)
         .arg("-C")
         .arg(dir)
         .args([

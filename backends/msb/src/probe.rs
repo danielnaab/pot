@@ -655,7 +655,11 @@ mod tests {
             msb: Some(me.clone()),
             ..bad.clone()
         };
-        assert!(probe(&no_sandbox).unwrap_err().contains("names no sandboxExec program"));
+        assert!(
+            probe(&no_sandbox)
+                .unwrap_err()
+                .contains("names no sandboxExec program")
+        );
         let c = Config {
             msb: Some(me),
             sandbox_exec: Some("/usr/bin/sandbox-exec".into()),
