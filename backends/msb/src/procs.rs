@@ -50,6 +50,7 @@ impl Target {
     }
 
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn raw(self) -> i32 {
         self.0.as_raw_nonzero().get()
     }
