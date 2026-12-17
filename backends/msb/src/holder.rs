@@ -307,7 +307,10 @@ fn open_ns(pid: i32, what: &str, inode: u64) -> Result<OwnedFd, String> {
 
 /// The recorded holder: joined (`Some`), or confirmed gone (`None`: PID 1 has exited, or its pid now runs in another
 /// PID namespace, so the holder's ended with it). `Err` when neither can be established (review round 5, finding
-/// 1): it may be running still, so nothing replaces it or its record.
+/// 1): it may be running still, so nothing replaces it or its record. A holder caught exiting (PID 1 killed, the
+/// kernel ending its namespace, or exited and not yet reaped by bubblewrap's host process) is still [`there`], its
+/// pid, namespace and start time unchanged, but its sleep may be gone, so it can't be joined: that is `None` only once
+/// PID 1's pidfd reports the exit, awaited for up to [`EXITING`]; a PID 1 that still runs then is `Err`.
 pub fn attach(h: &Holder) -> Result<Option<Joined>, String> {
     let Some(pid) = rustix::process::Pid::from_raw(h.pid1) else {
         return Ok(None);
@@ -321,10 +324,24 @@ pub fn attach(h: &Holder) -> Result<Option<Joined>, String> {
     if !there(h, &fd, "/proc")? {
         return Ok(None);
     }
-    let joined = join(h)?;
+    let joined = match join(h) {
+        Ok(j) => j,
+        // gone only once its exit is confirmed: "can't be joined" alone is not
+        Err(e) => {
+            return match exits_within(&fd, EXITING) {
+                Ok(true) => Ok(None),
+                Ok(false) => Err(e),
+                Err(w) => Err(format!("{e} (pid {}: {w})", h.pid1)),
+            };
+        }
+    };
     drop(fd);
     Ok(Some(joined))
 }
+
+/// How long [`attach`] awaits the exit of a PID 1 it can't join, and [`kill`] one it signalled: the kernel reports it
+/// once every process of the namespace is gone, a VM of several GiB included.
+const EXITING: Duration = Duration::from_secs(10);
 
 /// Join a running holder: its three namespaces, each checked against the record.
 pub fn join(h: &Holder) -> Result<Joined, String> {
@@ -894,7 +911,6 @@ pub fn kill(h: &Holder) -> Result<(), String> {
 
 /// SIGKILL to PID1 through a pidfd, its exit awaited; with H, only once [`there`] says, the pidfd open, that it is H's.
 fn kill_pid1(pid1: i32, h: Option<&Holder>) -> Result<(), String> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let Some(pid) = rustix::process::Pid::from_raw(pid1) else {
         return Ok(());
     };
@@ -913,19 +929,32 @@ fn kill_pid1(pid1: i32, h: Option<&Holder>) -> Result<(), String> {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
         Err(e) => return Err(format!("the holder (pid {pid1}): SIGKILL: {e}")),
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    match exits_within(&fd, EXITING) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "the holder (pid {pid1}) still runs {} s after SIGKILL",
+            EXITING.as_secs()
+        )),
+        Err(e) => Err(format!("the holder (pid {pid1}): {e}")),
+    }
+}
+
+/// Whether the process FD (a pidfd) holds exits within WITHIN: `true` once its pidfd is readable.
+fn exits_within(fd: &OwnedFd, within: Duration) -> Result<bool, String> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let deadline = Instant::now() + within;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let t = Timespec {
-            tv_sec: i64::try_from(left.as_secs()).unwrap_or(10),
+            tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: i64::from(left.subsec_nanos()),
         };
-        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
         match poll(&mut fds, Some(&t)) {
-            Ok(0) => return Err(format!("the holder (pid {pid1}) still runs 10 s after SIGKILL")),
-            Ok(_) => return Ok(()),
+            Ok(0) => return Ok(false),
+            Ok(_) => return Ok(true),
             Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(format!("the holder (pid {pid1}): waiting: {e}")),
+            Err(e) => return Err(format!("waiting: {e}")),
         }
     }
 }

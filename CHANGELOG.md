@@ -91,6 +91,13 @@ v2.14.0's `sandbox` on).
   `cleanup_without_a_name_keeps_a_running_vm` failed, and the tests that expect msb to fail passed without running
   it. The script is now added to the store (`nix-store --add`), and `after_recovers_a_killed_run` checks that the
   failing msb's own message reached its output. pot itself is unchanged.
+- **The msb backend's `after` no longer keeps a holder that is exiting.** A holder whose PID 1 was killed (the run
+  killed with it) and that `after` caught while the kernel still ended its namespace, or before bubblewrap reaped
+  PID 1, matched its record (pid, namespace, start time), but its sleep was gone, so it could not be joined: `after`
+  kept it (`the run's holder (pid N) could not be joined, so it is kept: /proc/M/ns/user: No such file or
+  directory`) and stayed pending, though the run was gone. A holder that can't be joined now waits up to 10 s on PID
+  1's pidfd: once it reports the exit, the holder is confirmed gone and replaced; a PID 1 that still runs is kept as
+  before. [After](docs/reference/msb.md#after).
 
 ## v0.13.0 - 2026-12-16
 
