@@ -1803,7 +1803,8 @@ EOF
     echo new > made.txt && git add made.txt && git commit -qm "run: made" && git log -1 --format=%s
     touch .git/hooks/x 2>/dev/null || echo "hooks: read-only"; git config core.fsmonitor x 2>/dev/null || echo "config: read-only"
     echo .. > .git/commondir 2>/dev/null || echo "commondir: refused"'
-  expect "at the original path" has "$c"
+  # (macOS: the workspace's real path, mktemp's /var/folders being /private/var/folders)
+  if [ -n "$mac" ]; then expect "at the original path" has "$(cd "$c" && pwd -P)"; else expect "at the original path" has "$c"; fi
   expect "POT_CLONE=1" has "clone=1"
   expect "from the base, not the working tree" has "0"
   expect "the commit is made in the clone" has "run: made"
@@ -3640,13 +3641,22 @@ EOF
 # (top and scion) and leaves a file uncommitted, the exit line, the fetch, the files pot wrote validating, a dispatch
 # whose pot is killed recovered by pot runs, pot work under it refused, pot doctor's row, and no VM left; with the
 # network (vmnet) and a repo kit asking for example.com and nix, a run through pot's proxy and the nix relay.
+# On Apple-silicon macOS (aarch64-darwin, sysctl kern.hv_support 1) the same, with a short stateDir (msb's socket
+# paths go through its short links, 51 bytes at most), no nix relay (the nix binding is refused there), and the repo
+# kit's own package refused (refuse-only: only the root's standard set runs, as its Linux builds).
 msb_reap() {
   local f n
-  for f in "$work"/mstate/runs/*/msb/name; do
+  for f in "${msb_state:-$work/mstate}"/runs/*/msb/name; do
     [ -f "$f" ] || continue
     n=$(cat "$f")
     case "$n" in
-      pot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*) pkill -KILL -f -- "POT_MSB_VM $n " 2>/dev/null || true ;;
+      pot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*)
+        # Linux: each run's holder names its VM; macOS: its msb machine does (machine … --name NAME)
+        if [ "$sys" = aarch64-darwin ]; then
+          pkill -KILL -f -- "machine .*--name $n( |\$)" 2>/dev/null || true
+        else
+          pkill -KILL -f -- "POT_MSB_VM $n " 2>/dev/null || true
+        fi ;;
     esac
   done
 }
@@ -3656,17 +3666,29 @@ sec_msb() {
     echo "skip msb: POT_TEST_MSB=1 runs it (it boots microVMs under KVM)"
     return 0
   fi
-  if [ "$sys" != x86_64-linux ]; then
-    echo "skip msb: the msb backend is x86_64 Linux's in this release (this is $sys)"
-    return 0
-  fi
-  if ! { : 3<>/dev/kvm; } 2>/dev/null; then
-    echo "skip msb: /dev/kvm can't be opened read-write here (the msb backend needs KVM: the kvm group)"
-    return 0
-  fi
+  local mac=""
+  case "$sys" in
+    x86_64-linux)
+      if ! { : 3<>/dev/kvm; } 2>/dev/null; then
+        echo "skip msb: /dev/kvm can't be opened read-write here (the msb backend needs KVM: the kvm group)"
+        return 0
+      fi ;;
+    aarch64-darwin)
+      if [ "$(sysctl -n kern.hv_support 2>/dev/null)" != 1 ]; then
+        echo "skip msb: this Mac has no Hypervisor.framework support (sysctl kern.hv_support is not 1)"
+        return 0
+      fi
+      mac=1 ;;
+    *)
+      echo "skip msb: the msb backend is x86_64 Linux's and Apple-silicon macOS's in this release (this is $sys)"
+      return 0 ;;
+  esac
+  # the runs' state: on macOS a short folder of its own (msb's sockets, through STATEDIR/m, must fit 104 bytes)
+  msb_state=$work/mstate
+  [ -z "$mac" ] || msb_state=$(mktemp -d /tmp/pmsb.XXXXXX)
   # a failed case exits through fail: every VM of this section's runs is reaped then, before the work folder goes
   # (each run's holder names its VM on its command line: --setenv POT_MSB_VM NAME, NAME from msb/name)
-  trap 'msb_reap; [ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
+  trap 'msb_reap; [ -n "${KEEP:-}" ] || rm -rf "$work"; case "$msb_state" in /tmp/pmsb.*) [ -n "${KEEP:-}" ] || rm -rf "$msb_state" ;; esac' EXIT
   prov smb && release smb v1.0.0
   local c=$work/mc && mkdir -p "$c" && git_ -C "$c" init -q && cd "$c"
   echo "# vm" > README.md
@@ -3678,7 +3700,7 @@ sec_msb() {
   inputs.pot.url = "path:$pot";
   inputs.nixpkgs.follows = "pot/nixpkgs";
   outputs = { pot, nixpkgs, ... }: let pkgs = nixpkgs.legacyPackages.$sys;
-    common = { inherit pkgs; name = "msb"; grantsFile = "$work/mgrants/grants.json"; stateDir = "$work/mstate";
+    common = { inherit pkgs; name = "msb"; grantsFile = "$work/mgrants/grants.json"; stateDir = "$msb_state";
       msb = { cpus = 1; memory = "1G"; disk = "2G"; }; }; in {
     packages.$sys = {
       # vm offline; vmnet with the kits' network and the root's nix binding (a grove-like repo's)
@@ -3698,7 +3720,7 @@ EOF
   ml() { env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE "$work/mr/bin/pot" "$@" </dev/null; }
   # shellcheck disable=SC2317
   m_() { POT_QUIET=1 ml "$@"; }
-  local st=$work/mstate/runs
+  local st=$msb_state/runs
 
   # exit 1 is allowed: the caller's own ~/.config/pot/launcher names another pot (its row is marked, not msb's)
   # shellcheck disable=SC2317
@@ -3714,7 +3736,12 @@ EOF
   # a run in the VM: its own kernel, the clone at the original path, a scion commit and a top commit, a dirty file;
   # the source's origin names a token: the host clone keeps the URL without it, and the VM gets no URL at all
   git_ remote add origin "https://user:s3cr3t-token@example.invalid/mc.git"
-  local hostboot && hostboot=$(cat /proc/sys/kernel/random/boot_id)
+  local hostboot
+  if [ -n "$mac" ]; then
+    hostboot=$(sysctl -n kern.bootsessionuuid | tr 'A-F' 'a-f')
+  else
+    hostboot=$(cat /proc/sys/kernel/random/boot_id)
+  fi
   # shellcheck disable=SC2016 # the run's shell expands them
   ran "msb: a run in a VM" ml vm sh -c 'echo "kernel=$(uname -r)"; echo "boot=$(cat /proc/sys/kernel/random/boot_id)"; pwd
     t=s3cr3t; echo "origin=$(git config --get remote.origin.url || echo none)"; grep -rlF "$t-token" . | sed "s/^/token in /"
@@ -3723,7 +3750,8 @@ EOF
     echo dirty >> README.md; git log -1 --format=%s'
   expect "in the guest's kernel" has "kernel=6.12.118"
   refuse "with a boot of its own" has "boot=$hostboot"
-  expect "at the original path" has "$c"
+  # (macOS: the workspace's real path, mktemp's /var/folders being /private/var/folders)
+  if [ -n "$mac" ]; then expect "at the original path" has "$(cd "$c" && pwd -P)"; else expect "at the original path" has "$c"; fi
   expect "the VM's clone names no origin URL" has "origin=none"
   refuse "no file in the VM holds the token" holds "token in "
   expect "the commit is made in the VM" has "vm: made"
@@ -3758,7 +3786,9 @@ EOF
   # a detached dispatch whose pot is killed with its process group (SIGKILL), once its command has committed: the
   # next pot runs recovers it (the VM's commits collected and staged)
   ran "msb: a detached run to kill" m_ vm --detach sh -c 'git -c user.name=t -c user.email=t@e commit -q --allow-empty -m crash && echo committed && sleep 300'
-  local kid=$out pgid i
+  # the run's id, its last line (macOS adds a start note before it)
+  local kid pgid i
+  kid=$(tail -n1 <<<"$out")
   for i in $(seq 1 120); do grep -qx committed "$st/$kid/output.log" 2>/dev/null && break; sleep 0.5; done
   expect "it committed" grep -qx committed "$st/$kid/output.log"
   pgid=$(jq -r 'select(.ev == "start") | .pid' "$st/$kid/log.jsonl")
@@ -3772,7 +3802,8 @@ EOF
   # the same, with only the outer pot killed: its backend's run goes on holding the run, so a pot runs that comes
   # first leaves its after pending (recovering), and a later one, once the backend's run ended, recovers the commit
   ran "msb: a detached run whose pot alone is killed" m_ vm --detach sh -c 'git -c user.name=t -c user.email=t@e commit -q --allow-empty -m alone && echo committed && sleep 25'
-  local aid=$out apid
+  local aid apid
+  aid=$(tail -n1 <<<"$out")
   for i in $(seq 1 120); do grep -qx committed "$st/$aid/output.log" 2>/dev/null && break; sleep 0.5; done
   expect "it committed" grep -qx committed "$st/$aid/output.log"
   apid=$(jq -r 'select(.ev == "start") | .pid' "$st/$aid/log.jsonl")
@@ -3793,14 +3824,17 @@ EOF
   # run under vmnet: the allowed host reached through pot's proxy, nix evaluating through the host's daemon, a host not
   # asked for refused, named on the exit line and in the run's record; its discard removes msb/
   local n=$work/mn && mkdir -p "$n" && git_ -C "$n" init -q && cd "$n"
+  # macOS: no nix relay, and the kit's own curl has no Linux build there: the network alone, the standard set's curl
+  local mkit='requests.capabilities = [ { name = "nix"; } ];
+        tools = [ pkgs.curl ];'
+  [ -z "$mac" ] || mkit=""
   cat > flake.nix <<EOF
 {
   inputs.pot.url = "path:$pot";
   outputs = { pot, ... }: {
     packages.$sys.pot-kits = let pkgs = pot.inputs.nixpkgs.legacyPackages.$sys; in pot.lib.pot.kitsFor {
       inherit pkgs;
-      self = { kit = { requests.network = [ "example.com" ]; requests.capabilities = [ { name = "nix"; } ];
-        tools = [ pkgs.curl ]; }; file = "flake.nix (fixture)"; };
+      self = { kit = { requests.network = [ "example.com" ]; $mkit }; file = "flake.nix (fixture)"; };
       files = [ "scions" ];
     };
   };
@@ -3811,17 +3845,42 @@ EOF
   by_hand smb && commit init && quiet nix flake lock && commit lock
   git_ remote add origin ssh://git@fake.example/mn.git
   # shellcheck disable=SC2317 # run through ran
-  mtty_() { local a=$1; shift; (sleep 2; printf '%s' "$a") | script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE $*" /dev/null; }
+  mtty_() {
+    local a=$1; shift
+    if [ -n "$mac" ]; then
+      (sleep 2; printf '%s' "$a"; sleep 2) | script -q /dev/null env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE "$@" | tr -d '\r'
+    else
+      (sleep 2; printf '%s' "$a") | script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE $*" /dev/null
+    fi
+  }
   ran "msb: grant the repo kit's network and nix" mtty_ $'y\ny\n' "$work/mr/bin/pot" grant mn
-  expect "it records the kit's network and nix" jq -e '.grants["repo:fake.example/mn"].requests | index("capability nix") and index("network example.com:443")' "$work/mgrants/grants.json"
+  if [ -n "$mac" ]; then
+    expect "it records the kit's network" jq -e '.grants["repo:fake.example/mn"].requests | index("network example.com:443")' "$work/mgrants/grants.json"
+  else
+    expect "it records the kit's network and nix" jq -e '.grants["repo:fake.example/mn"].requests | index("capability nix") and index("network example.com:443")' "$work/mgrants/grants.json"
+  fi
+  # macOS, refuse-only: a repo kit's bundle (pot-kits) is a darwin build with no Linux one, so a run under it is
+  # refused, naming it; the network is then the run's own --net, in the vm repository, through the standard set's curl
+  local netflag=()
+  if [ -n "$mac" ]; then
+    refused "msb: a run under a repo kit (macOS: its bundle is a darwin build)" ml vmnet true
+    expect "is refused, naming the kit's package built for macOS" holds "the msb backend does not carry out yet: a package built for macOS ("
+    expect "and its kit" holds "-pot-kits, from kit repo:fake.example/mn)"
+    cd "$c"
+    netflag=(--net example.com)
+  fi
   # shellcheck disable=SC2016 # the run's shell expands them
-  ran "msb: a run with the network and nix (vmnet)" ml vmnet sh -c 'curl -sS -o /dev/null --max-time 20 -w "allowed=%{http_code}\n" https://example.com/
-    echo "eval=$(nix eval --expr 1+1)"
+  ran "msb: a run with the network and nix (vmnet)" ml vmnet "${netflag[@]}" sh -c 'curl -sS -o /dev/null --max-time 20 -w "allowed=%{http_code}\n" https://example.com/
+    if command -v nix >/dev/null; then echo "eval=$(nix eval --expr 1+1)"; fi
     curl -sS -o /dev/null --max-time 20 -w "denied=%{http_connect}\n" https://example.org/ 2>/dev/null
     git -c user.name=t -c user.email=t@e -c commit.gpgsign=false commit -q --allow-empty -m vm-net; echo "proxy=$HTTPS_PROXY"'
   expect "reaches the allowed host through pot's proxy" has "allowed=200"
   expect "its proxy is the guest's relay" has "proxy=http://127.0.0.1:3128"
-  expect "nix evaluates through the host's daemon" has "eval=2"
+  if [ -n "$mac" ]; then
+    echo "skip nix eval through the relay: the msb backend on macOS has no nix relay (the nix binding is refused)"
+  else
+    expect "nix evaluates through the host's daemon" has "eval=2"
+  fi
   expect "a host not asked for is refused" has "denied=403"
   expect "the exit line names the denial" holds "pot (vmnet): the run tried example.org:443 (not in this run)."
   local nid && nid=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
@@ -3833,16 +3892,17 @@ EOF
   expect "removes its msb folder, the helpers' sockets with it" test ! -e "$st/$nid/msb"
   cd "$c"
 
-  expect "msb: every policy.json validates" policies_valid "$work/mstate"
-  expect "msb: every launch.json validates" launches_valid "$work/mstate"
-  expect "msb: runs/2, every log line and record validates" runs_valid "$work/mstate" m_
+  expect "msb: every policy.json validates" policies_valid "$msb_state"
+  expect "msb: every launch.json validates" launches_valid "$msb_state"
+  expect "msb: runs/2, every log line and record validates" runs_valid "$msb_state" m_
   # no VM of these runs is left: no process names either run's sandbox (pot-RID-…)
   local n left=""
   for n in "$rid" "$kid" "$sid" "$aid" "$nid"; do
-    left+=$(pgrep -af -- "pot-$n-" || true)
+    if [ -n "$mac" ]; then left+=$(pgrep -lf -- "pot-$n-" || true); else left+=$(pgrep -af -- "pot-$n-" || true); fi
   done
   expect "msb: no VM of these runs is left" test -z "$left"
   trap '[ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
+  case "$msb_state" in /tmp/pmsb.*) [ -n "${KEEP:-}" ] || rm -rf "$msb_state" ;; esac
   cd "$work"
 }
 
