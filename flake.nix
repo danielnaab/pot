@@ -26,8 +26,9 @@
       # pot's release, VERSION in core/pot.py (alone: AGENTS.md rule 4)
       version = builtins.head (builtins.match "VERSION = \"([^\"]+)\"" (lib.findFirst (lib.hasPrefix "VERSION = ")
         (throw "core/pot.py: no VERSION line") (lib.splitString "\n" (builtins.readFile ./core/pot.py))));
-      # pot's unit tests under a given python (tests/test_*.py beside core's modules)
-      unitTests = pkgs: python: pkgs.runCommand "pot-unit-${python.version}" { nativeBuildInputs = [ python pkgs.git pkgs.openssh ]; } ''
+      # pot's unit tests under a given python (tests/test_*.py beside core's modules); on macOS with ps, which
+      # the tests that watch processes ask there (no /proc)
+      unitTests = pkgs: python: pkgs.runCommand "pot-unit-${python.version}" { nativeBuildInputs = [ python pkgs.git pkgs.openssh ] ++ lib.optional pkgs.stdenv.isDarwin pkgs.ps; } ''
         cp -r ${potSrc} pot && chmod -R u+w pot && cp ${./tests}/test_*.py pot/ && cp -r ${./tests/output} pot/output
         cd pot && python3 -I -m unittest discover -s . -p 'test_*.py' -v
         touch $out

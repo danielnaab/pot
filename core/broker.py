@@ -389,7 +389,9 @@ async def hangup(w):
     if fd < 0:
         await asyncio.Event().wait()
     poll = select.poll()
-    poll.register(fd, 0)
+    # POLLOUT asked for: Linux reports POLLHUP (both directions shut) whatever is asked, macOS only with the events
+    # asked for, and with POLLIN for a half-close too; with POLLOUT alone it is POLLHUP only once the end is gone
+    poll.register(fd, select.POLLOUT)
     while not any(ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL) for _, ev in poll.poll(0)):
         await asyncio.sleep(0.2)
 

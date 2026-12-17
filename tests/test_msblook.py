@@ -39,6 +39,18 @@ def git(cwd, *args, inp=None):
     return r.stdout.decode().strip()
 
 
+def running(pid):
+    """PID runs (a zombie, or no such process, does not): /proc on Linux, ps elsewhere (macOS has no /proc)."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+    r = subprocess.run([shutil.which("ps") or "/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() != "" and not r.stdout.strip().startswith("Z")
+
+
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -196,6 +208,16 @@ class Fixture(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             return json.loads(r.stdout)
         return r
+
+    def msb_look_copying(self, rd=None):
+        """msb_look with msblook's macOS way to hand git a bundle (pot's private copy), on any host."""
+        rd = rd or self.rd
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import msblook as M; M.DEV_FD_SHARES_OFFSET = True; "
+                "sys.exit(M.main(sys.argv[2:]))")
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", code, HERE, GIT, rd], capture_output=True, text=True,
+                           env={**os.environ, **ENV}, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
 
     def staged(self, rd=None):
         return os.path.lexists(os.path.join(rd or self.rd, "msb", "look", "staged"))
@@ -402,6 +424,48 @@ class MsbLook(Fixture):
         self.msb_look()
         self.assertEqual(sorted(set(files()) - set(was)), ["msb/look/staged"])
 
+    def test_the_bundle_reaches_git_from_the_file_pot_opened(self):
+        # Linux's /dev/fd/N opens the file anew; macOS's shares pot's one offset, and git opens a bundle more than once
+        # (its fetch reads the header, then the pack): there msblook hands git a private copy instead
+        p = os.path.join(self.d, "f")
+        write(p, "0123456789")
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            a = os.open(f"/dev/fd/{fd}", os.O_RDONLY)
+            os.read(a, 4)
+            os.close(a)
+            shared = os.lseek(fd, 0, os.SEEK_CUR) == 4
+        finally:
+            os.close(fd)
+        import msblook as M
+        self.assertEqual(M.DEV_FD_SHARES_OFFSET, shared)
+        self.assertEqual(shared, sys.platform == "darwin")
+        # the copy, on any host: the same look, the same files written, and the copy gone
+        self.work()
+        want = self.bwrap_look()
+        self.run_dir("abcd", self.clone)
+        self.collect(self.rd)
+        got = self.msb_look_copying()
+        for k in FIELDS:
+            self.assertEqual(got.get(k), want.get(k), k)
+        self.assertNotIn("fetch_failed", got)
+        self.assertTrue(self.staged())
+        left = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(self.rd, "staging")) for f in fs
+                if f == "pot-run.bundle"]
+        self.assertEqual(left, [])
+
+    def test_a_corrupt_object_in_the_copy(self):
+        # the copy is fetched as the file is: every object fscked
+        blob = git(self.guest, "hash-object", "-w", "--stdin", inp=b"y\n")
+        ent = b"100644 a\0" + bytes.fromhex(blob)
+        tree = git(self.guest, "hash-object", "-t", "tree", "-w", "--literally", "--stdin", inp=ent + ent)
+        git(self.guest, "update-ref", "refs/heads/main", git(self.guest, "commit-tree", tree, "-p", self.base, "-m", "bad"))
+        self.run_dir("abcd", self.clone)
+        self.collect(self.rd)
+        self.failed(self.msb_look_copying(), "duplicateEntries")
+        self.assertFalse(os.path.exists(os.path.join(self.rd, "staging", "top.git", "refs", "heads", "main")))
+        self.assertFalse(os.path.exists(os.path.join(self.rd, "staging", "top.git", "pot-run.bundle")))
+
     # ------------------------------------------------------------------ one budget for the run's bundles
 
     def test_a_header_past_its_bound(self):
@@ -464,7 +528,7 @@ class MsbLook(Fixture):
         self.assertIsNone(M.run_bounded(["sh", "-c", f"sleep 60 & echo $! > {pidf}; wait"], t + 1))
         child = int(open(pidf).read())
         for _ in range(50):
-            if not os.path.exists(f"/proc/{child}") or open(f"/proc/{child}/stat").read().split()[2] == "Z":
+            if not running(child):
                 break
             time.sleep(0.1)
         else:
@@ -485,10 +549,11 @@ class MsbLook(Fixture):
         real = os.killpg
 
         def killpg(pgid, sig):
+            # the leader still ours, unreaped (WNOWAIT: this look reaps nothing): running, or a zombie
             try:
-                with open(f"/proc/{pgid}/stat") as f:
-                    seen.append(f.read().rsplit(")", 1)[1].split()[0])
-            except OSError:
+                os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                seen.append("unreaped")
+            except ChildProcessError:
                 seen.append("reaped")
             return real(pgid, sig)
         with mock.patch.object(os, "killpg", killpg):
@@ -506,9 +571,10 @@ class MsbLook(Fixture):
             sys.path.insert(0, {HERE!r})
             signal.signal(signal.SIGCHLD, signal.SIG_IGN)
             import msblook as M
-            r = M.run_bounded(["sh", "-c", "grep SigIgn /proc/self/status; exit 3"], time.monotonic() + 30)
-            ign = int(r.stdout.split()[1], 16)
-            print(r.returncode, bool(ign & (1 << (signal.SIGCHLD - 1))), signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
+            r = M.run_bounded([sys.executable, "-I", "-S", "-c", "import signal, sys; "
+                               "print(signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN); sys.exit(3)"],
+                              time.monotonic() + 30)
+            print(r.returncode, r.stdout.decode().strip(), signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
             """)
         r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout.split(), ["3", "False", "True"], r.stderr)

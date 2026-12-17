@@ -81,12 +81,15 @@ else:
 
 
 def alive(pid):
-    """PID runs (a zombie, or no such process, does not)."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except OSError:
-        return False
+    """PID runs (a zombie, or no such process, does not): /proc on Linux, ps elsewhere (macOS has no /proc)."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+    r = subprocess.run([shutil.which("ps") or "/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() != "" and not r.stdout.strip().startswith("Z")
 
 
 @unittest.skipUnless(REAL_SSH, "no ssh on PATH: the broker asks ssh -G")
@@ -688,6 +691,7 @@ class Fetch(unittest.TestCase):
         self.proc.wait(5)
         self.assertEqual([p for p in pids if alive(p)], [])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG is Linux's (broker._pdeathsig); off Linux a killed broker leaves its workers")
     def test_sigkill_takes_the_workers_with_it(self):
         self.mode("sleep")
         self.start((["ssh://git@a.example/*"], None))
