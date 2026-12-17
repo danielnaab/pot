@@ -2026,17 +2026,17 @@ mod tests {
         let ran = !exited_fd(&x.fd).unwrap();
         // PID 1 ends a moment into the wait
         let fd = x.fd.try_clone().unwrap();
-        let killer = std::thread::spawn(move || {
+        let later = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             pidfd_send_signal(&fd, rustix::process::Signal::KILL)
         });
         let ended = attach(&odd).map(|j| j.is_some());
-        let killed = killer.join().unwrap();
+        let sent = later.join().unwrap();
         drop(x);
         assert!(ran, "PID 1 ended before it was killed");
         let e = kept.unwrap_err();
         assert!(e.contains("is not the run's"), "{e}");
-        assert_eq!(killed, Ok(()));
+        assert_eq!(sent, Ok(()));
         assert_eq!(
             ended,
             Ok(false),
