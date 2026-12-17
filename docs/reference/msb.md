@@ -301,7 +301,9 @@ event and the staging are bubblewrap's: each bundle, a regular file opened never
 header read by pot (at most 1 MiB), at most 1,000 refs and `bundleMax` bytes across the run's bundles (from
 `msb/plan.json`'s `limits.bundle_max`), one 600-second deadline, then one fetch of all accepted refs into the same
 `RUNDIR/staging/NAME.git` with stage's options (fsck before any ref is installed). NAME is `top`, or the scion's KEY
-(`staging/scion-a%2Fb.git`). The status comes from `status.txt`, the new git metadata from `gits.z`. A bundle that failed, was over
+(`staging/scion-a%2Fb.git`). Git reads the bundle from the file pot opened, never by its path in the run folder: as
+`/dev/fd/N` on Linux, and on macOS, where `/dev/fd/N` shares pot's one file offset and git opens a bundle more than
+once, from pot's private copy of it (`staging/NAME.git/pot-run.bundle`, removed once its fetch ends). The status comes from `status.txt`, the new git metadata from `gits.z`. A bundle that failed, was over
 its cap or did not stage is `fetch_failed`, never "no commits". `pot review`, `--fetch`, the exit line and pruning
 are unchanged.
 

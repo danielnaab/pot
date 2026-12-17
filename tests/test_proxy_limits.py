@@ -253,6 +253,8 @@ class ProxyErrors(unittest.TestCase):
             proxy.LOG = sys.stdout
 
 
+@unittest.skipUnless(hasattr(os, "waitid"), "no os.waitid in this Python (macOS before 3.13): broker.py refuses to start "
+                     "(test_broker_fetch.Refused)")
 class Broker(unittest.TestCase):
     """The broker's denials: each refusal once, at most DENIED_MAX, then one line."""
 

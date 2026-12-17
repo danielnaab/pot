@@ -41,6 +41,25 @@ v2.14.0's `sandbox` on).
   are compiled there only, and so is every test that runs a guest's script: those end with `kill -KILL -1`, and off
   Linux no PID namespace holds them. Nothing changes on Linux.
   [Test](docs/development.md#test).
+- **The msb backend's host look stages bundles on macOS.** `msblook.py` handed git a run's bundle as `/dev/fd/N`,
+  which on Linux opens the file pot opened anew. On macOS it shares pot's one file offset, and git opens a bundle
+  more than once (`git fetch` reads its header, then its pack), so every bundle failed with `error reading
+  /dev/fd/4` and the run's commits were `fetch_failed`. On macOS git now reads pot's private copy of the bundle, made
+  from the file pot opened, in the staging repository, and removed once the fetch ends.
+  [Staged](docs/reference/msb.md#after).
+- **The broker sees a run's end gone on macOS.** The git.fetch broker polled the run's socket asking for no events,
+  expecting `POLLHUP` once the run had closed it. macOS reports it only for the events asked for (and, with `POLLIN`,
+  for a half-close too), so a run gone before ssh's first output left ssh running until the broker stopped. It asks
+  for `POLLOUT` now, which on both systems gives `POLLHUP` once the run's end is closed and never for the shim's
+  half-close.
+- **The broker and the msb look refuse a Python with no `os.waitid`.** Both see a child's exit without reaping it
+  (`waitid` with `WNOWAIT`), which macOS's Python has only from 3.13. Under an older one the broker waited for its
+  workers forever, its fetches unanswered and SIGTERM unheeded, and `msblook.py` failed on its first git call. Each
+  now exits 1 at start with one line saying so. A root's python is newer; Linux's Python always has `waitid`.
+- **The unit tests pass on macOS.** `pot-unit` and `pot-unit-python311` failed on aarch64-darwin. The tests that read
+  `/proc` to see whether a process runs ask `ps` there; until now several passed there without checking anything.
+  The one for `PR_SET_PDEATHSIG` (a SIGKILLed broker takes its workers with it) is Linux's and skipped elsewhere.
+  Nothing changes on Linux. [Test](docs/development.md#test).
 
 ## v0.13.0 - 2026-12-16
 
