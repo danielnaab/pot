@@ -823,7 +823,7 @@ msb backend on macOS puts no pot in the VM: pot explain and pot why are not avai
 ### Confinement on macOS: Seatbelt
 
 Every msb process of a run runs as `/usr/bin/sandbox-exec -f RUNDIR/msb/msb.sb -D MSB_PKG=… -D MSB_HOME=… -D
-IMAGE=… -D STORE=… -D VSOCK=… -D VSOCK_LINK=… -D MSB_ID=… -D TTY=… MSB ARGS`, with an environment of `HOME` and
+IMAGE=… -D STORE=… -D VSOCK=… -D VSOCK_LINK=… -D LINK_HOME=… -D LINK_VSOCK=… -D MSB_ID=… -D TTY=… MSB ARGS`, with an environment of `HOME` and
 `MSB_HOME` (the run's short link, below), `TMPDIR` (a folder in it) and `PATH=/nonexistent`, nothing of the
 caller's, with umask 077. `prepare` writes the profile (0600; any verb writes it again when it is not the
 backend's text), deny by default, the second probe's (`core/seatbelt.py`'s base less its shell execs, and msb's
@@ -836,7 +836,8 @@ other runs' folders' names among them, never their contents); the caller's termi
 `sandbox-exec` started). Denied: IP networking (a VM made without `--no-net` still can't reach an address or resolve
 a name: `tests/vm/macos.rs`), every other read of the caller's files, every Mach service but the few libc needs (no
 LaunchServices, AppleEvents, keychain, DNS or pasteboard), exec of anything else, signals outside the sandbox (pot-msb
-never runs `msb stop -f`, so no signal rule), other processes' arguments and environment (`kern.procargs2`), and
+never runs `msb stop -f`, so no signal rule), other processes' arguments and environment (`kern.procargs2`; their `kinfo_proc` stays readable: [known
+limits](#known-limits-on-macos)), and
 `/etc/microsandbox` (msb's admin config). Each msb call has a deadline (an outbound socket denial makes `create`
 hang). **Limit:** the `MSB_ID` scope lets a guest that escapes into msb's VMM inspect other runs' msb processes,
 whose environment is only what pot-msb gives them.
@@ -886,6 +887,9 @@ the user's processes in the guest, before the collect); `after` and `cleanup` en
   backstop likewise.
 - **`separate-kernel` rests on Hypervisor.framework** (above).
 - **The `MSB_ID` scope** of the Seatbelt profile (above), and the names of the folders above `msb/home`.
+- **Other processes' names are readable:** the profile allows the `kern.proc.pid.` sysctls libc reads, so a guest
+  that escapes into msb's VMM can walk pids and read each process's `kinfo_proc` (its command name, uid and parent),
+  any user's; never its arguments or environment (`kern.procargs2` is denied).
 - A helper's descendant that calls `setsid` itself leaves the session and outlives the supervisor's teardown
   ([The helpers' supervisor (macOS)](#the-helpers-supervisor-macos)).
 

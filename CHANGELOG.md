@@ -12,11 +12,11 @@ v2.14.0's `sandbox` on).
 - **The msb backend runs on Apple-silicon macOS** (dispatch clones, offline or with the network, `status.relay` and
   `git.fetch` over vsock). pot-msb reads the darwin root's config (and refuses the other OS's keys, each way); probe
   checks msb's signature and hypervisor entitlement, Hypervisor.framework and msb under Seatbelt, and lists no
-  `closure-store` there; every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP,
-  no other process's environment, no reads of the caller's files beyond the run's own and the names in each folder
-  above it: a guest that escapes into msb's VMM can list `~` and the other runs' folders); msb's sockets reach the run
-  folder through short links in `STATEDIR/m`; the helpers and the run's msb clients run under the helpers'
-  supervisor, and the VM's machine is found by its command line. Refused there: packages with no Linux build (only
+  `closure-store` there; every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP;
+  no other process's arguments or environment, though its name, uid and parent can be read; no reads of the caller's
+  files beyond the run's own and the names in each folder above it: a guest that escapes into msb's VMM can list `~`
+  and the other runs' folders); msb's sockets reach the run folder through short links in `STATEDIR/m`; the helpers
+  and the run's msb clients run under the helpers' supervisor, and the VM's machine is found by its command line. Refused there: packages with no Linux build (only
   the standard set's Linux builds run), the nix binding, `closure-store`, fixed files outside the guest store; the
   run's pot is not placed in the VM. Linux is unchanged. [macOS](docs/reference/msb.md#macos).
 - **A root on Apple-silicon macOS offers the msb backend's inputs.** mkRoot's `msb = { }` evaluates and builds on
