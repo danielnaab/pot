@@ -30,8 +30,8 @@ separate-kernel. Nesting is refused (pot inside a run on macOS refuses; a narrow
 flattened into its parent).
 
 Residuals (design §16, 12): no process isolation (a run signals and reads the process info of its own
-processes alone, but it can look up any process of this user's by pid, kern.proc.pid: its name, owner,
-parent and start, not its arguments or environment); sockets a run creates are on the host's file system;
+processes alone, and lists none, but kern.proc.pid. and kern.proc.pgrp. give any process's name, owner,
+parent, process group, terminal and start time, not its arguments or environment); sockets a run creates are on the host's file system;
 a protected folder is a path rule, not a mount point. (deny default) does not cover process-info*: until
 BASE denied it, a run read every process's KERN_PROCARGS2, its arguments and environment.
 """
@@ -69,7 +69,7 @@ BASE = r'''(version 1)
 
 ; processes: its own; no process-info and no signal toward a process outside the sandbox. (deny default) does
 ; not cover process-info*: without this deny, a run read any process's KERN_PROCARGS2 (its arguments and
-; environment), proc_pidinfo and proc_listpids
+; environment), proc_pidinfo and proc_listpids. proc_listpids and proc_listchildpids stay refused, own or not
 (allow process-fork)
 (allow signal (target same-sandbox))
 (deny process-info*)
@@ -862,18 +862,24 @@ def sandboxed_git(cfg, rundir, clone, args, cwd="/clone", timeout=600):
     tmp = os.path.join(rundir, "gittmp")
     os.makedirs(tmp, exist_ok=True)
     prof = os.path.join(rundir, "git.sb")
-    if not os.path.exists(prof):
-        with open(cfg["gitClosure"]) as f:
-            closure = sorted({l.strip() for l in f if l.strip()})
-        p = Profile()
-        store_rules(p, closure)
-        p.paths("allow file-read-metadata", "literal", ancestors([clone, tmp]))
-        with open(prof, "w") as f:
-            f.write(p.text() + GIT_PROFILE + git_denies())
-        with open(prof + ".params", "w") as f:
-            json.dump(p.params, f)
-    with open(prof + ".params") as f:
-        params = json.load(f)
+    # this pot's profile, written over whatever an earlier pot left in the run's folder (git.sb outlives cleanup, and
+    # v0.13.0's and earlier lack (deny process-info*)): a later look never runs an older profile
+    with open(cfg["gitClosure"]) as f:
+        closure = sorted({l.strip() for l in f if l.strip()})
+    p = Profile()
+    store_rules(p, closure)
+    p.paths("allow file-read-metadata", "literal", ancestors([clone, tmp]))
+    text, params = p.text() + GIT_PROFILE + git_denies(), p.params
+    for path, body in ((prof, text), (prof + ".params", json.dumps(params))):
+        try:
+            with open(path) as f:
+                same = f.read() == body
+        except OSError:
+            same = False
+        if not same:
+            with open(path + ".new", "w") as f:
+                f.write(body)
+            os.replace(path + ".new", path)
     at = lambda a: clone + a[len("/clone"):] if a == "/clone" or a.startswith("/clone/") else a   # noqa: E731
     # cwd is the git directory's top: run git from there (sandbox-exec has no --chdir)
     quiet = "0" if args[:1] == ["upload-pack"] else "1"

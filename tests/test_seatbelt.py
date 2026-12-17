@@ -1,6 +1,7 @@
 """The Seatbelt backend's pure parts (core/seatbelt.py): its links never go through a planted link (P3),
 where a ~/ entry lands, the run's folder in the command's arguments, and the profile's parameters. Runs on any
 system: sandbox-exec itself is tested by tests/run.sh on macOS (pot_seatbelt)."""
+import json
 import os
 import sys
 import tempfile
@@ -94,6 +95,27 @@ class FixRound4(unittest.TestCase):
         up = S.sandboxed_git({"gitClosure": clos, "env": "/usr/bin/env", "git": "/g", "python": "/p"}, d,
                              os.path.join(d, "clone"), ["upload-pack", "--strict", "/clone/.git"])
         self.assertEqual(up[5], "0")
+
+    def test_a_stale_git_profile_is_rewritten(self):
+        # a run folder from v0.13.0 or earlier keeps a git.sb without (deny process-info*): a later look (pot review)
+        # writes this pot's profile over it, never runs the old one
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        clos = os.path.join(d, "closure")
+        open(clos, "w").write("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-git\n")
+        os.makedirs(os.path.join(d, "clone"))
+        cfg = {"gitClosure": clos, "env": "/usr/bin/env", "git": "/g", "python": "/p"}
+        S.sandboxed_git(cfg, d, os.path.join(d, "clone"), ["status"])
+        prof = os.path.join(d, "git.sb")
+        fresh, params = open(prof).read(), open(prof + ".params").read()
+        open(prof, "w").write(fresh.replace("(deny process-info*)\n", ""))      # v0.13.0's
+        open(prof + ".params", "w").write("[]")
+        argv = S.sandboxed_git(cfg, d, os.path.join(d, "clone"), ["status"])
+        self.assertEqual(open(prof).read(), fresh)
+        self.assertEqual(open(prof + ".params").read(), params)
+        self.assertIn("(deny process-info*)", open(prof).read())
+        at = argv.index(S.real(prof)) + 1
+        self.assertEqual(argv[at:at + len(json.loads(params))], json.loads(params))    # the new parameters, too
 
     def test_leftovers(self):
         # F2/F3: Seatbelt says which processes are the run's; TMPDIR only from the environment, never argv
@@ -214,6 +236,10 @@ class ProcessInfo(unittest.TestCase):
         if not ok:
             self.skipTest("sandbox-exec can't apply a profile here (nix's build sandbox is itself Seatbelt); "
                           "tests/run.sh's pot_seatbelt covers it")
+        if not os.path.realpath(sys.executable).startswith("/nix/store/"):
+            # the store stands in for python's closure; a Homebrew or Command Line Tools python reaches files (its
+            # links, /opt/homebrew/opt/…) that a run's closure never holds
+            self.skipTest(f"python is not from the nix store ({sys.executable}): run it with a nix python")
         self.d = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
 
@@ -227,11 +253,9 @@ class ProcessInfo(unittest.TestCase):
     def sandboxed(self, code, *args):
         """CODE in python under BASE, with python's files readable and runnable (as a run's closure is: the store
         stands in for python's closure)"""
-        import json
         import subprocess
         prof = S.Profile()
-        prof.paths("allow file-read* process-exec", "subpath",
-                   ["/nix/store"] + [os.path.realpath(p) for p in (sys.prefix, sys.base_prefix)])
+        prof.paths("allow file-read* process-exec", "subpath", ["/nix/store"])
         with open(os.path.join(self.d, "p.sb"), "w") as f:
             f.write(prof.text())
         r = subprocess.run(["/usr/bin/sandbox-exec", "-f", os.path.join(self.d, "p.sb"), *prof.params,
