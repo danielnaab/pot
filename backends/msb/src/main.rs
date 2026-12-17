@@ -2996,6 +2996,17 @@ mod tests {
             .map(|p| p.display().to_string())
     }
 
+    /// A GNU tar on PATH, as production's Nix-pinned one is: `tar` when it says "GNU tar", else `gtar`. macOS's
+    /// `/usr/bin/tar` is bsdtar, which rejects the seed's `--anchored`.
+    fn gnu_tar() -> Option<String> {
+        ["tar", "gtar"].into_iter().filter_map(on_path).find(|t| {
+            Command::new(t)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("GNU tar"))
+        })
+    }
+
     /// msb network review 3, finding 7: the pane's clear is bounded: a workmux that stalls is killed at the deadline,
     /// with what it started in its group, so the teardown and the collect go on.
     #[test]
@@ -3084,8 +3095,8 @@ mod tests {
     /// signed query, a mirror's, a submodule's (which stays active); everything else as it was, the files' modes too.
     #[test]
     fn the_seed_carries_no_url() {
-        let (Some(git), Some(tar), Some(bash)) = (on_path("git"), on_path("tar"), on_path("bash")) else {
-            eprintln!("skipped: no git, tar or bash on PATH");
+        let (Some(git), Some(tar), Some(bash)) = (on_path("git"), gnu_tar(), on_path("bash")) else {
+            eprintln!("skipped: no git, GNU tar (tar or gtar) or bash on PATH");
             return;
         };
         let d = std::env::temp_dir().join(format!("pot-msb-seed-test-{}", std::process::id()));
