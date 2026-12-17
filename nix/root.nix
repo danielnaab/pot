@@ -26,8 +26,8 @@
 #                                   # program (an absolute path, or a package with bin/ENGINE; podman's default
 #                                   # pkgs.podman, docker's required: never the engine on PATH);
 #                                   # image ? docker's empty image (localhost/pot-empty:1) }
-#     msb ? null;                   # x86_64 Linux: the msb backend too (a microVM per run, KVM; dispatch clones only,
-#                                   # offline in this release): { cpus ? 2; memory ? "4G"; disk ? "16G";
+#     msb ? null;                   # x86_64 Linux and aarch64-darwin: the msb backend too (a microVM per run, KVM or
+#                                   # Hypervisor.framework; dispatch clones only): { cpus ? 2; memory ? "4G"; disk ? "16G";
 #                                   # maxDuration ? "12h"; bundleMax ? "2G"; }, named by a context's backend = "msb"
 #     defaultBackend ? null;        # the backend of a context whose backend is "auto": bubblewrap (Seatbelt on
 #                                   # Darwin) unless "container" (never "msb", which runs dispatch clones only)
@@ -110,8 +110,10 @@ let
 
   # §8: the standard set, first on every run's PATH (a root adds any other command to `tools`;
   # in a repository with a pot-kits bundle, its bin/ carries the producer's own tools)
-  standard = with pkgs; [ bashInteractive coreutils findutils gnugrep gnused gawk diffutils less gitMinimal which file
-    tree ripgrep fd jq curl gnutar gzip unzip xz gnupatch python3 just gh ];
+  # (by attribute name: the msb backend's guest on macOS gets the same attributes' aarch64-linux builds)
+  standardAttrs = [ "bashInteractive" "coreutils" "findutils" "gnugrep" "gnused" "gawk" "diffutils" "less" "gitMinimal"
+    "which" "file" "tree" "ripgrep" "fd" "jq" "curl" "gnutar" "gzip" "unzip" "xz" "gnupatch" "python3" "just" "gh" ];
+  standard = map (n: pkgs.${n}) standardAttrs;
   inspectTools = with pkgs; lib.optionals (!darwin) [ procps iproute2 lsof systemdMinimal ];
 
 
@@ -205,18 +207,18 @@ let
   # the msb backend (backends/msb, pot-msb): a microVM per run under the pinned msb (nix/msb.nix), when the root offers
   # it. Every msb process runs in bubblewrap; the guest boots a tiny image (below) and sees the store through a
   # read-only share; the clone travels in over exec's stdin and its commits come back as bundles, which core's
-  # msblook.py stages (docs/reference/msb.md). x86_64 Linux only in this release (msb.nix pins that build).
+  # msblook.py stages (docs/reference/msb.md). x86_64 Linux, and Apple-silicon macOS (below), in this release (msb.nix
+  # pins those builds).
   msbKeys = [ "cpus" "memory" "disk" "maxDuration" "bundleMax" ];
   system = pkgs.stdenv.hostPlatform.system;
+  msbSystems = [ "x86_64-linux" "aarch64-darwin" ];
   size = v: builtins.isString v && builtins.match "[1-9][0-9]*[KMGT]?" v != null;
   badMsb = if msb == null then null
     else if !(builtins.isAttrs msb) then "pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; }"
     else if removeAttrs msb msbKeys != { } then
       "pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; } (not ${lib.concatStringsSep ", " (lib.attrNames (removeAttrs msb msbKeys))})"
-    else if darwin then
-      "pot.lib.mkRoot: msb: the msb backend is Linux's in this release (this root is ${system}'s)"
-    else if system != "x86_64-linux" then
-      "pot.lib.mkRoot: msb: the msb backend's msb is pinned for x86_64-linux only in this release (this root is ${system}'s)"
+    else if !(lib.elem system msbSystems) then
+      "pot.lib.mkRoot: msb: the msb backend's msb is pinned for x86_64-linux and aarch64-darwin only in this release (this root is ${system}'s)"
     else if !(builtins.isInt (msb.cpus or 2) && (msb.cpus or 2) >= 1) then
       "pot.lib.mkRoot: msb.cpus is a whole number of vCPUs, 1 or more (not ${builtins.toJSON msb.cpus})"
     else if !(lib.all (k: size (msb.${k} or "1G")) [ "memory" "disk" "bundleMax" ]) then
@@ -230,7 +232,7 @@ let
   # nsswitch.conf, as real files: the run's setup appends the caller to them, and a link into the store would name
   # the read-only share) and empty folders; no store path, as the store comes from the share. Uncompressed: msb
   # loads no gzip archive
-  msbImage = pkgs.dockerTools.buildImage {
+  msbImage = pkgs.dockerTools.buildImage ({
     name = "pot-msb-${name}";
     extraCommands = ''
       mkdir -p etc root tmp run home nix/store var/empty
@@ -241,11 +243,12 @@ let
       chmod 644 etc/passwd etc/group etc/nsswitch.conf
     '';
     compressor = "none";
-  };
+  # on macOS the guest is aarch64-linux (dockerTools would name darwin's own architecture otherwise)
+  } // lib.optionalAttrs darwin { architecture = "arm64"; });
   # with the network and the relays (bwrap's names, as the container's): pot's proxy and broker run on the host, the
   # shims (python, shim.py: shimClosure) and socat (netClosure) in the guest; socat by its real file, as the
   # container's; setpriv for the host's nix relay (util-linux's bin/, where setsid is too)
-  msbConfig = pkgs.runCommand "pot-msb.json" {
+  msbConfig = if darwin then msbConfigDarwin else pkgs.runCommand "pot-msb.json" {
     nativeBuildInputs = [ python ];
     config = builtins.toJSON {
       inherit (linuxConfig) python sh shell env cacert terminfo tzdir baseClosure git proxy broker shim socat netClosure;
@@ -272,11 +275,78 @@ let
     c = json.load(open(sys.argv[1])); c["socat"] = os.path.realpath(c["socat"])
     json.dump(c, open(sys.argv[2], "w"), indent=1, sort_keys=True)' "$configPath" $out
   '';
+  # On Apple-silicon macOS (lead decisions 1-3 of the macOS slice): the guest is aarch64-linux, and every program it
+  # runs is this nixpkgs' aarch64-linux build (pkgs.pkgsLinux), fetched from the binary cache: no Linux builder. What
+  # pot makes for the guest is built on the Mac: the image (above), the closure lists and the guest store, one folder
+  # holding exactly the closures below, which the VM sees as its /nix/store through one read-only share (the root's,
+  # not the run's: closure-store is not claimed). The config names each program by its side: msb, python (pins,
+  # msblook, the proxy, the broker), git (staging) and tar (the seed, GNU tar) are the host's darwin builds; sh, shell,
+  # env, cacert, terminfo, tzdir, mount, socat, shim and the guest* keys are the guest's Linux paths. guestPackages maps
+  # each standard package's darwin path to its Linux build of the same attribute: a run's package item is carried out
+  # only when it is one of these. The run's own Seatbelt profile around msb is pot-msb's (sandboxExec, msbSigningId);
+  # its short links (msb's 104-byte socket paths) are under shortDir, which keeps the root's ~.
+  pkgsLinux = pkgs.pkgsLinux;
+  guestBase = with pkgsLinux; [ bashInteractive coreutils cacert ncurses tzdata ];
+  guestTools = with pkgsLinux; [ gitMinimal gnutar util-linux ];
+  guestNet = [ pkgsLinux.socat ];
+  guestShim = [ pkgsLinux.python3 potSrc ];
+  guestStandard = lib.listToAttrs (map (n: { name = builtins.unsafeDiscardStringContext "${pkgs.${n}}"; value = pkgsLinux.${n}; }) standardAttrs);
+  guestStore = pkgs.runCommand "pot-msb-guest-store-${name}" { } ''
+    mkdir $out
+    while read -r p; do cp -a --reflink=auto "$p" "$out/"; done < ${pkgs.closureInfo {
+      rootPaths = guestBase ++ guestTools ++ guestNet ++ guestShim ++ lib.attrValues guestStandard; }}/store-paths
+  '';
+  msbConfigDarwin = pkgs.runCommand "pot-msb.json" {
+    nativeBuildInputs = [ python ];
+    config = builtins.toJSON {
+      msb = "${msbPkg}/bin/msb";
+      msbVersion = msbPkg.version;
+      msbSigningId = msbPkg.signingId;
+      inherit (msbPkg) guestKernel;
+      image = "${msbImage}";
+      imageRef = "localhost/pot-msb-${name}:${msbImage.imageTag}";
+      # the host's
+      python = "${python}/bin/python3";
+      proxy = "${potSrc}/proxy.py";
+      broker = "${potSrc}/broker.py";
+      pins = "${potSrc}/pins.py";
+      msblook = "${potSrc}/msblook.py";
+      git = "${pkgs.gitMinimal}/bin/git";
+      tar = "${pkgs.gnutar}/bin/tar";
+      sandboxExec = "/usr/bin/sandbox-exec";
+      shortDir = "${toString stateDir}/m";
+      # the guest's
+      sh = "${pkgsLinux.bashInteractive}/bin/sh";
+      shell = "${pkgsLinux.bashInteractive}/bin/bash";
+      env = "${pkgsLinux.coreutils}/bin/env";
+      cacert = "${pkgsLinux.cacert}/etc/ssl/certs/ca-bundle.crt";
+      terminfo = "${pkgsLinux.ncurses}/share/terminfo";
+      tzdir = "${pkgsLinux.tzdata}/share/zoneinfo";
+      mount = "${pkgsLinux.util-linux}/bin/mount";
+      socat = "${pkgsLinux.socat}/bin/socat";
+      shim = "${potSrc}/shim.py";
+      guestGit = "${pkgsLinux.gitMinimal}/bin/git";
+      guestTar = "${pkgsLinux.gnutar}/bin/tar";
+      guestPython = "${pkgsLinux.python3}/bin/python3";
+      guestPackages = lib.mapAttrs (_: p: "${p}") guestStandard;
+      guestStore = "${guestStore}";
+      baseClosure = closureOf "pot-msb-base-closure" guestBase;
+      guestClosure = closureOf "pot-msb-guest-closure" guestTools;
+      netClosure = closureOf "pot-msb-net-closure" guestNet;
+      shimClosure = closureOf "pot-msb-shim-closure" guestShim;
+      inherit (msb') cpus memory disk maxDuration bundleMax;
+    };
+    passAsFile = [ "config" ];
+  } ''
+    python3 -I -c 'import json, os, sys
+    c = json.load(open(sys.argv[1])); c["socat"] = os.path.realpath(c["socat"])
+    json.dump(c, open(sys.argv[2], "w"), indent=1, sort_keys=True)' "$configPath" $out
+  '';
   msbBackend = pkgs.writeShellScriptBin "pot-backend-msb" ''exec ${msbFor pkgs}/bin/pot-msb --config ${msbConfig} "$@"'';
-  offered = if darwin then [ "seatbelt" ] else [ "bubblewrap" ] ++ lib.optional (container != null) "container"
+  offered = (if darwin then [ "seatbelt" ] else [ "bubblewrap" ] ++ lib.optional (container != null) "container")
     ++ lib.optional (msb != null) "msb";
   hint = lib.optionalString (container == null && !darwin) " (container = { engine = \"podman\"; } offers the container backend)";
-  msbHint = lib.optionalString (msb == null && !darwin) " (msb = { } offers the msb backend)";
+  msbHint = lib.optionalString (msb == null && (!darwin || lib.elem system msbSystems)) " (msb = { } offers the msb backend)";
   badBackend = lib.optional (defaultBackend == "msb")
       "pot.lib.mkRoot: defaultBackend = \"msb\": the msb backend runs dispatch clones only, and the default backend runs every context: name it in a context (contexts.vm = { extends = \"dispatch\"; backend = \"msb\"; })"
     ++ lib.optional (defaultBackend != null && defaultBackend != "msb" && !(lib.elem defaultBackend offered))
@@ -358,10 +428,10 @@ let
     closure = "${closure}";
     potBin = "${potInner}/bin";
     shell = "bash";
-    backends = if darwin then { seatbelt = { kind = "seatbelt"; program = "${seatbelt}/bin/pot-backend-seatbelt"; }; }
+    backends = (if darwin then { seatbelt = { kind = "seatbelt"; program = "${seatbelt}/bin/pot-backend-seatbelt"; }; }
       else { bubblewrap = { kind = "bwrap"; program = "${backend}/bin/pot-backend-bwrap"; }; }
         // lib.optionalAttrs (container != null) { container = { kind = "container"; program = "${containerBackend}/bin/pot-backend-container";
-          inherit (container) engine; inherit enginePath; }; }
+          inherit (container) engine; inherit enginePath; }; })
         // lib.optionalAttrs (msb != null) { msb = { kind = "msb"; program = "${msbBackend}/bin/pot-backend-msb"; }; };
     defaultBackend = if defaultBackend != null then defaultBackend else if darwin then "seatbelt" else "bubblewrap";
   } // lib.optionalAttrs darwin {

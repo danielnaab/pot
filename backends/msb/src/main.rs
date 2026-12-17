@@ -9,11 +9,22 @@
 mod capped;
 mod config;
 mod confine;
+// the profile's text, the short paths and their checks: pure, tested on every OS, used on macOS
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod darwin;
 mod guest;
 mod holder;
+#[cfg(target_os = "macos")]
+mod jail;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+mod machine;
 mod plan;
 mod probe;
+#[cfg(target_os = "macos")]
+mod procs;
+#[cfg(target_os = "macos")]
+mod supervise;
 mod vsock;
 
 use std::fmt::Write as _;
@@ -77,6 +88,9 @@ enum Verb {
         #[arg(long)]
         discard: bool,
     },
+    /// The helpers' supervisor (macOS; `run` starts it, its stdin run.lock and its stdout a socket to `run`)
+    #[command(hide = true)]
+    Supervise { msb_dir: PathBuf },
 }
 
 /// The command's status as a shell, bwrap's `run` and pot record it: its exit code, or 128 + the signal.
@@ -297,8 +311,15 @@ fn paths(cfg: &Config) -> Result<plan::Paths, String> {
         cacert: get(&cfg.cacert, "cacert")?,
         terminfo: get(&cfg.terminfo, "terminfo")?,
         tzdir: get(&cfg.tzdir, "tzdir")?,
-        git: get(&cfg.git, "git")?,
-        tar: get(&cfg.tar, "tar")?,
+        // the guest's (on Linux the host's: the same store paths)
+        git: get(
+            &cfg.guest_git().cloned(),
+            if probe::MACOS { "guestGit" } else { "git" },
+        )?,
+        tar: get(
+            &cfg.guest_tar().cloned(),
+            if probe::MACOS { "guestTar" } else { "tar" },
+        )?,
         mount: get(&cfg.mount, "mount")?,
     })
 }
@@ -316,13 +337,37 @@ fn make_plan(cfg: &Config, rundir: &Path, print: bool) -> Result<(Policy, Launch
     let abs = fs::canonicalize(rundir)
         .map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
     let limits = cfg.limits().map_err(refuse)?;
+    // macOS: the guest's packages are the Linux builds the config maps, its store the guest store (its names read)
+    let empty = std::collections::BTreeMap::new();
+    let (packages, store, names) = if probe::MACOS {
+        let store = cfg.guest_store.clone().ok_or_else(|| {
+            refuse("the backend's --config names no guestStore (the guest's /nix/store)".into())
+        })?;
+        let names: std::collections::BTreeSet<String> = fs::read_dir(&store)
+            .map_err(|e| refuse(format!("the guest store {store}: {e}")))?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let packages = cfg
+            .guest_packages
+            .as_ref()
+            .ok_or_else(|| refuse("the backend's --config names no guestPackages".into()))?;
+        (packages, store, names)
+    } else {
+        (&empty, String::new(), std::collections::BTreeSet::new())
+    };
     let plan = plan::plan(&plan::Inputs {
+        guest: probe::MACOS.then_some(plan::Guest {
+            packages,
+            store: &store,
+            names: &names,
+        }),
         policy: &p,
         launch: &l,
         paths: &paths,
         base_closure: &base,
         guest_closure: &guest,
-        rundir: &abs.to_string_lossy(),
+        rundir: &named_rundir(&p, &abs),
         limits,
         // --print reads the config and its closure files only
         net: &probe::net_tools(cfg, !print),
@@ -333,14 +378,40 @@ fn make_plan(cfg: &Config, rundir: &Path, print: bool) -> Result<(Policy, Launch
             gaps.join("; ")
         ))
     })?;
+    // macOS: msb's socket paths through the short folder fit macOS's 104 bytes (design §6)
+    if probe::MACOS {
+        let short = cfg.short_dir().map_err(refuse)?;
+        let socks: Vec<&str> = plan.routes.iter().map(|r| r.sock.as_str()).collect();
+        if let Some(m) = darwin::too_long(&short, &socks) {
+            return Err(refuse(m));
+        }
+    }
     Ok((p, l, plan))
+}
+
+/// The run folder as the policy names it: the folder of its clone (`workspace[].clone`) when that is the run folder
+/// ABS (its real path) reached through a link (a stateDir under `/tmp` on macOS, a linked home), else ABS. pot names the
+/// clone by the stateDir it was given, never resolved, and the plan compares the two as text.
+fn named_rundir(p: &Policy, abs: &Path) -> String {
+    p.workspace
+        .iter()
+        .filter_map(|w| w.clone.as_deref())
+        .filter_map(|c| Path::new(c).parent())
+        .find(|d| fs::canonicalize(d).is_ok_and(|r| r == abs))
+        .map_or_else(
+            || abs.to_string_lossy().into_owned(),
+            |d| d.to_string_lossy().into_owned(),
+        )
 }
 
 /// The host's look by pot's own code: `python -I -S SCRIPT VERB GIT RUNDIR` (`pins.py clone|before`) or `python -I -S
 /// MSBLOOK GIT RUNDIR`, in the look's environment (X4), stdin null; its stdout, JSON.
 fn look(cfg: &Config, script: &str, verb: Option<&str>, rundir: &Path) -> Result<serde_json::Value, String> {
     let (Some(python), Some(git)) = (&cfg.python, &cfg.git) else {
-        return Err(format!("the backend's --config names no {}", probe::CLONE_TOOLS));
+        return Err(format!(
+            "the backend's --config names no {}",
+            probe::clone_tools_text()
+        ));
     };
     let mut cmd = Command::new(python);
     cmd.env_clear();
@@ -432,8 +503,9 @@ fn tree_size(p: &Path) -> u64 {
         .sum()
 }
 
-/// What `run` hands msb to make the VM (after `msb`): its name and label, the limits, no network, the guest's store.
-fn create_args(plan: &Plan, name: &str, image_ref: &str) -> Vec<String> {
+/// What `run` hands msb to make the VM (after `msb`): its name and label, the limits, no network, the guest's store
+/// (Linux: the run's paths at the fixed path in msb's bubblewrap; macOS: the guest store), the routes in `ROUTES_IN`.
+fn create_args(plan: &Plan, name: &str, image_ref: &str, routes_in: &str) -> Vec<String> {
     let l = plan.limits;
     [
         "create",
@@ -454,11 +526,14 @@ fn create_args(plan: &Plan, name: &str, image_ref: &str) -> Vec<String> {
         "--max-duration",
         &format!("{}s", l.max_duration + config::BACKSTOP_SECS),
         "-v",
-        &format!("{}:/nix/store:ro", confine::STORE),
+        &format!(
+            "{}:/nix/store:ro",
+            plan.guest_store.as_deref().unwrap_or(confine::STORE)
+        ),
     ]
     .map(String::from)
     .into_iter()
-    .chain(vsock::create_args(&plan.routes))
+    .chain(vsock::create_args_in(&plan.routes, routes_in))
     .chain([image_ref.to_string()])
     .collect()
 }
@@ -481,8 +556,13 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
         .clone()
         .ok_or_else(|| refuse("the backend's --config names no imageRef".into()))?;
     if print {
-        let c = Confine::new(cfg).map_err(refuse)?;
-        print!("{}", print_plan(&plan, &c, cfg, &image_ref));
+        // macOS: Seatbelt, no bubblewrap
+        let c = if probe::MACOS {
+            None
+        } else {
+            Some(Confine::new(cfg).map_err(refuse)?)
+        };
+        print!("{}", print_plan(&plan, c.as_ref(), cfg, &image_ref));
         return Ok(());
     }
     let image = cfg
@@ -495,7 +575,7 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
     if !probe::clone_tools(cfg) {
         return Err(refuse(format!(
             "the backend's --config names no {}: clone mode, this slice's only mode",
-            probe::CLONE_TOOLS
+            probe::clone_tools_text()
         )));
     }
     if rustix::process::geteuid().as_raw() != l.uid {
@@ -531,7 +611,10 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
     let mut pins = guest_pins(&plan, &cps).map_err(refuse)?;
     pins.append(&mut plan.pins);
     plan.pins = pins;
-    let place = || -> std::io::Result<()> {
+    // an earlier prepare's short links (macOS), named by its VM name, go with it
+    #[cfg(target_os = "macos")]
+    let earlier = f.name();
+    let place = || -> std::io::Result<String> {
         dir_new(&f.dir)?;
         fs::set_permissions(&f.dir, fs::Permissions::from_mode(0o700))?;
         for stale in ["started", "collected"] {
@@ -546,8 +629,26 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
         }
         let name = lifecycle::vm_name(&plan.run, random4().map_err(std::io::Error::other)?);
         write_new(&f.at("name"), format!("{name}\n").as_bytes(), 0o600)?;
+        Ok(name)
+    };
+    let name = place().map_err(|e| refuse(format!("can't place the run's files: {e}")))?;
+    // where the VM's routes are, as msb is given them: on Linux the fixed inner path of msb's bubblewrap; on macOS the
+    // run's short link, made now with the other (MSB_HOME), the short folder checked and the Seatbelt profile placed
+    #[cfg(target_os = "macos")]
+    let routes_in = {
+        let dir = fs::canonicalize(&f.dir).map_err(|e| refuse(format!("{}: {e}", f.dir.display())))?;
+        if let Some(old) = earlier.and_then(|n| darwin::Short::new(&cfg.short_dir().ok()?, &n)) {
+            let _ = darwin::unlink(&old.home, &dir.join("home"));
+            let _ = darwin::unlink(&old.vsock, &dir.join("vsock"));
+        }
+        let sb = jail::Seatbelt::new(cfg, &dir, &name, !plan.routes.is_empty()).map_err(refuse)?;
+        sb.short.vsock.to_string_lossy().into_owned()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let routes_in = vsock::INNER.to_string();
+    let place = || -> std::io::Result<()> {
         let mut argv = Vec::new();
-        for a in create_args(&plan, &name, &image_ref) {
+        for a in create_args(&plan, &name, &image_ref, &routes_in) {
             argv.extend_from_slice(a.as_bytes());
             argv.push(0);
         }
@@ -569,6 +670,9 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
             "the msb backend starts no siblings yet: a sibling's command fails in this run (exit 126)".into(),
         );
     }
+    if probe::MACOS && l.pot_bin.is_some() {
+        notes.push(NO_LAUNCHER.into());
+    }
     if !notes.is_empty() {
         // a backend built apart adds only notes to launch.json (launch.json/1)
         let path = rundir.join("launch.json");
@@ -581,17 +685,16 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
         lj["notes"] = all.into();
         write_new(&path, format!("{lj}\n").as_bytes(), 0o644).map_err(|e| refuse(e.to_string()))?;
     }
-    let _ = l;
     Ok(())
 }
 
-/// `prepare --print`: the msb commands, each confined, and the guest's scripts. Nothing is read of the host but the
-/// config's closure files; the clone's pins are pins.py's, at prepare.
-#[allow(clippy::too_many_lines)] // every step of the run, in its order, as the run takes it
-fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String {
-    let mut out = String::from(
-        "# the msb backend's commands for this run (pot explain --backend-command); NAME is pot-RUN and 8 random hex digits\n",
-    );
+/// The start note of a run on macOS whose launch.json names the run's pot: the guest gets none (pot's Linux build needs
+/// a Linux builder), so `pot explain` and `pot why` in the run don't answer; `/run/pot/policy.json` is still placed.
+const NO_LAUNCHER: &str = "the msb backend on macOS puts no pot in the VM: pot explain and pot why are not \
+                           available inside the run";
+
+/// `prepare --print`'s confinement on Linux: the run's holder and the bubblewrap around every msb.
+fn print_bwrap(out: &mut String, plan: &Plan, c: &Confine, cfg: &Config) {
     let shown = Confine {
         closure: vec![],
         ..c.clone()
@@ -607,17 +710,17 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         .map_or(0, |f| config::closure_lines(f, "base").map_or(0, |l| l.len()));
     let hold = shown.holder_argv("NAME", &[], &sleep_of(cfg), holder_secs(plan));
     let _ = writeln!(
-        out,
+        *out,
         "# the run's PID namespace, which every msb of the run joins (its PID 1, the holder, outlives a killed run): {}",
         words(&hold)
     );
     let _ = writeln!(
-        out,
+        *out,
         "# and the holder's inner bwrap adds --ro-bind P P for each of {base} store paths (the base closure) before --"
     );
     let bw = shown.argv(Some(ns), Some(Path::new("RUNDIR/msb/home")), &Shape::Plain, &[]);
     let _ = writeln!(
-        out,
+        *out,
         "# each msb runs confined, with umask 077, as: {}",
         words(&bw).replace("RUNDIR", "$RUNDIR").replace(
             "--userns 1001 --userns2 1002 --pidns 1003",
@@ -643,12 +746,79 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         format!(", --ro-bind $RUNDIR/{} {}", vsock::FOLDER, confine::VSOCK)
     };
     let _ = writeln!(
-        out,
+        *out,
         "# and --ro-bind P P for each of {} store paths (msb's closure); load adds --ro-bind IMAGE {}; create and \
          start add {store}{vsock_bind} and no --die-with-parent; exec adds --new-session unless it runs with -t",
         c.closure.len(),
         confine::IMAGE,
     );
+}
+
+/// Where `prepare --print` shows the VM's routes: Linux's fixed inner path; on macOS the run's short link,
+/// `SHORTDIR/IDv`.
+fn routes_shown() -> String {
+    if probe::MACOS {
+        "SHORTDIR/IDv".into()
+    } else {
+        vsock::INNER.into()
+    }
+}
+
+/// `prepare --print`'s confinement on macOS: every msb under the run's Seatbelt profile, its parameters; the helpers'
+/// supervisor.
+fn print_seatbelt(out: &mut String, plan: &Plan, cfg: &Config) {
+    let short = cfg
+        .short_dir()
+        .map_or_else(|e| format!("(no short folder: {e})"), |d| d.display().to_string());
+    let msb = cfg.msb.clone().unwrap_or_default();
+    let params = darwin::Params {
+        msb_pkg: confine::store_top(&msb).unwrap_or(&msb).into(),
+        msb_home: "$RUNDIR/msb/home".into(),
+        image: cfg.image.clone().unwrap_or_default().into(),
+        store: plan.guest_store.clone().unwrap_or_default().into(),
+        vsock: "$RUNDIR/msb/vsock".into(),
+        vsock_link: "SHORTDIR".into(),
+        link_home: "SHORTDIR/ID".into(),
+        link_vsock: "SHORTDIR/IDv".into(),
+        msb_id: cfg.msb_signing_id.clone().unwrap_or_default(),
+        tty: "/dev/null".into(),
+    };
+    let argv = darwin::sandbox_argv(
+        cfg.sandbox_exec.as_deref().unwrap_or("/usr/bin/sandbox-exec"),
+        Path::new("$RUNDIR/msb/msb.sb"),
+        &params,
+        &msb,
+        &["ARGS".into()],
+    );
+    let _ = writeln!(
+        out,
+        "# each msb runs under Seatbelt, with umask 077 and an environment of HOME and MSB_HOME (SHORTDIR/ID, a link to \
+         $RUNDIR/msb/home; ID is NAME's random part), TMPDIR (SHORTDIR/ID/tmp) and PATH=/nonexistent, as: {}",
+        words(&argv)
+    );
+    let _ = writeln!(
+        out,
+        "# SHORTDIR is {short}; $RUNDIR/msb/msb.sb is the backend's profile (prepare writes it); exec -t gives TTY the \
+         caller's terminal, and an exec without one runs in a process group of its own"
+    );
+    let _ = writeln!(
+        out,
+        "# the helpers' supervisor, pot-msb supervise $RUNDIR/msb, in a session of its own, starts the host helpers in \
+         it and kills that session, and the run's msb clients, when run ends"
+    );
+}
+
+/// `prepare --print`: the msb commands, each confined (C: Linux's bubblewrap; none: macOS's Seatbelt), and the guest's
+/// scripts. Nothing is read of the host but the config's closure files; the clone's pins are pins.py's, at prepare.
+#[allow(clippy::too_many_lines)] // every step of the run, in its order, as the run takes it
+fn print_plan(plan: &Plan, c: Option<&Confine>, cfg: &Config, image_ref: &str) -> String {
+    let mut out = String::from(
+        "# the msb backend's commands for this run (pot explain --backend-command); NAME is pot-RUN and 8 random hex digits\n",
+    );
+    match c {
+        Some(c) => print_bwrap(&mut out, plan, c, cfg),
+        None => print_seatbelt(&mut out, plan, cfg),
+    }
     // the host helpers, started before the VM boots, each in RUNDIR/msb/vsock
     let h = &plan.helpers;
     for (what, argv) in [
@@ -673,14 +843,22 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
         let _ = writeln!(out, "# when the command ends, the pane is cleared: {}", words(a));
     }
     let image = cfg.image.clone().unwrap_or_default();
+    if c.is_some() {
+        let _ = writeln!(
+            out,
+            "msb load -i {} -t {}   # {}",
+            confine::IMAGE,
+            quote(image_ref),
+            quote(&image)
+        );
+    } else {
+        let _ = writeln!(out, "msb load -i {} -t {}", quote(&image), quote(image_ref));
+    }
     let _ = writeln!(
         out,
-        "msb load -i {} -t {}   # {}",
-        confine::IMAGE,
-        quote(image_ref),
-        quote(&image)
+        "msb {}",
+        words(&create_args(plan, "NAME", image_ref, &routes_shown()))
     );
-    let _ = writeln!(out, "msb {}", words(&create_args(plan, "NAME", image_ref)));
     let shell = &plan.shell;
     let p = &plan.tools_path;
     let paths = paths(cfg).unwrap_or_else(|_| plan::Paths {
@@ -739,7 +917,7 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
     let _ = writeln!(
         out,
         "{} -C {} --numeric-owner --no-xattrs --no-acls --one-file-system --anchored --no-wildcards --exclude=./.git/config --exclude=./.git/modules/NAME/config… -cf - .; then the git configs {} | msb exec --stream -u {ug} NAME -- {} -C {} --ignore-zeros -xf -",
-        quote(&paths.tar),
+        quote(cfg.tar.as_deref().unwrap_or(&paths.tar)),
         quote(&plan.clone),
         if plan.keep_urls {
             "with no pushurl or url.*.insteadOf (git.fetch: the clone's remote.*.url and submodule.*.url stay)"
@@ -848,17 +1026,30 @@ fn print_plan(plan: &Plan, c: &Confine, cfg: &Config, image_ref: &str) -> String
 // ---------------------------------------------------------------------------------------------------------------
 // The VM
 
-/// The run's VM, through its confined msb, in the run's PID namespace (its holder). Dropped once no machine of the VM
-/// runs in that namespace (it was stopped, or never made), it ends the holder too; while one runs (msb's stop failed,
-/// or `after` could not tell how it was) the holder stays, and the VM in it, for a later `after` to collect from: a
-/// holder is never killed under a running VM, which would lose what its guest has not yet written to its disk. A
-/// killed pot-msb leaves both.
+/// The run's VM, through its confined msb: on Linux in bubblewrap, in the run's PID namespace (its holder,
+/// [`Bwrap`]); on macOS under Seatbelt ([`jail::Seatbelt`]).
 struct Vm {
-    confine: Confine,
-    home: PathBuf,
+    jail: Jail,
     name: String,
     plan: Plan,
     shell: String,
+}
+
+/// How the run's msb processes are confined.
+enum Jail {
+    Bwrap(Bwrap),
+    #[cfg(target_os = "macos")]
+    Seatbelt(jail::Seatbelt),
+}
+
+/// Linux: bubblewrap, in the run's PID namespace (its holder). Dropped once no machine of the VM runs in that
+/// namespace (it was stopped, or never made), it ends the holder too; while one runs (msb's stop failed, or `after`
+/// could not tell how it was) the holder stays, and the VM in it, for a later `after` to collect from: a holder is
+/// never killed under a running VM, which would lose what its guest has not yet written to its disk. A killed
+/// pot-msb leaves both.
+struct Bwrap {
+    confine: Confine,
+    home: PathBuf,
     holder: holder::Holder,
     joined: holder::Joined,
     /// The holder's bubblewrap, when this process started it (reaped once it ends).
@@ -867,7 +1058,7 @@ struct Vm {
     record: PathBuf,
 }
 
-impl Drop for Vm {
+impl Drop for Bwrap {
     fn drop(&mut self) {
         // only a namespace that provably holds nothing but the holder (round 4, finding 1)
         if !holder::occupants(&self.holder).is_ok_and(|o| o.is_empty()) {
@@ -898,12 +1089,63 @@ const SMALL: u64 = 1 << 20;
 
 impl Vm {
     fn command(&self, shape: &Shape, args: &[String]) -> Command {
-        let full = self
-            .confine
-            .argv(Some(self.joined.ns()), Some(&self.home), shape, args);
-        let mut c = Command::new(&full[0]);
-        c.args(&full[1..]).env_clear();
-        c
+        match &self.jail {
+            Jail::Bwrap(b) => {
+                let full = b.confine.argv(Some(b.joined.ns()), Some(&b.home), shape, args);
+                let mut c = Command::new(&full[0]);
+                c.args(&full[1..]).env_clear();
+                c
+            }
+            // the image, the store and the routes are in msb's arguments; the profile allows them
+            #[cfg(target_os = "macos")]
+            Jail::Seatbelt(s) => match shape {
+                Shape::Exec { tty: true } => s.command(stdin_tty().as_deref(), false, args),
+                Shape::Exec { tty: false } => s.command(None, true, args),
+                _ => s.command(None, false, args),
+            },
+        }
+    }
+
+    /// The run's `msb/home` (its real path), msb's state.
+    fn home(&self) -> &Path {
+        match &self.jail {
+            Jail::Bwrap(b) => &b.home,
+            #[cfg(target_os = "macos")]
+            Jail::Seatbelt(s) => &s.home,
+        }
+    }
+
+    /// An msb client this process just started (PID): on macOS registered with the run's helpers' supervisor, which
+    /// kills it once `run` is gone (review M2; on Linux bubblewrap's `--die-with-parent` does).
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
+    fn started(&self, pid: u32) {
+        #[cfg(target_os = "macos")]
+        if let Jail::Seatbelt(s) = &self.jail {
+            s.register(pid);
+        }
+        let _ = pid;
+    }
+
+    /// `msb load` the guest's image (IMAGE, as REF) into the run's `MSB_HOME`: on Linux bound at a fixed path in
+    /// msb's bubblewrap, on macOS by its own path, which the profile allows.
+    fn load(&self, image: String, image_ref: String) -> Result<String, String> {
+        match &self.jail {
+            Jail::Bwrap(_) => self.msb(
+                &Shape::Load(image),
+                &[
+                    "load".into(),
+                    "-i".into(),
+                    confine::IMAGE.into(),
+                    "-t".into(),
+                    image_ref,
+                ],
+            ),
+            #[cfg(target_os = "macos")]
+            Jail::Seatbelt(_) => self.msb(
+                &Shape::Plain,
+                &["load".into(), "-i".into(), image, "-t".into(), image_ref],
+            ),
+        }
     }
 
     /// `msb ARGS` (shape SHAPE), its output in memory; `Err` with msb's word when it fails.
@@ -948,12 +1190,13 @@ impl Vm {
         .map(String::from)
         .to_vec();
         a.extend(args.iter().cloned());
-        capped::run(
+        capped::run_watched(
             &mut self.command(&Shape::Exec { tty: false }, &a),
             stdin,
             sink,
             cap,
             wait,
+            &|pid| self.started(pid),
         )
     }
 
@@ -1019,10 +1262,17 @@ impl Vm {
     /// Wait until no `msb machine` of this VM's runs in the run's namespace (msb's VM process outlives `stop` for a
     /// moment); SIGKILL after 30 s. Only ever after a stop msb said succeeded: never under a VM that may be running.
     fn wait_machine(&self) -> Result<(), String> {
+        // (off macOS the jail has one variant, Bwrap)
+        #[allow(clippy::infallible_destructuring_match)]
+        let b = match &self.jail {
+            Jail::Bwrap(b) => b,
+            #[cfg(target_os = "macos")]
+            Jail::Seatbelt(s) => return s.wait_machine(&self.name),
+        };
         let start = Instant::now();
         let mut killed = false;
         loop {
-            let left = holder::machines(&self.holder, &self.name);
+            let left = holder::machines(&b.holder, &self.name);
             if left.is_empty() {
                 return Ok(());
             }
@@ -1042,6 +1292,20 @@ impl Vm {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// macOS: the msb clients a killed `run` left of this VM, once msb confirmed it stopped (review round 1, M2), each
+    /// ended only while it is still that client; Linux: bubblewrap's `--die-with-parent` ended them with `run`.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
+    fn end_clients(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Jail::Seatbelt(s) = &self.jail {
+            return s.end_clients(&self.name);
+        }
+        Ok(())
     }
 
     /// Every process of the run's user in the guest: SIGTERM, then SIGKILL after SECS.
@@ -1091,8 +1355,11 @@ impl Vm {
         ) {
             let mut it = out.lines();
             c.kernel = it.next().map(String::from).or(c.kernel);
-            let host = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-            c.boot_id_differs = it.next().map(|b| b.trim() != host.trim()).or(c.boot_id_differs);
+            let host = host_boot_id();
+            c.boot_id_differs = it
+                .next()
+                .map(|b| !b.trim().eq_ignore_ascii_case(host.trim()))
+                .or(c.boot_id_differs);
         }
         let user = self.user();
         let have = |name: &str| is_own_file(&f.look(name));
@@ -1226,6 +1493,20 @@ fn vm_for(cfg: &Config, f: &Files, plan: Plan, fresh: bool) -> Result<Vm, String
     let name = f
         .name()
         .ok_or("msb/name is missing or not a name pot-msb made (run prepare first)")?;
+    // macOS: no holder; each msb under Seatbelt, the machine found by its command line every time
+    #[cfg(target_os = "macos")]
+    {
+        let _ = fresh;
+        let dir = fs::canonicalize(&f.dir).map_err(|e| format!("{}: {e}", f.dir.display()))?;
+        let s = jail::Seatbelt::new(cfg, &dir, &name, !plan.routes.is_empty())?;
+        return Ok(Vm {
+            jail: Jail::Seatbelt(s),
+            name,
+            shell: plan.shell.clone(),
+            plan,
+        });
+    }
+    #[allow(unreachable_code)]
     let confine = Confine::new(cfg)?;
     let record = f.at("holder");
     // the recorded holder, joined; a new one only where it is confirmed gone (or `run`'s, FRESH): one that can't be
@@ -1268,18 +1549,45 @@ fn vm_for(cfg: &Config, f: &Files, plan: Plan, fresh: bool) -> Result<Vm, String
         }
     };
     Ok(Vm {
-        confine,
-        home: fs::canonicalize(&f.dir)
-            .map_err(|e| format!("{}: {e}", f.dir.display()))?
-            .join("home"),
+        jail: Jail::Bwrap(Bwrap {
+            confine,
+            home: fs::canonicalize(&f.dir)
+                .map_err(|e| format!("{}: {e}", f.dir.display()))?
+                .join("home"),
+            holder,
+            joined,
+            child,
+            record,
+        }),
         name,
         shell: plan.shell.clone(),
         plan,
-        holder,
-        joined,
-        child,
-        record,
     })
+}
+
+/// The host's boot id, which the guest's must differ from (`separate-kernel`, checked by every run): Linux's
+/// `/proc/sys/kernel/random/boot_id`; on macOS `kern.bootsessionuuid`, which a Linux guest's can't match, so there the
+/// check proves nothing and `separate-kernel` rests on Hypervisor.framework (review L6).
+fn host_boot_id() -> String {
+    #[cfg(target_os = "macos")]
+    return procs::boot_session().unwrap_or_default();
+    #[cfg(not(target_os = "macos"))]
+    fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default()
+}
+
+/// The caller's terminal, when stdin is one (`msb exec -t` under Seatbelt may open it by name): `/usr/bin/tty`'s
+/// answer, else none.
+#[cfg(target_os = "macos")]
+fn stdin_tty() -> Option<PathBuf> {
+    let out = Command::new("/usr/bin/tty")
+        .env_clear()
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let t = String::from_utf8(out.stdout).ok()?;
+    let t = t.trim();
+    (out.status.success() && t.starts_with("/dev/")).then(|| PathBuf::from(t))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1327,19 +1635,15 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     let stopped = || stop.load(Ordering::Relaxed);
     fs::DirBuilder::new()
         .mode(0o700)
-        .create(&vm.home)
-        .map_err(|e| format!("{}: {e}", vm.home.display()))?;
-    vm.msb(
-        &Shape::Load(image),
-        &[
-            "load".into(),
-            "-i".into(),
-            confine::IMAGE.into(),
-            "-t".into(),
-            image_ref,
-        ],
-    )
-    .map_err(|e| format!("msb load: {e}"))?;
+        .create(vm.home())
+        .map_err(|e| format!("{}: {e}", vm.home().display()))?;
+    // macOS: msb's TMPDIR, in its home (the profile allows writes there alone)
+    #[cfg(target_os = "macos")]
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(vm.home().join("tmp"))
+        .map_err(|e| format!("{}/tmp: {e}", vm.home().display()))?;
+    vm.load(image, image_ref).map_err(|e| format!("msb load: {e}"))?;
     if stopped() {
         return Ok(());
     }
@@ -1353,6 +1657,16 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         &argv,
     )
     .map_err(|e| format!("msb create: {e}"))?;
+    // macOS: the VM's machine daemonized out of pot-msb's reach; msb returned once it runs, found by its command line
+    #[cfg(target_os = "macos")]
+    if let Jail::Seatbelt(s) = &vm.jail {
+        if machine::find(&s.msb, &vm.name)
+            .map_err(|e| format!("finding the VM's machine: {e}"))?
+            .is_empty()
+        {
+            return Err("msb create returned, but no machine of the VM runs".into());
+        }
+    }
     // the guest's own kernel, before anything of the run's enters it
     let mut setup = vec![
         p.tools_path.clone(),
@@ -1370,8 +1684,8 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     let out = vm.must(true, "the VM's setup", guest::SETUP, &setup, Input::Null)?;
     let mut lines = out.lines();
     let (kernel, boot_id) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
-    let host_boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-    if boot_id.is_empty() || boot_id.trim() == host_boot.trim() {
+    let host_boot = host_boot_id();
+    if boot_id.is_empty() || boot_id.trim().eq_ignore_ascii_case(host_boot.trim()) {
         return Err("the run's VM shares the host's kernel: nothing runs".into());
     }
     if let Some(want) = &cfg.guest_kernel {
@@ -1404,10 +1718,19 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
     // the seed: pot's clone, as tar, into the guest at the workspace's path, the user's; its git configs with no URL
     // (round 2, finding 6: a remote's URL can carry a credential), but with git.fetch the clone's remote and submodule
     // URLs, which pot's clone holds credential-free (lead decision 1)
+    // the host's tar and git (on Linux the guest's own store paths; on macOS the darwin builds, run by the host's
+    // bash), and the guest's tar
     let tar = paths.tar.clone();
+    let host_tar = cfg.tar.clone().ok_or("the backend's --config names no tar")?;
+    let host_git = cfg.git.clone().ok_or("the backend's --config names no git")?;
+    let host_bash = if probe::MACOS {
+        "/bin/bash"
+    } else {
+        p.shell.as_str()
+    };
     let configs = private_dir("seed")?;
-    let made = seed_configs(&paths.git, p, &configs);
-    let argv = made.map(|made| seed_tar_argv(&p.shell, &tar, &p.clone, &configs, &seed_rels(p), &made));
+    let made = seed_configs(&host_git, p, &configs);
+    let argv = made.map(|made| seed_tar_argv(host_bash, &host_tar, &p.clone, &configs, &seed_rels(p), &made));
     let argv = match argv {
         Ok(a) => a,
         Err(e) => {
@@ -1415,17 +1738,17 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
             return Err(e);
         }
     };
-    let mut host_tar = Command::new(&argv[0])
+    let mut seed = Command::new(&argv[0])
         .args(&argv[1..])
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("can't run {tar}: {e}"))?;
-    let pipe = host_tar.stdout.take().ok_or("the seed's tar has no output")?;
+        .map_err(|e| format!("can't run {host_tar}: {e}"))?;
+    let pipe = seed.stdout.take().ok_or("the seed's tar has no output")?;
     let mut out = Vec::new();
-    let into = capped::run(
+    let into = capped::run_watched(
         &mut vm.command(
             &Shape::Exec { tty: false },
             &[
@@ -1448,8 +1771,9 @@ fn boot(cfg: &Config, f: &Files, vm: &Vm, stop: &AtomicBool, reached: &mut Reach
         Sink::Memory(&mut out),
         SMALL,
         Duration::from_secs(3600),
+        &|pid| vm.started(pid),
     );
-    let host = host_tar.wait_with_output().map_err(|e| e.to_string());
+    let host = seed.wait_with_output().map_err(|e| e.to_string());
     let _ = remove_tree(&configs);
     let host = host?;
     if !host.status.success() {
@@ -1696,10 +2020,11 @@ fn command(cfg: &Config, vm: &Vm, stop: &AtomicBool, reached: &mut Reached) -> R
     a.push(names.len().to_string());
     a.extend(names);
     a.extend(p.last_hop(&env));
-    let mut child = vm
-        .command(&Shape::Exec { tty }, &a)
+    let mut cmd = vm.command(&Shape::Exec { tty }, &a);
+    let mut child = cmd
         .spawn()
-        .map_err(|e| format!("can't run {}: {e}", vm.confine.bwrap))?;
+        .map_err(|e| format!("can't run {}: {e}", cmd.get_program().to_string_lossy()))?;
+    vm.started(child.id());
     let deadline = Instant::now() + Duration::from_secs(p.limits.max_duration);
     let mut asked: Option<Instant> = None;
     let status = loop {
@@ -1744,13 +2069,29 @@ struct HostHelpers {
     clear: Option<Vec<String>>,
     /// The helpers' holder, once recorded; None: nothing was started.
     holder: Option<holder::Helpers>,
+    /// macOS: the helpers' session, its supervisor `run`'s child (shared with the VM, which registers its msb
+    /// clients with it); None: nothing was started.
+    #[cfg(target_os = "macos")]
+    session: Option<jail::Shared>,
+}
+
+impl HostHelpers {
+    /// The helpers ended: Linux's holder, or macOS's session (its supervisor tears it down). Not confirmed gone: why.
+    fn end(&mut self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        if let Some(shared) = self.session.take() {
+            let session = shared.lock().ok().and_then(|mut s| s.take());
+            return session.and_then(|s| lifecycle::helpers_left(&s.end()));
+        }
+        self.holder.take().and_then(|h| lifecycle::helpers_left(&h.end()))
+    }
 }
 
 impl Drop for HostHelpers {
     fn drop(&mut self) {
         // the holder first (msb network review 3, finding 7): no helper is left to set the pane after it is cleared,
         // and nothing of the teardown waits on workmux
-        let left = self.holder.take().and_then(|h| lifecycle::helpers_left(&h.end()));
+        let left = self.end();
         if let Some(c) = self.clear.as_ref() {
             clear_pane(c, PANE_WAIT);
         }
@@ -1833,7 +2174,7 @@ fn clear_pane_with(c: &[String], wait: Duration, kill: impl FnOnce(rustix::proce
 /// ([`Confine::in_helpers`]), so a `run` killed at any moment leaves no helper, or a recorded holder that holds every
 /// one. A record already there (an earlier start's holder, not confirmed gone) is a refusal. With no route, nothing.
 /// An error is a refusal before any VM exists; what did start is ended (the guard's drop).
-fn start_host_helpers(cfg: &Config, f: &Files, vm: &Vm) -> Result<HostHelpers, String> {
+fn start_host_helpers(cfg: &Config, f: &Files, vm: &Vm, lock: &Lock) -> Result<HostHelpers, String> {
     use pot_backend::helpers as h;
     let plan = &vm.plan;
     let mut g = HostHelpers {
@@ -1841,7 +2182,17 @@ fn start_host_helpers(cfg: &Config, f: &Files, vm: &Vm) -> Result<HostHelpers, S
         files: vec![],
         clear: None,
         holder: None,
+        #[cfg(target_os = "macos")]
+        session: None,
     };
+    // (off macOS the jail has one variant, Bwrap)
+    #[allow(clippy::infallible_destructuring_match)]
+    let bw = match &vm.jail {
+        Jail::Bwrap(b) => b,
+        #[cfg(target_os = "macos")]
+        Jail::Seatbelt(s) => return start_session(f, vm, lock, s, g),
+    };
+    let _ = lock;
     let path = f.at(lifecycle::HELPERS_RECORD);
     if path.symlink_metadata().is_ok() {
         return Err(format!(
@@ -1859,9 +2210,9 @@ fn start_host_helpers(cfg: &Config, f: &Files, vm: &Vm) -> Result<HostHelpers, S
             cwd.display()
         ));
     }
-    let argv = vm.confine.helpers_holder_argv(&sleep_of(cfg), holder_secs(plan));
+    let argv = bw.confine.helpers_holder_argv(&sleep_of(cfg), holder_secs(plan));
     let ns = g.holder.insert(holder::Helpers::start(&argv, &path)?).ns()?;
-    let held = |a: &Option<Vec<String>>| a.as_ref().map(|a| vm.confine.in_helpers(ns, &cwd, a));
+    let held = |a: &Option<Vec<String>>| a.as_ref().map(|a| bw.confine.in_helpers(ns, &cwd, a));
     let hp = &plan.helpers;
     if let Some(proxy) = held(&hp.proxy) {
         g.files.push(cwd.join("proxy.sock"));
@@ -1888,6 +2239,78 @@ fn start_host_helpers(cfg: &Config, f: &Files, vm: &Vm) -> Result<HostHelpers, S
     Ok(g)
 }
 
+/// macOS's host helpers (design §5, lead decision 7): the helpers' supervisor, `pot-msb supervise RUNDIR/msb`, started
+/// with `run.lock` (LOCK, held: `after` and `cleanup` wait until it has exited) as its stdin, in a session of its own,
+/// starts pot's proxy and broker (`--worker-groups`) in it, each in `RUNDIR/msb/vsock` with the caller's variables it
+/// keeps, their logs made afresh, and waits for their sockets. Started for every run, with no helper when it has no
+/// route: the run's msb clients are registered with it (review M2). Its end (the guard's drop, or `run` gone) tears
+/// the session down. A helper that does not start is a refusal, and no VM is made.
+#[cfg(target_os = "macos")]
+fn start_session(
+    f: &Files,
+    vm: &Vm,
+    lock: &Lock,
+    s: &jail::Seatbelt,
+    mut g: HostHelpers,
+) -> Result<HostHelpers, String> {
+    use pot_backend::helpers as h;
+    let keep = |k: &[&str]| k.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    let plan = &vm.plan;
+    let cwd = f.vsock();
+    let mut specs = vec![];
+    if !plan.routes.is_empty() {
+        if !is_real_dir(&cwd) {
+            return Err(format!(
+                "{} is not a folder (a link, or missing): run prepare again",
+                cwd.display()
+            ));
+        }
+        if let Some(proxy) = &plan.helpers.proxy {
+            let sock = cwd.join("proxy.sock");
+            h::make_room(&sock)?;
+            g.files.push(sock.clone());
+            let log = f.rundir.join("proxy.log");
+            h::fresh_log(&log)?;
+            specs.push(supervise::Helper {
+                argv: proxy.clone(),
+                cwd: cwd.clone(),
+                keep: keep(h::PROXY_KEEP),
+                stdout: Some(log.clone()),
+                stderr: Some(log),
+                sockets: vec![sock],
+            });
+        }
+        if let Some(broker) = &plan.helpers.broker {
+            let mut sockets = vec![];
+            for n in h::binding_socks(Some(broker), false) {
+                let sock = cwd.join(n);
+                h::make_room(&sock)?;
+                g.files.push(sock.clone());
+                sockets.push(sock);
+            }
+            let log = f.rundir.join("bindings.log");
+            h::fresh_log(&log)?;
+            specs.push(supervise::Helper {
+                argv: h::expand_key_files(broker, &|n| std::env::var_os(n)),
+                cwd: cwd.clone(),
+                keep: keep(h::BROKER_KEEP),
+                stdout: None,
+                stderr: Some(log),
+                sockets,
+            });
+        }
+        if plan.helpers.nix_relay.is_some() {
+            return Err(
+                "the plan has a nix relay, which the msb backend on macOS does not run: run prepare again"
+                    .into(),
+            );
+        }
+    }
+    s.start_session(&f.dir, &lock.0, &specs)?;
+    g.session = Some(std::sync::Arc::clone(&s.session));
+    Ok(g)
+}
+
 /// Run the command `prepare` planned in a VM of its own; return its status once its commits are collected and the VM
 /// stopped (and removed, when the collect took everything).
 fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
@@ -1910,7 +2333,7 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
     if !is_real_dir(&f.dir) {
         return Err(refuse(format!("{}: no msb/ (run prepare first)", abs.display())));
     }
-    let _lock = Lock::take(&f, Duration::ZERO).map_err(|e| refuse(e.text()))?;
+    let lock = Lock::take(&f, Duration::ZERO).map_err(|e| refuse(e.text()))?;
     let plan = f.plan().map_err(refuse)?;
     if f.has("created") || f.at("home").symlink_metadata().is_ok() {
         return Err(refuse(
@@ -1919,7 +2342,7 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
     }
     let vm = vm_for(cfg, &f, plan, true).map_err(refuse)?;
     // the host helpers, before the VM boots: a helper that does not start is a refusal, and no VM is made
-    let mut helpers = start_host_helpers(cfg, &f, &vm).map_err(refuse)?;
+    let mut helpers = start_host_helpers(cfg, &f, &vm, &lock).map_err(refuse)?;
     let mut reached = Reached::default();
     let booted = boot(cfg, &f, &vm, &stop, &mut reached);
     let mut code = None;
@@ -1997,6 +2420,16 @@ fn run(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
     Ok(code)
 }
 
+/// A killed run's host helpers ended from their record (`after`, `cleanup`): Linux's helpers' holder
+/// (`msb/helpers-holder`), macOS's helpers' session (`msb/helpers-session`, [`supervise::end_recorded`]). Not
+/// confirmed gone, or can't be told to be the run's: why (`after` 75, `cleanup` 1).
+fn end_recorded_helpers(f: &Files) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return supervise::end_recorded(&f.at(supervise::RECORD));
+    #[cfg(not(target_os = "macos"))]
+    holder::end_recorded(&f.at(lifecycle::HELPERS_RECORD))
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // after
 
@@ -2072,6 +2505,7 @@ fn recover(cfg: &Config, f: &Files) -> Result<(), Again> {
     let _ = vm.kill_user(2);
     let c = vm.collect(f, prev.as_ref()).map_err(Again::Later)?;
     vm.stop().map_err(Again::Later)?;
+    vm.end_clients().map_err(Again::Later)?;
     if c.complete() {
         return vm.remove().map_err(Again::Later);
     }
@@ -2110,7 +2544,7 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
         // a killed run's host helpers, first, from their holder's record: no helper serves a recovery (its VM's
         // connections are reset). Not confirmed gone keeps after pending, and no recovery runs: a recovered VM's
         // routes would reach it (msb network review 1, finding 3; review 2)
-        let teardown = holder::end_recorded(&f.at(lifecycle::HELPERS_RECORD));
+        let teardown = end_recorded_helpers(&f);
         if let Some(m) = lifecycle::helpers_left(&teardown) {
             eprintln!("{}", visible(&refuse(m).to_string()));
             return Ok(AFTER_BUSY);
@@ -2143,10 +2577,12 @@ fn after(cfg: &Config, rundir: &Path) -> Result<u8, Refusal> {
             .map_err(refuse)?;
         }
     }
-    let msblook = cfg
-        .msblook
-        .clone()
-        .ok_or_else(|| refuse(format!("the backend's --config names no {}", probe::CLONE_TOOLS)))?;
+    let msblook = cfg.msblook.clone().ok_or_else(|| {
+        refuse(format!(
+            "the backend's --config names no {}",
+            probe::clone_tools_text()
+        ))
+    })?;
     let looked = look(cfg, &msblook, None, &abs).map_err(refuse)?;
     // what pot's proxy refused, from its log: a regular file only, never through a link, at most PROXY_LOG_READ bytes;
     // none, nothing refused
@@ -2198,7 +2634,7 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     // relay's script, never through a link; else the folder and the record are kept, and said (msb network review 1,
     // finding 3; review 2)
     let vs = f.vsock();
-    let teardown = holder::end_recorded(&f.at(lifecycle::HELPERS_RECORD));
+    let teardown = end_recorded_helpers(&f);
     let helpers_gone = teardown.is_ok();
     kept.extend(lifecycle::helpers_kept(&teardown, &vs));
     if helpers_gone && is_real_dir(&vs) {
@@ -2220,7 +2656,8 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
         match cfg.map_err(Clone::clone).and_then(|c| vm_for(c, &f, plan, false)) {
             Ok(vm) => {
                 // a VM msb could not stop stays running, in its holder (round 2, finding 3)
-                let ok = vm.stop().map_err(|e| kept.push(e)).is_ok();
+                let ok = vm.stop().map_err(|e| kept.push(e)).is_ok()
+                    && vm.end_clients().map_err(|e| kept.push(e)).is_ok();
                 if discard || lifecycle::may_remove_vm(collected, started) {
                     home_free = ok && vm.remove().map_err(|e| kept.push(e)).is_ok();
                 } else {
@@ -2252,7 +2689,13 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     // the holder goes with the VM (a vm_for's ended with its Vm; this is one a killed run left, or one whose VM could
     // not be named) only once its namespace provably holds nothing but the holder: whatever else runs there, named or
     // not, or a namespace that can't be read, keeps it and its record, for `after` (round 4, finding 1)
+    // macOS: no holder; the VM is gone for certain once no machine of it runs (found by its command line, lead
+    // decision 6)
+    #[cfg(target_os = "macos")]
+    let (holder_ended, holder_free) = (true, machine_free(cfg, &f, &mut kept));
+    #[cfg(not(target_os = "macos"))]
     let mut holder_ended = false;
+    #[cfg(not(target_os = "macos"))]
     let holder_free = match f.holder_record() {
         // none, or an empty record (removed: msb/holder is in the removals once the holder ended)
         Ok(None) => {
@@ -2323,15 +2766,79 @@ fn cleanup(cfg: Result<&Config, &String>, rundir: &Path, discard: bool) -> Resul
     // `started` and the plan go with the VM only: kept beside a kept disk, `started` keeps a second cleanup from
     // removing that disk as a VM whose command never ran, and `after` recovers from the plan (msblook reads its
     // bundleMax); the helpers' folder with them, once no helper is left in it
+    // macOS: the short links, named by the VM's name, read before it goes
+    #[cfg(target_os = "macos")]
+    let short = cfg
+        .ok()
+        .and_then(|c| c.short_dir().ok())
+        .and_then(|d| fs::canonicalize(d).ok())
+        .zip(f.name())
+        .and_then(|(d, n)| darwin::Short::new(&d, &n));
     for n in lifecycle::cleanup_removals(holder_ended, vm_gone, helpers_gone) {
         if let Err(e) = remove_tree(&f.at(n)) {
             kept.push(format!("{}: {e}", f.at(n).display()));
+        }
+    }
+    // macOS: the profile with the VM; each short link once what it names is gone
+    #[cfg(target_os = "macos")]
+    {
+        if vm_gone {
+            if let Err(e) = remove_tree(&f.at("msb.sb")) {
+                kept.push(format!("{}: {e}", f.at("msb.sb").display()));
+            }
+        }
+        if let Some(s) = short {
+            for (link, target) in [(&s.home, f.at("home")), (&s.vsock, f.at("vsock"))] {
+                if target.symlink_metadata().is_err() {
+                    if let Err(e) = darwin::unlink(link, &target) {
+                        kept.push(e);
+                    }
+                }
+            }
         }
     }
     if kept.is_empty() {
         Ok(0)
     } else {
         Err(refuse(kept.join("; ")))
+    }
+}
+
+/// macOS: whether no machine of the run's VM runs (cleanup's exit 0 needs it): none can when the VM was never made
+/// (no `created`), else the caller's processes are searched for the pinned msb's `machine --name NAME` (lead decision
+/// 6); one running, or a search that can't be made, is kept, and said.
+#[cfg(target_os = "macos")]
+fn machine_free(cfg: Result<&Config, &String>, f: &Files, kept: &mut Vec<String>) -> bool {
+    if !f.has("created") {
+        return true;
+    }
+    let Some(name) = f.name() else {
+        kept.push(
+            "kept the run's VM: msb/name is missing or not a name pot-msb made, so whether its machine runs \
+                   can't be told"
+                .into(),
+        );
+        return false;
+    };
+    let found = cfg
+        .map_err(Clone::clone)
+        .and_then(|c| c.msb().map(PathBuf::from))
+        .and_then(|msb| machine::find(&msb, &name));
+    match found {
+        Ok(m) if m.is_empty() => true,
+        Ok(m) => {
+            kept.push(format!(
+                "kept the run's VM {name}: its machine still runs, which cleanup could not establish stopped (pid {})",
+                jail::pids(&m)
+            ));
+            false
+        }
+        Err(e) => {
+            kept.push(format!(
+                "kept the run's VM {name}: whether its machine runs can't be told: {e}"
+            ));
+            false
+        }
     }
 }
 
@@ -2372,7 +2879,21 @@ fn empty_plan() -> Plan {
         helpers: plan::Helpers::default(),
         relay_args: vec![],
         keep_urls: false,
+        guest_store: None,
     }
+}
+
+/// `pot-msb supervise MSB_DIR`: macOS's helpers' supervisor ([`supervise::main`]).
+#[cfg(target_os = "macos")]
+fn supervise(msb_dir: &Path) -> ExitCode {
+    supervise::main(msb_dir)
+}
+
+/// `pot-msb supervise` off macOS: refused (Linux's helpers run in a holder: `msb/helpers-holder`).
+#[cfg(not(target_os = "macos"))]
+fn supervise(_msb_dir: &Path) -> ExitCode {
+    eprintln!("pot-msb supervise is macOS's helpers' supervisor; on Linux the helpers run in a holder");
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
@@ -2389,6 +2910,9 @@ fn main() -> ExitCode {
     };
     // msb's files and the run's are the caller's alone (msb follows the caller's umask: GHSA-p3pm)
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    if let Verb::Supervise { msb_dir } = &cli.verb {
+        return supervise(msb_dir);
+    }
     let cfg = config::read(cli.config.as_deref());
     let mut exit = 0;
     let result = match &cli.verb {
@@ -2413,6 +2937,7 @@ fn main() -> ExitCode {
             Err(m) => Err(Refusal::new(&context_of(rundir), m.clone())),
         },
         Verb::Cleanup { rundir, discard } => cleanup(cfg.as_ref(), rundir, *discard).map(|code| exit = code),
+        Verb::Supervise { msb_dir } => return supervise(msb_dir),
     };
     match result {
         Ok(()) => ExitCode::from(exit),
@@ -2456,7 +2981,12 @@ mod tests {
             max_duration: 3600,
         };
         assert_eq!(
-            words(&create_args(&p, "pot-7446-00000000", "localhost/pot-msb:1")),
+            words(&create_args(
+                &p,
+                "pot-7446-00000000",
+                "localhost/pot-msb:1",
+                vsock::INNER
+            )),
             "create -q --pull never --no-net --name pot-7446-00000000 --label pot-run=7446 -c 2 -m 4096M \
              --root-disk 16384M --max-duration 5400s -v /pot-store:/nix/store:ro localhost/pot-msb:1"
         );
@@ -2468,6 +2998,17 @@ mod tests {
             .map(|d| d.join(name))
             .find(|p| p.is_file())
             .map(|p| p.display().to_string())
+    }
+
+    /// A GNU tar on PATH, as production's Nix-pinned one is: `tar` when it says "GNU tar", else `gtar`. macOS's
+    /// `/usr/bin/tar` is bsdtar, which rejects the seed's `--anchored`.
+    fn gnu_tar() -> Option<String> {
+        ["tar", "gtar"].into_iter().filter_map(on_path).find(|t| {
+            Command::new(t)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("GNU tar"))
+        })
     }
 
     /// msb network review 3, finding 7: the pane's clear is bounded: a workmux that stalls is killed at the deadline,
@@ -2558,8 +3099,8 @@ mod tests {
     /// signed query, a mirror's, a submodule's (which stays active); everything else as it was, the files' modes too.
     #[test]
     fn the_seed_carries_no_url() {
-        let (Some(git), Some(tar), Some(bash)) = (on_path("git"), on_path("tar"), on_path("bash")) else {
-            eprintln!("skipped: no git, tar or bash on PATH");
+        let (Some(git), Some(tar), Some(bash)) = (on_path("git"), gnu_tar(), on_path("bash")) else {
+            eprintln!("skipped: no git, GNU tar (tar or gtar) or bash on PATH");
             return;
         };
         let d = std::env::temp_dir().join(format!("pot-msb-seed-test-{}", std::process::id()));
@@ -2783,6 +3324,33 @@ mod tests {
         }
         assert!(j.ends_with(" 3 --exclude=./.git/config --exclude=./.git/modules/a/config --exclude=./.git/modules/missing/config ./.git/config"), "{j}");
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o600)).unwrap();
+        remove_tree(&d).unwrap();
+    }
+
+    /// The run folder as the policy names it: through a link (a stateDir under macOS's `/tmp`), the plan compares the
+    /// clone with that path, not the resolved one, which pot never wrote.
+    #[test]
+    fn the_run_folder_as_the_policy_names_it() {
+        let d = std::env::temp_dir().join(format!("pot-msb-named-{}", std::process::id()));
+        let _ = remove_tree(&d);
+        fs::create_dir_all(d.join("real/run")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("ln")).unwrap();
+        let abs = fs::canonicalize(d.join("real/run")).unwrap();
+        let with_clone = |c: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../contracts/fixtures/policy-1/dispatch-clone.json"
+            ))
+            .unwrap();
+            v["backend"]["name"] = "msb".into();
+            v["workspace"][0]["clone"] = c.into();
+            policy::parse(&v.to_string()).unwrap()
+        };
+        let linked = d.join("ln/run");
+        let p = with_clone(&format!("{}/clone", linked.display()));
+        assert_eq!(named_rundir(&p, &abs), linked.display().to_string());
+        // another run's folder, or none: the real path
+        let p = with_clone("/elsewhere/run/clone");
+        assert_eq!(named_rundir(&p, &abs), abs.display().to_string());
         remove_tree(&d).unwrap();
     }
 

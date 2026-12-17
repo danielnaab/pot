@@ -58,6 +58,16 @@ kits and the home-manager module build, and that the release tarball holds what 
 evaluates, `pot-root-msb`, `pot-msb-refused`), and the Rex module's tests under Lua 5.1 (`rex-lua`, `nix/rex-lua.nix`; by
 hand, `cd rex && lua test_pot.lua` with dkjson).
 
+On macOS the Rust backends build and their tests pass, but both backends are Linux's: the tests that need Linux
+(`/proc`, pidfds, the holders' PID namespaces, the container's `tests/prepare.rs` and `tests/run.rs`, the msb
+[probe transcripts](reference/msb/probe.md)) are compiled on Linux only. So is every test that runs one of the msb
+guest's scripts (`backends/msb/src/guest.rs`): some end with `kill -KILL -1`, which on the host would end every
+process of the user's, and only Linux gives each its own PID namespace. Never run them on the host any other way.
+The unit tests (`pot-unit`, `pot-unit-python311`) pass on macOS too: those that watch processes read `/proc` on
+Linux and ask `ps` elsewhere, and the broker's `PR_SET_PDEATHSIG` test is skipped off Linux (there a SIGKILLed
+broker leaves its workers running). Under `pot-unit-python311` on macOS, whose Python 3.11 has no `os.waitid`, the
+tests that start the broker or run `msblook.py` are skipped, saying so, and the refusal both give is tested instead.
+
 **A test-only fault point.** `POT_TEST_FAULT=after` (an error in the host's look at a clone) and
 `POT_TEST_FAULT=after-exit` (a backend that prints no `after` event) let `tests/run.sh dispatch` check that such a
 run lands in `review` with `fetch failed: the host's look failed (…)`, listed and kept. The backend reads it from

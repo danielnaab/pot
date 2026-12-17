@@ -37,6 +37,37 @@ use pot_backend::files::{read_own, write_whole};
 
 use crate::confine::Ns;
 
+#[cfg(not(target_os = "linux"))]
+use no_pidfd::{PidfdFlags, pidfd_open, pidfd_send_signal};
+#[cfg(target_os = "linux")]
+use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
+
+/// Off Linux there are no pidfds, nor the PID namespaces a holder is: rustix's calls, failing with `ENOSYS`, so this
+/// module builds there and no holder operation signals anything. No holder starts there either: pot probes the backend
+/// before every run, and off Linux its probe refuses (probe.rs).
+#[cfg(not(target_os = "linux"))]
+mod no_pidfd {
+    use rustix::io::{Errno, Result};
+    use rustix::process::{Pid, Signal};
+    use std::os::fd::{AsFd, OwnedFd};
+
+    pub struct PidfdFlags;
+
+    impl PidfdFlags {
+        pub fn empty() -> Self {
+            PidfdFlags
+        }
+    }
+
+    pub fn pidfd_open(_pid: Pid, _flags: PidfdFlags) -> Result<OwnedFd> {
+        Err(Errno::NOSYS)
+    }
+
+    pub fn pidfd_send_signal<Fd: AsFd>(_fd: Fd, _sig: Signal) -> Result<()> {
+        Err(Errno::NOSYS)
+    }
+}
+
 /// A running holder, as `msb/holder` records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Holder {
@@ -281,7 +312,7 @@ pub fn attach(h: &Holder) -> Result<Option<Joined>, String> {
     let Some(pid) = rustix::process::Pid::from_raw(h.pid1) else {
         return Ok(None);
     };
-    let fd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+    let fd = match pidfd_open(pid, PidfdFlags::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::SRCH) => return Ok(None),
         Err(e) => return Err(format!("pid {}: {e}", h.pid1)),
@@ -551,11 +582,7 @@ fn found(outer: u32, nest: Nest, boot: u128) -> Option<Holder> {
 /// PIDNS after the read, so it is the start of the process the pidfd holds (msb network review 3, finding 2).
 fn stamp(pid1: i32, pidns: u64) -> Option<u64> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let fd = rustix::process::pidfd_open(
-        rustix::process::Pid::from_raw(pid1)?,
-        rustix::process::PidfdFlags::empty(),
-    )
-    .ok()?;
+    let fd = pidfd_open(rustix::process::Pid::from_raw(pid1)?, PidfdFlags::empty()).ok()?;
     let start = started(&fs::read(format!("/proc/{pid1}/stat")).ok()?)?;
     let mut fds = [PollFd::new(&fd, PollFlags::IN)];
     let now = Timespec {
@@ -635,7 +662,7 @@ pub fn occupants(h: &Holder) -> Result<Vec<i32>, String> {
     let Some(pid) = rustix::process::Pid::from_raw(h.pid1) else {
         return Ok(vec![]);
     };
-    let fd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+    let fd = match pidfd_open(pid, PidfdFlags::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::SRCH) => return Ok(vec![]),
         Err(e) => return Err(format!("pid {}: {e}", h.pid1)),
@@ -715,7 +742,7 @@ fn owner(pid: i32, uid: u32) -> Owner {
 /// caller's own, which neither `hidepid` nor another user's process hides) names it in more than one. None when that
 /// can't be read, or it exited meanwhile.
 fn nested(p: rustix::process::Pid) -> Option<bool> {
-    let fd = rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok()?;
+    let fd = pidfd_open(p, PidfdFlags::empty()).ok()?;
     let info = fs::read(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
     let depth = field(&info, "NSpid:")?.split_whitespace().count();
     (depth > 0 && !exited_fd(&fd).ok()?).then_some(depth > 1)
@@ -871,7 +898,7 @@ fn kill_pid1(pid1: i32, h: Option<&Holder>) -> Result<(), String> {
     let Some(pid) = rustix::process::Pid::from_raw(pid1) else {
         return Ok(());
     };
-    let fd = match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+    let fd = match pidfd_open(pid, PidfdFlags::empty()) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::SRCH) => return Ok(()),
         Err(e) => return Err(format!("the holder (pid {pid1}): {e}")),
@@ -882,7 +909,7 @@ fn kill_pid1(pid1: i32, h: Option<&Holder>) -> Result<(), String> {
             return Ok(());
         }
     }
-    match rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL) {
+    match pidfd_send_signal(&fd, rustix::process::Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => {}
         Err(e) => return Err(format!("the holder (pid {pid1}): SIGKILL: {e}")),
     }
@@ -986,6 +1013,7 @@ impl Helpers {
 ///
 /// Not confirmed gone, the record kept, the message saying what to do: a record that can't be read or is not a
 /// holder's, the holder still running after SIGKILL, or whether its pid is the holder can't be told.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // Linux's helpers' holder (macOS: supervise.rs)
 pub fn end_recorded(record: &Path) -> Result<(), String> {
     match read_record(record)? {
         Record::None => Ok(()),
@@ -1037,6 +1065,7 @@ pub fn read_record(path: &Path) -> Result<Record, String> {
 /// # Errors
 ///
 /// It can't be removed.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // Linux's helpers' holder (macOS: supervise.rs)
 pub fn remove_empty(path: &Path) -> Result<(), String> {
     if path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
         fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1054,9 +1083,12 @@ fn end(h: &Holder, record: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    //! The tests that read `/proc`, open pidfds or start a holder are Linux's (`#[cfg(target_os = "linux")]`), as
+    //! holders are: elsewhere only the record's and the command line's pure parts are tested.
     use super::*;
 
     /// PID's identity now, as a record of this pot's says it.
+    #[cfg(target_os = "linux")]
     fn now(pid: i32) -> Since {
         Since::Boot {
             boot: boot_id().unwrap(),
@@ -1066,9 +1098,9 @@ mod tests {
 
     /// [`there`] for H, through a pidfd of its PID 1 opened now.
     fn there_now(h: &Holder) -> Result<bool, String> {
-        let fd = rustix::process::pidfd_open(
+        let fd = pidfd_open(
             rustix::process::Pid::from_raw(h.pid1).unwrap(),
-            rustix::process::PidfdFlags::empty(),
+            PidfdFlags::empty(),
         )
         .unwrap();
         there(h, &fd, "/proc")
@@ -1090,6 +1122,7 @@ mod tests {
     /// before anything of it is read, so its unreadable status never keeps the holder; the caller's own (a directory
     /// of its uid, or a non-dumpable one a signal 0 reaches) is read as before, and its unreadable status is still an
     /// inspection failure. An owner that can't be told is one too.
+    #[cfg(target_os = "linux")]
     #[test]
     fn another_users_process_is_never_read() {
         let h = Holder {
@@ -1336,6 +1369,7 @@ mod tests {
 
     /// kill ends the process through its pidfd and returns once it has exited; a pid gone, or now in another
     /// namespace, is done (a process of this test's own: a sleep, in this test's namespace).
+    #[cfg(target_os = "linux")]
     #[test]
     fn kill_waits_for_the_exit() {
         let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {
@@ -1367,6 +1401,7 @@ mod tests {
     /// msb network review 3, finding 2: a record whose pid and namespace inode match a live process of the caller's,
     /// but whose boot id or start time do not, is a holder that is gone: confirmed without a signal, never joined, its
     /// record removed. A v0.12.0 record of it, with no VM's name to tell it by, is neither (review 4, finding 1).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_stale_record_is_never_signalled() {
         let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {
@@ -1463,6 +1498,7 @@ mod tests {
     /// that is not a holder's: kept, saying what to do. A holder confirmed gone is never signalled and its record goes:
     /// its pid exited, runs in another PID namespace (one of the caller's that took the pid again), or is another
     /// user's (whose namespace can't be read, so it can't be the caller's holder).
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_helpers_teardown() {
         let d = scratch("teardown");
@@ -1668,6 +1704,7 @@ mod tests {
     /// The record: seven fields, the boot id and PID 1's start time last (msb network review 3, finding 2); a record
     /// of v0.12.0's, five, still reads, told by the run's VM name once given it (review 4, finding 1), and is written
     /// back as it was.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_record_reads_back_strictly() {
         let h = Holder {
@@ -1722,6 +1759,7 @@ mod tests {
     }
 
     /// A process's start time, past a name with spaces and parentheses.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_start_time_is_field_22() {
         let stat = b"4242 (a) b (c) S 1 4242 4242 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0 987654 1000 10 1\n";
@@ -1756,6 +1794,7 @@ mod tests {
     /// msb network review 4, finding 5: with a pidfd in hand, a `/proc` entry that is not there is an exit only once the
     /// pidfd reports it: a live process a `/proc` hides is not gone (here a `/proc` of the test's own, with nothing in
     /// it). Exited (not yet reaped), it is.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_hidden_process_is_not_gone() {
         let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {
@@ -1764,11 +1803,7 @@ mod tests {
         };
         let d = scratch("hidden");
         let pid = i32::try_from(child.id()).unwrap();
-        let fd = rustix::process::pidfd_open(
-            rustix::process::Pid::from_raw(pid).unwrap(),
-            rustix::process::PidfdFlags::empty(),
-        )
-        .unwrap();
+        let fd = pidfd_open(rustix::process::Pid::from_raw(pid).unwrap(), PidfdFlags::empty()).unwrap();
         let proc = d.to_string_lossy().into_owned();
         let user = ino(&format!("/proc/{pid}/ns/user")).unwrap();
         let mut h = Holder {
@@ -1793,7 +1828,7 @@ mod tests {
             &fd,
             &proc,
         );
-        rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL).unwrap();
+        pidfd_send_signal(&fd, rustix::process::Signal::KILL).unwrap();
         let t = Instant::now();
         while !exited_fd(&fd).unwrap() {
             assert!(t.elapsed() < Duration::from_secs(5));
@@ -1814,6 +1849,7 @@ mod tests {
 
     /// A pid that is not the recorded holder is not joined, and has no machine (this test's own process: another PID
     /// namespace's inode).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_holder_that_is_gone_is_not_joined() {
         let me = i32::try_from(std::process::id()).unwrap();
@@ -1875,6 +1911,7 @@ mod tests {
 
     /// msb network review 4, finding 1: a live process of the caller's at a v0.12.0 record's pid, in its namespace, but
     /// not the run's holder, is never signalled, whatever the record's time says; nor is it taken as gone.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_legacy_record_never_signals_a_process_that_only_shares_its_pid() {
         let Ok(mut child) = Command::new("sleep").arg("60").spawn() else {

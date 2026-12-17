@@ -42,7 +42,11 @@ expect() { local d=$1; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 refuse() { local d=$1; shift; if "$@"; then fail "$d"; else pass "$d"; fi; }
 quiet() { "$@" >/dev/null 2>&1; }
 # ran <description> <command...>: the command must succeed; its output (both streams) in $out
-ran() { local d=$1; shift; if out=$("$@" 2>&1); then pass "$d"; else echo "$out" >&2; fail "$d"; fi; }
+# (with stdout_of, its stdout alone; its stderr, shown on a failure, in $work/stderr)
+ran() {
+  local d=$1; shift; rm -f "$work/stderr"
+  if out=$("$@" 2>&1); then pass "$d"; else echo "$out" >&2; [ ! -s "$work/stderr" ] || cat "$work/stderr" >&2; fail "$d"; fi
+}
 # refused <description> <command...>: the command must fail; its output (both streams) in $out
 refused() { local d=$1; shift; if out=$("$@" 2>&1); then echo "$out" >&2; fail "$d"; else pass "$d"; fi; }
 # has TEXT: $out holds TEXT as a whole line; holds TEXT: anywhere
@@ -78,7 +82,8 @@ valid_lines() {
   [ "$n" -gt 0 ] || { echo "valid_lines: no lines in $*" >&2; return 1; }
   valid "$s" "$d"/*.json
 }
-# stdout_of CMD...: CMD's stdout alone (its stderr in $work/stderr), for ran: a JSON document to parse
+# stdout_of CMD...: CMD's stdout alone (its stderr in $work/stderr), for ran: a JSON document to parse, or a value to
+# compare that a warning on stderr (nix's) must not change
 stdout_of() { "$@" 2>"$work/stderr"; }
 # exit_of CMD...: CMD's exit status, printed (its output in $work/exit.out)
 exit_of() { local rc=0; "$@" >"$work/exit.out" 2>&1 || rc=$?; echo "$rc"; }
@@ -293,7 +298,7 @@ sec_kits() {
   expect "has the kit's recipe, its words quoted" holds 'exec "{{tools}}/bin/kk-tool" '"'"'--all'"'"' "$@"'
   expect "and the producer's own" holds 'exec "{{tools}}/bin/hello" '"'"'-g'"'"' '"'"'hi'"'"' "$@"'
   expect "with its description" has "# The producer's own"
-  ran "kits: passthru.kitsJust is the same text, without a build" nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs;
+  ran "kits: passthru.kitsJust is the same text, without a build" stdout_of nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs;
     scions.kk = { file = \"scions/kk/kit.nix\"; kit = { commands.kk-tool.program = \"/bin/true\"; recipes.kk = \"kk-tool --all\"; }; };
     recipes.mine = { run = \"hello -g hi\"; description = \"The producer's own\"; }; }).passthru.kitsJust"
   expect "byte for byte" test "$out" = "$(cat "$b/kits.just")"
@@ -324,15 +329,19 @@ sec_kits() {
   refused "kits: claude-code's provider and region" nix eval --impure --json --expr "$ex (p.kits.claude-code { inherit pkgs; provider = \"bedrock\"; region = \"us-east-1\"; }).version"
   expect "names api" holds 'pot.kits.claude-code: provider and region are gone (v2.17.0): api = pot.apis.bedrock { region = "…"; } (or pot.apis.anthropic)'
   # pot.apis.gateway takes an https url on 443 (the kit reaches its host there)
-  ran "kits: pot.apis.gateway" nix eval --impure --raw --expr "$ex (p.kits.claude-code { inherit pkgs; api = p.apis.gateway { url = \"https://llm.example.test/\"; }; }).env.set.ANTHROPIC_BASE_URL"
+  ran "kits: pot.apis.gateway" stdout_of nix eval --impure --raw --expr "$ex (p.kits.claude-code { inherit pkgs; api = p.apis.gateway { url = \"https://llm.example.test/\"; }; }).env.set.ANTHROPIC_BASE_URL"
   expect "sets the base URL under /anthropic" test "$out" = "https://llm.example.test/anthropic"
   refused "kits: a gateway url that is not https" nix eval --impure --json --expr "$ex (p.apis.gateway { url = \"http://llm.example.test\"; }).url"
   expect "names the form" holds 'pot.apis.gateway: url = "http://llm.example.test": give https://HOST[/PATH] (pot reaches HOST on port 443)'
   refused "kits: a gateway url on another port" nix eval --impure --json --expr "$ex (p.apis.gateway { url = \"https://llm.example.test:8443\"; }).url"
   expect "is refused the same way" holds 'pot.apis.gateway: url = "https://llm.example.test:8443": give https://HOST[/PATH] (pot reaches HOST on port 443)'
   # pot phase 2: a root offers the container backend (container = { engine; program; image; }), and may make it the
-  # default (defaultBackend); what it names is checked as the root evaluates
-  local mr="$ex (p.lib.mkRoot { inherit pkgs;"
+  # default (defaultBackend); what it names is checked as the root evaluates. The container backend is Linux's (on
+  # Darwin mkRoot refuses it, below): on Darwin these roots are the same machine's Linux twin's, evaluated, not built
+  local lsys=$sys
+  [ "$(uname)" != Darwin ] || lsys="${sys%-darwin}-linux"
+  local lx="let p = builtins.getFlake \"path:$pot\"; pkgs = p.inputs.nixpkgs.legacyPackages.$lsys; in"
+  local mr="$lx (p.lib.mkRoot { inherit pkgs;"
   ran "kits: a root that offers the container backend" stdout_of nix eval --impure --json --expr "$mr container = { engine = \"podman\"; program = \"/x/podman\"; }; }).passthru.root"
   expect "names it, its kind and its engine" test "$(jq -c '.backends.container | {kind, engine}' <<<"$out")" = '{"kind":"container","engine":"podman"}'
   expect "beside bubblewrap, still the default" test "$(jq -r '[(.backends | keys | join(" ")), .defaultBackend] | join(";")' <<<"$out")" = "bubblewrap container;bubblewrap"
@@ -341,9 +350,9 @@ sec_kits() {
   # QA B2: the root always pins the engine, which pot never looks up on PATH (a program a run could plant there):
   # podman's default is the root's nixpkgs podman; docker's must be named; a program is absolute or a package
   ran "kits: podman with no program" stdout_of nix eval --impure --raw --expr "$mr container.engine = \"podman\"; }).passthru.root.backends.container.enginePath"
-  expect "is the root's nixpkgs podman" test "$out" = "$(nix eval --impure --raw --expr "$ex pkgs.podman.outPath" 2>/dev/null)/bin/podman"
+  expect "is the root's nixpkgs podman" test "$out" = "$(nix eval --impure --raw --expr "$lx pkgs.podman.outPath" 2>/dev/null)/bin/podman"
   ran "kits: a package as the program" stdout_of nix eval --impure --raw --expr "$mr container = { engine = \"docker\"; program = pkgs.docker-client; }; }).passthru.root.backends.container.enginePath"
-  expect "is its bin/ENGINE" test "$out" = "$(nix eval --impure --raw --expr "$ex pkgs.docker-client.outPath" 2>/dev/null)/bin/docker"
+  expect "is its bin/ENGINE" test "$out" = "$(nix eval --impure --raw --expr "$lx pkgs.docker-client.outPath" 2>/dev/null)/bin/docker"
   refused "kits: docker with no program" nix eval --impure --raw --expr "$mr container.engine = \"docker\"; }).drvPath"
   expect "names what to give" holds 'pot.lib.mkRoot: container.program: give docker'"'"'s program (pkgs.docker-client, or an absolute path such as "/run/current-system/sw/bin/docker"): pot never runs an engine it finds on PATH'
   refused "kits: a program that is not an absolute path" nix eval --impure --raw --expr "$mr container = { engine = \"podman\"; program = \"podman\"; }; }).drvPath"
@@ -502,13 +511,13 @@ STUB
   ran "pot: and a root with no agent kit" nix build -o "$work/sbr0" "path:$r#packages.$sys.pot0"
   ran "pot: and one whose nix binding lacks trustDaemon" nix build -o "$work/sbrnt" "path:$r#packages.$sys.potnt"
   ran "pot: on aarch64-darwin, the root evaluates" nix eval --raw "path:$r#packages.aarch64-darwin.pot.drvPath"
-  ran "and it is darwin's" nix eval --json "path:$r#packages.aarch64-darwin.pot.passthru.root.darwin"
+  ran "and it is darwin's" stdout_of nix eval --json "path:$r#packages.aarch64-darwin.pot.passthru.root.darwin"
   expect "(its backend is Seatbelt)" has "true"
-  ran "pot: the default root" nix eval --raw "path:$pot#packages.$sys.default.drvPath"
-  expect "is packages.pot too" test "$out" = "$(nix eval --raw "path:$pot#packages.$sys.pot.drvPath")"
-  ran "pot: apps.default" nix eval --raw "path:$pot#apps.$sys.default.program"
+  ran "pot: the default root" stdout_of nix eval --raw "path:$pot#packages.$sys.default.drvPath"
+  expect "is packages.pot too" test "$out" = "$(nix eval --raw "path:$pot#packages.$sys.pot.drvPath" 2>/dev/null)"
+  ran "pot: apps.default" stdout_of nix eval --raw "path:$pot#apps.$sys.default.program"
   expect "runs pot" holds "/bin/pot"
-  ran "pot: apps.pot" nix eval --raw "path:$pot#apps.$sys.pot.program"
+  ran "pot: apps.pot" stdout_of nix eval --raw "path:$pot#apps.$sys.pot.program"
   expect "is the same" holds "/bin/pot"
 
   # macOS: the Seatbelt backend's runs (pot_seatbelt); the rest of this section is bubblewrap's
@@ -2653,6 +2662,10 @@ EOF
   done
 
   # the root: an agent kit with reach (network, a variable); bubblewrap from the test's nixpkgs
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip nest: runs (bubblewrap's, which is Linux's; the pot section's Seatbelt runs cover wrapped commands on macOS)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip nest: runs (bubblewrap can't create an unprivileged user namespace here)"
@@ -3341,8 +3354,12 @@ done
 STUB
   (cd "$r" && quiet nix flake lock)
   ran "pi: a root with the pi kit builds" nix build -o "$work/pir" "path:$r#packages.$sys.pot"
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip pi: runs (bubblewrap's, which is Linux's)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
-  if [ "$(uname)" = Darwin ] || ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
+  if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip pi: runs (bubblewrap's, which need an unprivileged user namespace)"
     return 0
   fi
@@ -3537,6 +3554,10 @@ PROBE
 # in the work directory, never the person's own.
 sec_rollback() {
   local from=${POT_ROLLBACK_FROM:-github:danielnaab/graft/v2.21.0}
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip rollback (its runs are bubblewrap's, which is Linux's)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip rollback (bubblewrap can't create an unprivileged user namespace here)"
@@ -3643,13 +3664,33 @@ EOF
 # (top and scion) and leaves a file uncommitted, the exit line, the fetch, the files pot wrote validating, a dispatch
 # whose pot is killed recovered by pot runs, pot work under it refused, pot doctor's row, and no VM left; with the
 # network (vmnet) and a repo kit asking for example.com and nix, a run through pot's proxy and the nix relay.
+# On Apple-silicon macOS (aarch64-darwin, sysctl kern.hv_support 1) the same, with a short stateDir (msb's socket
+# paths go through its short links, 51 bytes at most), no nix relay (the nix binding is refused there), and the repo
+# kit's own package refused (refuse-only: only the root's standard set runs, as its Linux builds).
+# It runs in the EXIT trap, where errexit still applies: no command in it may fail it part-way (review round 3, M2),
+# so each one that can fail (a name file gone, a candidate exited, no txt entry) moves on to the next.
 msb_reap() {
-  local f n
-  for f in "$work"/mstate/runs/*/msb/name; do
+  local f n p txt
+  for f in "${msb_state:-$work/mstate}"/runs/*/msb/name; do
     [ -f "$f" ] || continue
-    n=$(cat "$f")
+    n=$(cat "$f" 2>/dev/null) || continue
     case "$n" in
-      pot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*) pkill -KILL -f -- "POT_MSB_VM $n " 2>/dev/null || true ;;
+      pot-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*)
+        # Linux: each run's holder names its VM; macOS: its msb machine does (machine … --name NAME)
+        # (macOS: by pid, each candidate only while its executable is the root's pinned msb, msb_bin, its real path;
+        # none before the root is built)
+        if [ "$sys" = aarch64-darwin ]; then
+          [ -n "${msb_bin:-}" ] || continue
+          for p in $(pgrep -U "$(id -u)" -f -- "machine .*--name $n( |\$)" 2>/dev/null); do
+            # any of its txt entries, not the first; exited, or none: not one (lsof's whole output is read first, so
+            # no grep can cut lsof off with SIGPIPE, which pipefail would take for a failure)
+            txt=$(/usr/sbin/lsof -a -p "$p" -d txt -Fn 2>/dev/null) || continue
+            grep -qxF "n$msb_bin" <<<"$txt" || continue
+            kill -KILL "$p" 2>/dev/null || true
+          done
+        else
+          pkill -KILL -f -- "POT_MSB_VM $n " 2>/dev/null || true
+        fi ;;
     esac
   done
 }
@@ -3659,17 +3700,29 @@ sec_msb() {
     echo "skip msb: POT_TEST_MSB=1 runs it (it boots microVMs under KVM)"
     return 0
   fi
-  if [ "$sys" != x86_64-linux ]; then
-    echo "skip msb: the msb backend is x86_64 Linux's in this release (this is $sys)"
-    return 0
-  fi
-  if ! { : 3<>/dev/kvm; } 2>/dev/null; then
-    echo "skip msb: /dev/kvm can't be opened read-write here (the msb backend needs KVM: the kvm group)"
-    return 0
-  fi
+  local mac=""
+  case "$sys" in
+    x86_64-linux)
+      if ! { : 3<>/dev/kvm; } 2>/dev/null; then
+        echo "skip msb: /dev/kvm can't be opened read-write here (the msb backend needs KVM: the kvm group)"
+        return 0
+      fi ;;
+    aarch64-darwin)
+      if [ "$(sysctl -n kern.hv_support 2>/dev/null)" != 1 ]; then
+        echo "skip msb: this Mac has no Hypervisor.framework support (sysctl kern.hv_support is not 1)"
+        return 0
+      fi
+      mac=1 ;;
+    *)
+      echo "skip msb: the msb backend is x86_64 Linux's and Apple-silicon macOS's in this release (this is $sys)"
+      return 0 ;;
+  esac
+  # the runs' state: on macOS a short folder of its own (msb's sockets, through STATEDIR/m, must fit 104 bytes)
+  msb_state=$work/mstate msb_bin=""
+  [ -z "$mac" ] || msb_state=$(mktemp -d /tmp/pmsb.XXXXXX)
   # a failed case exits through fail: every VM of this section's runs is reaped then, before the work folder goes
   # (each run's holder names its VM on its command line: --setenv POT_MSB_VM NAME, NAME from msb/name)
-  trap 'msb_reap; [ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
+  trap 'msb_reap || true; [ -n "${KEEP:-}" ] || rm -rf "$work"; case "$msb_state" in /tmp/pmsb.*) [ -n "${KEEP:-}" ] || rm -rf "$msb_state" ;; esac' EXIT
   prov smb && release smb v1.0.0
   local c=$work/mc && mkdir -p "$c" && git_ -C "$c" init -q && cd "$c"
   echo "# vm" > README.md
@@ -3681,7 +3734,7 @@ sec_msb() {
   inputs.pot.url = "path:$pot";
   inputs.nixpkgs.follows = "pot/nixpkgs";
   outputs = { pot, nixpkgs, ... }: let pkgs = nixpkgs.legacyPackages.$sys;
-    common = { inherit pkgs; name = "msb"; grantsFile = "$work/mgrants/grants.json"; stateDir = "$work/mstate";
+    common = { inherit pkgs; name = "msb"; grantsFile = "$work/mgrants/grants.json"; stateDir = "$msb_state";
       msb = { cpus = 1; memory = "1G"; disk = "2G"; }; }; in {
     packages.$sys = {
       # vm offline; vmnet with the kits' network and the root's nix binding (a grove-like repo's)
@@ -3695,19 +3748,32 @@ sec_msb() {
 EOF
   (cd "$r" && quiet nix flake lock)
   ran "msb: a root offering the msb backend builds" nix build -o "$work/mr" "path:$r#packages.$sys.pot"
+  if [ -n "$mac" ]; then
+    # the pinned msb's real path, which msb_reap's kills check each machine's executable against
+    local mm mb
+    mm=$(grep -o '/nix/store/[^ ]*-pot-root-[^ ]*\.json' "$(readlink -f "$work/mr/bin/pot")" | head -1)
+    mb=$(jq -r .backends.msb.program "$mm")
+    msb_bin=$(realpath "$(jq -r .msb "$(grep -o -- '--config [^ ]*' "$mb" | cut -d' ' -f2)")")
+    expect "msb: its msb is a file" test -f "$msb_bin"
+  fi
   refused "msb: a root whose msb context is not a clone does not" nix build --no-link "path:$r#packages.$sys.inplace"
   expect "it says why" holds 'contexts: vmw: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")'
   # shellcheck disable=SC2317 # run through ran, expect and refuse
   ml() { env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE "$work/mr/bin/pot" "$@" </dev/null; }
   # shellcheck disable=SC2317
   m_() { POT_QUIET=1 ml "$@"; }
-  local st=$work/mstate/runs
+  local st=$msb_state/runs
 
   # exit 1 is allowed: the caller's own ~/.config/pot/launcher names another pot (its row is marked, not msb's)
   # shellcheck disable=SC2317
   doctor_() { m_ doctor; [ $? -le 1 ]; }
   ran "msb: pot doctor" doctor_
-  expect "lists the msb backend, working" holds "msb: KVM and msb work; proves"
+  if [ -n "$mac" ]; then
+    expect "lists the msb backend, working" holds "msb: Hypervisor.framework and msb work; proves"
+    refuse "never naming KVM on macOS" holds "msb: KVM"
+  else
+    expect "lists the msb backend, working" holds "msb: KVM and msb work; proves"
+  fi
   refuse "its msb row is not marked" holds "! msb:"
   refused "msb: pot work under it" m_ --backend msb true
   expect "is refused: clones only" holds "pot (work): the msb backend runs dispatch clones only: pot dispatch CMD, or pot --clone CMD"
@@ -3717,7 +3783,12 @@ EOF
   # a run in the VM: its own kernel, the clone at the original path, a scion commit and a top commit, a dirty file;
   # the source's origin names a token: the host clone keeps the URL without it, and the VM gets no URL at all
   git_ remote add origin "https://user:s3cr3t-token@example.invalid/mc.git"
-  local hostboot && hostboot=$(cat /proc/sys/kernel/random/boot_id)
+  local hostboot
+  if [ -n "$mac" ]; then
+    hostboot=$(sysctl -n kern.bootsessionuuid | tr 'A-F' 'a-f')
+  else
+    hostboot=$(cat /proc/sys/kernel/random/boot_id)
+  fi
   # shellcheck disable=SC2016 # the run's shell expands them
   ran "msb: a run in a VM" ml vm sh -c 'echo "kernel=$(uname -r)"; echo "boot=$(cat /proc/sys/kernel/random/boot_id)"; pwd
     t=s3cr3t; echo "origin=$(git config --get remote.origin.url || echo none)"; grep -rlF "$t-token" . | sed "s/^/token in /"
@@ -3726,7 +3797,8 @@ EOF
     echo dirty >> README.md; git log -1 --format=%s'
   expect "in the guest's kernel" has "kernel=6.12.118"
   refuse "with a boot of its own" has "boot=$hostboot"
-  expect "at the original path" has "$c"
+  # (macOS: the workspace's real path, mktemp's /var/folders being /private/var/folders)
+  if [ -n "$mac" ]; then expect "at the original path" has "$(cd "$c" && pwd -P)"; else expect "at the original path" has "$c"; fi
   expect "the VM's clone names no origin URL" has "origin=none"
   refuse "no file in the VM holds the token" holds "token in "
   expect "the commit is made in the VM" has "vm: made"
@@ -3761,7 +3833,9 @@ EOF
   # a detached dispatch whose pot is killed with its process group (SIGKILL), once its command has committed: the
   # next pot runs recovers it (the VM's commits collected and staged)
   ran "msb: a detached run to kill" m_ vm --detach sh -c 'git -c user.name=t -c user.email=t@e commit -q --allow-empty -m crash && echo committed && sleep 300'
-  local kid=$out pgid i
+  # the run's id, its last line (macOS adds a start note before it)
+  local kid pgid i
+  kid=$(tail -n1 <<<"$out")
   for i in $(seq 1 120); do grep -qx committed "$st/$kid/output.log" 2>/dev/null && break; sleep 0.5; done
   expect "it committed" grep -qx committed "$st/$kid/output.log"
   pgid=$(jq -r 'select(.ev == "start") | .pid' "$st/$kid/log.jsonl")
@@ -3775,7 +3849,8 @@ EOF
   # the same, with only the outer pot killed: its backend's run goes on holding the run, so a pot runs that comes
   # first leaves its after pending (recovering), and a later one, once the backend's run ended, recovers the commit
   ran "msb: a detached run whose pot alone is killed" m_ vm --detach sh -c 'git -c user.name=t -c user.email=t@e commit -q --allow-empty -m alone && echo committed && sleep 25'
-  local aid=$out apid
+  local aid apid
+  aid=$(tail -n1 <<<"$out")
   for i in $(seq 1 120); do grep -qx committed "$st/$aid/output.log" 2>/dev/null && break; sleep 0.5; done
   expect "it committed" grep -qx committed "$st/$aid/output.log"
   apid=$(jq -r 'select(.ev == "start") | .pid' "$st/$aid/log.jsonl")
@@ -3796,14 +3871,17 @@ EOF
   # run under vmnet: the allowed host reached through pot's proxy, nix evaluating through the host's daemon, a host not
   # asked for refused, named on the exit line and in the run's record; its discard removes msb/
   local n=$work/mn && mkdir -p "$n" && git_ -C "$n" init -q && cd "$n"
+  # macOS: no nix relay, and the kit's own curl has no Linux build there: the network alone, the standard set's curl
+  local mkit='requests.capabilities = [ { name = "nix"; } ];
+        tools = [ pkgs.curl ];'
+  [ -z "$mac" ] || mkit=""
   cat > flake.nix <<EOF
 {
   inputs.pot.url = "path:$pot";
   outputs = { pot, ... }: {
     packages.$sys.pot-kits = let pkgs = pot.inputs.nixpkgs.legacyPackages.$sys; in pot.lib.pot.kitsFor {
       inherit pkgs;
-      self = { kit = { requests.network = [ "example.com" ]; requests.capabilities = [ { name = "nix"; } ];
-        tools = [ pkgs.curl ]; }; file = "flake.nix (fixture)"; };
+      self = { kit = { requests.network = [ "example.com" ]; $mkit }; file = "flake.nix (fixture)"; };
       files = [ "scions" ];
     };
   };
@@ -3814,17 +3892,42 @@ EOF
   by_hand smb && commit init && quiet nix flake lock && commit lock
   git_ remote add origin ssh://git@fake.example/mn.git
   # shellcheck disable=SC2317 # run through ran
-  mtty_() { local a=$1; shift; (sleep 2; printf '%s' "$a") | script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE $*" /dev/null; }
+  mtty_() {
+    local a=$1; shift
+    if [ -n "$mac" ]; then
+      (sleep 2; printf '%s' "$a"; sleep 2) | script -q /dev/null env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE "$@" | tr -d '\r'
+    else
+      (sleep 2; printf '%s' "$a") | script -qec "env -u CLAUDECODE -u CODEX_SANDBOX -u POT -u TMUX -u TMUX_PANE $*" /dev/null
+    fi
+  }
   ran "msb: grant the repo kit's network and nix" mtty_ $'y\ny\n' "$work/mr/bin/pot" grant mn
-  expect "it records the kit's network and nix" jq -e '.grants["repo:fake.example/mn"].requests | index("capability nix") and index("network example.com:443")' "$work/mgrants/grants.json"
+  if [ -n "$mac" ]; then
+    expect "it records the kit's network" jq -e '.grants["repo:fake.example/mn"].requests | index("network example.com:443")' "$work/mgrants/grants.json"
+  else
+    expect "it records the kit's network and nix" jq -e '.grants["repo:fake.example/mn"].requests | index("capability nix") and index("network example.com:443")' "$work/mgrants/grants.json"
+  fi
+  # macOS, refuse-only: a repo kit's bundle (pot-kits) is a darwin build with no Linux one, so a run under it is
+  # refused, naming it; the network is then the run's own --net, in the vm repository, through the standard set's curl
+  local netflag=()
+  if [ -n "$mac" ]; then
+    refused "msb: a run under a repo kit (macOS: its bundle is a darwin build)" ml vmnet true
+    expect "is refused, naming the kit's package built for macOS" holds "the msb backend does not carry out yet: a package built for macOS ("
+    expect "and its kit" holds "-pot-kits, from kit repo:fake.example/mn)"
+    cd "$c"
+    netflag=(--net example.com)
+  fi
   # shellcheck disable=SC2016 # the run's shell expands them
-  ran "msb: a run with the network and nix (vmnet)" ml vmnet sh -c 'curl -sS -o /dev/null --max-time 20 -w "allowed=%{http_code}\n" https://example.com/
-    echo "eval=$(nix eval --expr 1+1)"
+  ran "msb: a run with the network and nix (vmnet)" ml vmnet "${netflag[@]}" sh -c 'curl -sS -o /dev/null --max-time 20 -w "allowed=%{http_code}\n" https://example.com/
+    if command -v nix >/dev/null; then echo "eval=$(nix eval --expr 1+1)"; fi
     curl -sS -o /dev/null --max-time 20 -w "denied=%{http_connect}\n" https://example.org/ 2>/dev/null
     git -c user.name=t -c user.email=t@e -c commit.gpgsign=false commit -q --allow-empty -m vm-net; echo "proxy=$HTTPS_PROXY"'
   expect "reaches the allowed host through pot's proxy" has "allowed=200"
   expect "its proxy is the guest's relay" has "proxy=http://127.0.0.1:3128"
-  expect "nix evaluates through the host's daemon" has "eval=2"
+  if [ -n "$mac" ]; then
+    echo "skip nix eval through the relay: the msb backend on macOS has no nix relay (the nix binding is refused)"
+  else
+    expect "nix evaluates through the host's daemon" has "eval=2"
+  fi
   expect "a host not asked for is refused" has "denied=403"
   expect "the exit line names the denial" holds "pot (vmnet): the run tried example.org:443 (not in this run)."
   local nid && nid=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
@@ -3836,16 +3939,17 @@ EOF
   expect "removes its msb folder, the helpers' sockets with it" test ! -e "$st/$nid/msb"
   cd "$c"
 
-  expect "msb: every policy.json validates" policies_valid "$work/mstate"
-  expect "msb: every launch.json validates" launches_valid "$work/mstate"
-  expect "msb: runs/2, every log line and record validates" runs_valid "$work/mstate" m_
+  expect "msb: every policy.json validates" policies_valid "$msb_state"
+  expect "msb: every launch.json validates" launches_valid "$msb_state"
+  expect "msb: runs/2, every log line and record validates" runs_valid "$msb_state" m_
   # no VM of these runs is left: no process names either run's sandbox (pot-RID-…)
   local n left=""
   for n in "$rid" "$kid" "$sid" "$aid" "$nid"; do
-    left+=$(pgrep -af -- "pot-$n-" || true)
+    if [ -n "$mac" ]; then left+=$(pgrep -lf -- "pot-$n-" || true); else left+=$(pgrep -af -- "pot-$n-" || true); fi
   done
   expect "msb: no VM of these runs is left" test -z "$left"
   trap '[ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
+  case "$msb_state" in /tmp/pmsb.*) [ -n "${KEEP:-}" ] || rm -rf "$msb_state" ;; esac
   cd "$work"
 }
 

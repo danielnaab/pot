@@ -1,5 +1,8 @@
 //! `prepare` on a real run folder (it starts no container): it can run again, never writes through a link
 //! planted in the run folder, and names the file it could not write (audit F9).
+//!
+//! Linux only, as the backend is (mkRoot offers it nowhere else): these read `/proc`.
+#![cfg(target_os = "linux")]
 
 use std::fs;
 use std::os::unix::fs::symlink;

@@ -2,6 +2,7 @@
 
 Usage: broker.py --context NAME --denials FILE [--status SOCK --workmux BIN [--pane PANE] [--max-status N]]
                  [--git SOCK --ssh BIN (--binding --remote PATTERN... [--key-file F])... [--max-fetches N]]
+                 [--worker-groups]
 
 status.relay: the run's `workmux` shim sends one JSON line, its argv. Only `set-window-status` and
   `register-agent` are forwarded, to host workmux, aimed at the pane that launched the run (its
@@ -29,7 +30,9 @@ git.fetch: the run's ssh shim (GIT_SSH_COMMAND) sends one JSON line, {argv, prot
   closed, before workmux or ssh starts. Without them there is no limit. At most RESOLVE_MAX `ssh -G` run at once,
   whatever the flags: a request waits for its turn.
 Workers (host ssh, its -G, host workmux; finding 2): each leads a process group of its own and, on Linux, dies with
-  the broker (PR_SET_PDEATHSIG). On every way out of its request (its end, the run's end of the socket gone, an error,
+  the broker (PR_SET_PDEATHSIG). Each leads a session of its own too, unless --worker-groups (opt-in; pot-msb passes it
+  on macOS, where its helpers' supervisor ends the session that holds the broker and everything in it): then each
+  worker's group is in the broker's session. On every way out of its request (its end, the run's end of the socket gone, an error,
   cancellation) its whole group is killed, then it is reaped, before its place is free, so a limit bounds live
   processes. A worker is never reaped before its group is killed (review 2, finding 4): its exit is seen without
   reaping it (a pidfd, or waitid with WNOWAIT), so its group's id, its pid, can't be reused while the group is
@@ -37,7 +40,8 @@ Workers (host ssh, its -G, host workmux; finding 2): each leads a process group 
   closed its output, the broker waits POST_EOF seconds for it to exit, then kills its group. SIGCHLD is set to its
   default first (review 3, finding 5); a worker reaped by another all the same (ECHILD) is never signalled again. On SIGTERM or SIGINT, or
   once pot's backend, its parent, is gone, the broker kills and reaps every worker, then exits. Workers keep the
-  broker's working folder. Sockets are relative paths in the run directory (AF_UNIX allows 108 bytes).
+  broker's working folder. A Python with no os.waitid (macOS's before 3.13) is refused at start, exit 1 with one
+  line. Sockets are relative paths in the run directory (AF_UNIX allows 108 bytes).
 Bounded (msb network review 1, finding 4): each refusal is written to the denials once, at most DENIED_MAX of them,
   then one line saying the rest are not listed; its log (stderr) stops at LOG_MAX bytes with one line, "log full".
   An error at a request (a malformed one), or in the event loop, is one line of that log, never a traceback (review
@@ -70,6 +74,9 @@ while args:
     if k == "--binding":
         BINDINGS.append({"remotes": [], "key": None})
         continue
+    if k == "--worker-groups":
+        A["worker-groups"] = True
+        continue
     if not args:
         usage(f"{k} needs a value")
     v = args.pop(0)
@@ -85,6 +92,7 @@ while args:
         A[k[2:]] = v
 STATUS_ALLOW = ("set-window-status", "register-agent")
 SSH_OPTS_WITH_VALUE = {"-p", "-o", "-l", "-i", "-F", "-J", "-c", "-m", "-b", "-E"}
+WORKER_GROUPS = A.pop("worker-groups", False)  # each worker's group in the broker's session (pot-msb on macOS)
 LIMITS = {"status": (A.get("max-status"), "status updates"), "git": (A.get("max-fetches"), "fetches")}
 PLACES = {}  # kind: asyncio.Semaphore, made in main() (inside the running loop)
 WORKERS = set()  # the live workers (Worker), each the leader of a process group of its own, unreaped
@@ -168,10 +176,12 @@ class Worker:
 
 
 async def spawn(*cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=None):
-    """A worker: CMD as the leader of a process group of its own (it and whatever it starts are killed together),
-    dying with the broker, its stderr discarded. Every worker is ended with stop()."""
+    """A worker: CMD as the leader of a process group of its own (it and whatever it starts are killed together), in a
+    session of its own or, with --worker-groups, the broker's, dying with the broker, its stderr discarded. Every
+    worker is ended with stop()."""
+    group = {"process_group": 0} if WORKER_GROUPS else {"start_new_session": True}
     p = subprocess.Popen(cmd, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL, env=env,
-                         start_new_session=True, preexec_fn=PREEXEC)
+                         preexec_fn=PREEXEC, **group)
     w = Worker(p)
     WORKERS.add(w)
     try:
@@ -389,7 +399,9 @@ async def hangup(w):
     if fd < 0:
         await asyncio.Event().wait()
     poll = select.poll()
-    poll.register(fd, 0)
+    # POLLOUT asked for: Linux reports POLLHUP (both directions shut) whatever is asked, macOS only with the events
+    # asked for, and with POLLIN for a half-close too; with POLLOUT alone it is POLLHUP only once the end is gone
+    poll.register(fd, select.POLLOUT)
     while not any(ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL) for _, ev in poll.poll(0)):
         await asyncio.sleep(0.2)
 
@@ -557,4 +569,8 @@ async def main():
     await asyncio.gather(*(stop(p) for p in list(WORKERS)))  # then asyncio.run cancels the requests: no new worker
 
 
+if not hasattr(os, "waitid"):
+    # a worker's exit is seen without reaping it (Worker): Linux's Python always has waitid, macOS's from 3.13 (a
+    # root's python is newer); without it the broker would wait for its workers forever
+    sys.exit("broker.py: this Python has no os.waitid (on macOS it needs Python 3.13 or later)")
 asyncio.run(main())

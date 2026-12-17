@@ -92,10 +92,17 @@ pub fn routes(p: &Policy) -> Vec<Route> {
 }
 
 /// msb `create`'s routes: `--vsock /pot-msb/vsock/NAME.sock:PORT` each.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn create_args(routes: &[Route]) -> Vec<String> {
+    create_args_in(routes, INNER)
+}
+
+/// msb `create`'s routes, their sockets in DIR (Linux: [`INNER`]; macOS: the run's short link to `RUNDIR/msb/vsock`):
+/// `--vsock DIR/NAME.sock:PORT` each.
+pub fn create_args_in(routes: &[Route], dir: &str) -> Vec<String> {
     routes
         .iter()
-        .flat_map(|r| ["--vsock".to_string(), format!("{INNER}/{}:{}", r.sock, r.port)])
+        .flat_map(|r| ["--vsock".to_string(), format!("{dir}/{}:{}", r.sock, r.port)])
         .collect()
 }
 

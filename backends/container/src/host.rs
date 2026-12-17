@@ -103,7 +103,8 @@ pub fn euid() -> Option<u32> {
     Path::new("/proc/self").metadata().ok().map(|m| m.uid())
 }
 
-#[cfg(test)]
+// Linux's, as the backend is: APFS refuses a name that is not UTF-8
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

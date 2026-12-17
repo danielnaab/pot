@@ -1,8 +1,11 @@
 //! The backend's `--config` (JSON, written by pot's root: mkRoot's `msb`): the pinned msb and what wraps it, the guest
 //! image, the store paths every run sees, the programs of the clone's round trip and the VM's limits. Unknown keys are
-//! refused; `./NAME` is the config file's folder's.
+//! refused; `./NAME` is the config file's folder's. A config is one OS's: Linux's names bubblewrap and KVM, macOS's
+//! (Apple silicon) Seatbelt, the short folder and the guest's own store paths, and each refuses the other's keys, so a
+//! config built for one OS fails closed on the other ([`platform_gaps`]).
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -63,6 +66,71 @@ pub struct Config {
     pub disk: Option<String>,
     pub max_duration: Option<String>,
     pub bundle_max: Option<String>,
+    /// macOS only (aarch64-darwin): the host's and the guest's store paths differ, so `git`, `tar` and `python` are the
+    /// host's, and `sh`, `shell`, `env`, `cacert`, `terminfo`, `tzdir`, `mount`, `socat` and `shim` the guest's
+    /// (aarch64-linux). Each standard package's darwin store path, mapped to its Linux build: a run's `package` item
+    /// is carried out only when it is one of these (lead decision 2).
+    pub guest_packages: Option<BTreeMap<String, String>>,
+    /// git, tar and python in the guest (the seed's check, the collect; the shims' python).
+    pub guest_git: Option<String>,
+    pub guest_tar: Option<String>,
+    pub guest_python: Option<String>,
+    /// The host folder holding exactly the guest's closures, shared read-only as the guest's `/nix/store`.
+    pub guest_store: Option<String>,
+    /// `/usr/bin/sandbox-exec`, which wraps every msb process in place of bubblewrap.
+    pub sandbox_exec: Option<String>,
+    /// The folder of short links for msb's sockets (the root's `stateDir` and `/m`; a leading `~` is the caller's
+    /// HOME): macOS refuses socket paths of 104 bytes or more.
+    pub short_dir: Option<String>,
+    /// msb's ad-hoc signing identifier, which the Seatbelt profile scopes msb's process rules to.
+    pub msb_signing_id: Option<String>,
+}
+
+/// The keys only a Linux config has (bubblewrap, KVM, the nix relay's setpriv, msb's closure for its bubblewrap).
+pub const LINUX_KEYS: &[&str] = &["bwrap", "kvm", "setpriv", "msbClosure"];
+
+/// The keys only a macOS config has.
+pub const MACOS_KEYS: &[&str] = &[
+    "guestPackages",
+    "guestGit",
+    "guestTar",
+    "guestPython",
+    "guestStore",
+    "sandboxExec",
+    "shortDir",
+    "msbSigningId",
+];
+
+/// The other OS's keys a config holds, for a pot-msb built for MACOS (true) or Linux (false): any is a refusal, so a
+/// config built for one OS fails closed on the other.
+#[must_use]
+pub fn platform_gaps(c: &Config, macos: bool) -> Vec<&'static str> {
+    let linux = [
+        c.bwrap.is_some(),
+        c.kvm.is_some(),
+        c.setpriv.is_some(),
+        c.msb_closure.is_some(),
+    ];
+    let mac = [
+        c.guest_packages.is_some(),
+        c.guest_git.is_some(),
+        c.guest_tar.is_some(),
+        c.guest_python.is_some(),
+        c.guest_store.is_some(),
+        c.sandbox_exec.is_some(),
+        c.short_dir.is_some(),
+        c.msb_signing_id.is_some(),
+    ];
+    let (keys, set): (&[&str], &[bool]) = if macos {
+        (LINUX_KEYS, &linux)
+    } else {
+        (MACOS_KEYS, &mac)
+    };
+    keys.iter()
+        .zip(set)
+        .filter(|(_, s)| **s)
+        .map(|(k, _)| *k)
+        .collect()
 }
 
 /// Why msb is never looked up on PATH (QA B2, as the container's engine): a repository's `bin`, or a run, could put
@@ -170,6 +238,77 @@ impl Config {
     pub fn kvm(&self) -> &str {
         self.kvm.as_deref().unwrap_or("/dev/kvm")
     }
+
+    /// sandbox-exec's program (macOS): the config's, an absolute path that is a file.
+    #[cfg(target_os = "macos")]
+    pub fn sandbox_exec(&self) -> Result<&str, String> {
+        program(self.sandbox_exec.as_deref(), "sandboxExec")
+    }
+
+    /// The short folder (macOS), its leading `~` the caller's HOME (as core expands `stateDir`).
+    pub fn short_dir(&self) -> Result<PathBuf, String> {
+        short_dir(self.short_dir.as_deref(), &|n| std::env::var_os(n))
+    }
+
+    /// git and tar as the guest runs them: `guestGit` and `guestTar` on macOS, the host's (the same store paths) on
+    /// Linux.
+    pub fn guest_git(&self) -> Option<&String> {
+        self.guest_git.as_ref().or(self.git.as_ref())
+    }
+
+    pub fn guest_tar(&self) -> Option<&String> {
+        self.guest_tar.as_ref().or(self.tar.as_ref())
+    }
+}
+
+/// The refusal of a config (at PATH) that holds OTHER, the other OS's keys, for a pot-msb built for MACOS or Linux.
+#[must_use]
+pub fn other_os(path: &str, other: &[&str], macos: bool) -> String {
+    let (theirs, ours) = if macos {
+        ("Linux", "macOS")
+    } else {
+        ("macOS", "Linux")
+    };
+    format!(
+        "the backend's --config {path} has {} ({}): this pot-msb is {ours}'s, and a config built for one OS fails \
+         closed on the other",
+        if other.len() == 1 {
+            format!("a {theirs} key")
+        } else {
+            format!("{theirs} keys")
+        },
+        other.join(", ")
+    )
+}
+
+/// SHORT as an absolute path: `~` and `~/…` the caller's HOME (GETENV's), which must be absolute.
+///
+/// # Errors
+///
+/// No short folder named, a HOME that can't expand it, or a path that is not absolute.
+pub fn short_dir(
+    short: Option<&str>,
+    getenv: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    let s =
+        short.ok_or("the backend's --config names no shortDir (the folder of msb's short socket links)")?;
+    let tilde = s == "~" || s.starts_with("~/");
+    let home = getenv("HOME").filter(|h| Path::new(h).is_absolute());
+    let p = match (tilde, home) {
+        (true, Some(_)) => pot_backend::helpers::expand_home(s, getenv),
+        (true, None) => {
+            return Err(format!(
+                "the backend's --config has shortDir {s:?}, and HOME is not an absolute path"
+            ));
+        }
+        (false, _) => PathBuf::from(s),
+    };
+    if !p.is_absolute() {
+        return Err(format!(
+            "the backend's --config has shortDir {s:?}: give an absolute path"
+        ));
+    }
+    Ok(p)
 }
 
 fn what(key: &str) -> &'static str {
@@ -181,10 +320,10 @@ fn what(key: &str) -> &'static str {
 }
 
 fn not_from_path(name: &str) -> &'static str {
-    if name == "bwrap" {
-        BWRAP_NOT_FROM_PATH
-    } else {
-        NOT_FROM_PATH
+    match name {
+        "bwrap" => BWRAP_NOT_FROM_PATH,
+        "sandboxExec" => "(pot-msb never runs a sandbox-exec it finds on PATH)",
+        _ => NOT_FROM_PATH,
     }
 }
 
@@ -226,6 +365,11 @@ pub fn read(path: Option<&Path>) -> Result<Config, String> {
         .map_err(|e| e.to_string())
         .and_then(pot_backend::policy::decode)
         .map_err(|e| format!("the backend's --config {}: {e}", path.display()))?;
+    let macos = cfg!(target_os = "macos");
+    let other = platform_gaps(&cfg, macos);
+    if !other.is_empty() {
+        return Err(other_os(&path.display().to_string(), &other, macos));
+    }
     let dir = std::path::absolute(path)
         .map_err(|e| format!("the backend's --config {}: {e}", path.display()))?
         .parent()
@@ -252,6 +396,8 @@ pub fn read(path: Option<&Path>) -> Result<Config, String> {
         &mut cfg.setpriv,
         &mut cfg.net_closure,
         &mut cfg.shim_closure,
+        &mut cfg.guest_store,
+        &mut cfg.sandbox_exec,
     ]
     .into_iter()
     .flatten()
@@ -327,11 +473,20 @@ mod tests {
         assert!(e.ends_with("unknown field `other`"), "{e}");
         std::fs::write(
             d.join("c.json"),
-            r#"{"msb": "./bin/msb", "cpus": 4, "proxy": "./proxy.py", "broker": "./broker.py", "shim": "./shim.py",
-                "socat": "./socat", "setpriv": "./setpriv", "netClosure": "./net.txt", "shimClosure": "./shim.txt"}"#,
+            // setpriv is a Linux config's (the nix relay's), refused on macOS
+            if cfg!(target_os = "macos") {
+                r#"{"msb": "./bin/msb", "cpus": 4, "proxy": "./proxy.py", "broker": "./broker.py", "shim": "./shim.py",
+                "socat": "./socat", "netClosure": "./net.txt", "shimClosure": "./shim.txt", "guestStore": "./setpriv"}"#
+            } else {
+                r#"{"msb": "./bin/msb", "cpus": 4, "proxy": "./proxy.py", "broker": "./broker.py", "shim": "./shim.py",
+                "socat": "./socat", "setpriv": "./setpriv", "netClosure": "./net.txt", "shimClosure": "./shim.txt"}"#
+            },
         )
         .unwrap();
-        let c = read(Some(&d.join("c.json"))).unwrap();
+        let mut c = read(Some(&d.join("c.json"))).unwrap();
+        if cfg!(target_os = "macos") {
+            c.setpriv = c.guest_store.take();
+        }
         assert_eq!(c.msb.unwrap(), d.join("bin/msb").to_string_lossy());
         // the network's and the relays' keys, bwrap's names
         for (got, want) in [
@@ -346,6 +501,117 @@ mod tests {
             assert_eq!(got.as_deref().unwrap(), d.join(want).to_string_lossy(), "{want}");
         }
         pot_backend::files::remove_tree(&d).unwrap();
+    }
+
+    /// A config is one OS's: each OS's pot-msb refuses the other's keys, naming them, so a config built for one OS
+    /// fails closed on the other.
+    #[test]
+    fn a_config_built_for_the_other_os_is_refused() {
+        let linux = Config {
+            bwrap: Some("/b/bwrap".into()),
+            msb_closure: Some("/c".into()),
+            ..Config::default()
+        };
+        let mac = Config {
+            sandbox_exec: Some("/usr/bin/sandbox-exec".into()),
+            guest_packages: Some(BTreeMap::new()),
+            short_dir: Some("~/.local/state/pot/m".into()),
+            ..Config::default()
+        };
+        assert_eq!(platform_gaps(&linux, true), ["bwrap", "msbClosure"]);
+        assert_eq!(platform_gaps(&linux, false), Vec::<&str>::new());
+        assert_eq!(
+            platform_gaps(&mac, false),
+            ["guestPackages", "sandboxExec", "shortDir"]
+        );
+        assert_eq!(platform_gaps(&mac, true), Vec::<&str>::new());
+        let every = Config {
+            kvm: Some("/dev/kvm".into()),
+            setpriv: Some("/s".into()),
+            guest_git: Some("/g".into()),
+            guest_tar: Some("/t".into()),
+            guest_python: Some("/p".into()),
+            guest_store: Some("/s".into()),
+            msb_signing_id: Some("msb-1".into()),
+            ..linux.clone()
+        };
+        assert_eq!(platform_gaps(&every, true), LINUX_KEYS);
+        assert_eq!(
+            platform_gaps(&every, false),
+            [
+                "guestGit",
+                "guestTar",
+                "guestPython",
+                "guestStore",
+                "msbSigningId"
+            ]
+        );
+        assert_eq!(
+            other_os("/c.json", &["bwrap"], true),
+            "the backend's --config /c.json has a Linux key (bwrap): this pot-msb is macOS's, and a config built for \
+             one OS fails closed on the other"
+        );
+        assert_eq!(
+            other_os("/c.json", &["shortDir", "guestStore"], false),
+            "the backend's --config /c.json has macOS keys (shortDir, guestStore): this pot-msb is Linux's, and a \
+             config built for one OS fails closed on the other"
+        );
+        // read refuses it, on this OS, for the other's keys
+        let d = std::env::temp_dir().join(format!("pot-msb-config-os-{}", std::process::id()));
+        let _ = pot_backend::files::remove_tree(&d);
+        std::fs::create_dir(&d).unwrap();
+        let theirs = if cfg!(target_os = "macos") {
+            r#"{"bwrap": "/b/bwrap"}"#
+        } else {
+            r#"{"sandboxExec": "/usr/bin/sandbox-exec"}"#
+        };
+        std::fs::write(d.join("c.json"), theirs).unwrap();
+        let e = read(Some(&d.join("c.json"))).unwrap_err();
+        assert!(
+            e.ends_with("a config built for one OS fails closed on the other"),
+            "{e}"
+        );
+        pot_backend::files::remove_tree(&d).unwrap();
+    }
+
+    /// The short folder's `~` is the caller's HOME (core's expansion of stateDir); it must end absolute.
+    #[test]
+    fn the_short_folder_expands_its_tilde() {
+        let home =
+            |h: Option<&'static str>| move |n: &str| (n == "HOME").then_some(h).flatten().map(Into::into);
+        assert_eq!(
+            short_dir(Some("~/.local/state/pot/m"), &home(Some("/Users/u"))).unwrap(),
+            PathBuf::from("/Users/u/.local/state/pot/m")
+        );
+        assert_eq!(
+            short_dir(Some("/var/pot/m"), &home(None)).unwrap(),
+            PathBuf::from("/var/pot/m")
+        );
+        assert!(
+            short_dir(Some("~/m"), &home(None))
+                .unwrap_err()
+                .contains("HOME is not an absolute path")
+        );
+        assert!(
+            short_dir(Some("~/m"), &home(Some("rel")))
+                .unwrap_err()
+                .contains("HOME is not an absolute path")
+        );
+        assert!(
+            short_dir(Some("m"), &home(Some("/h")))
+                .unwrap_err()
+                .contains("give an absolute path")
+        );
+        assert!(
+            short_dir(Some("~u/m"), &home(Some("/h")))
+                .unwrap_err()
+                .contains("give an absolute path")
+        );
+        assert!(
+            short_dir(None, &home(Some("/h")))
+                .unwrap_err()
+                .contains("names no shortDir")
+        );
     }
 
     /// QA B2: msb is never one on PATH: a bare name, or none, is refused.

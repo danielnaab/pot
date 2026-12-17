@@ -1227,8 +1227,7 @@ fn make_fifo(path: &Path) -> Result<(), String> {
         Ok(_) => fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?,
         Err(_) => {}
     }
-    rustix::fs::mkfifoat(rustix::fs::CWD, path, rustix::fs::Mode::from_raw_mode(0o600))
-        .map_err(|e| format!("can't make the named pipe {}: {e}", path.display()))?;
+    mkfifo(path).map_err(|e| format!("can't make the named pipe {}: {e}", path.display()))?;
     let ok = path.symlink_metadata().is_ok_and(|m| {
         m.file_type().is_fifo() && Some(m.uid()) == host::euid() && m.mode() & 0o7777 == 0o600
     });
@@ -1241,6 +1240,25 @@ fn make_fifo(path: &Path) -> Result<(), String> {
             path.display()
         ))
     }
+}
+
+/// mkfifo, mode 0600.
+#[cfg(target_os = "linux")]
+fn mkfifo(path: &Path) -> rustix::io::Result<()> {
+    rustix::fs::mkfifoat(rustix::fs::CWD, path, rustix::fs::Mode::from_raw_mode(0o600))
+}
+
+/// The container backend is Linux's (mkRoot offers it nowhere else), and rustix has no mkfifo elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn mkfifo(_path: &Path) -> Result<(), &'static str> {
+    Err("the container backend runs on Linux only")
+}
+
+/// A `stat`'s device number against std's: `dev_t` is a u64 on Linux, an i32 on macOS, which std's `dev()` widens
+/// as `as` does.
+#[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+fn same_dev(st_dev: rustix::fs::Dev, dev: u64) -> bool {
+    st_dev as u64 == dev
 }
 
 /// How long `run` waits for the container to open the named pipe, at most, while the engine runs.
@@ -1291,7 +1309,7 @@ fn feed_fifo(
         let still = path.symlink_metadata().is_ok_and(|m| {
             use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
             m.file_type().is_fifo()
-                && rustix::fs::fstat(&fd).is_ok_and(|st| st.st_ino == m.ino() && st.st_dev == m.dev())
+                && rustix::fs::fstat(&fd).is_ok_and(|st| st.st_ino == m.ino() && same_dev(st.st_dev, m.dev()))
         });
         if still {
             let _ = fs::remove_file(&path);

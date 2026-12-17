@@ -26,8 +26,9 @@
       # pot's release, VERSION in core/pot.py (alone: AGENTS.md rule 4)
       version = builtins.head (builtins.match "VERSION = \"([^\"]+)\"" (lib.findFirst (lib.hasPrefix "VERSION = ")
         (throw "core/pot.py: no VERSION line") (lib.splitString "\n" (builtins.readFile ./core/pot.py))));
-      # pot's unit tests under a given python (tests/test_*.py beside core's modules)
-      unitTests = pkgs: python: pkgs.runCommand "pot-unit-${python.version}" { nativeBuildInputs = [ python pkgs.git pkgs.openssh ]; } ''
+      # pot's unit tests under a given python (tests/test_*.py beside core's modules); on macOS with ps, which
+      # the tests that watch processes ask there (no /proc)
+      unitTests = pkgs: python: pkgs.runCommand "pot-unit-${python.version}" { nativeBuildInputs = [ python pkgs.git pkgs.openssh ] ++ lib.optional pkgs.stdenv.isDarwin pkgs.ps; } ''
         cp -r ${potSrc} pot && chmod -R u+w pot && cp ${./tests}/test_*.py pot/ && cp -r ${./tests/output} pot/output
         cd pot && python3 -I -m unittest discover -s . -p 'test_*.py' -v
         touch $out
@@ -70,8 +71,8 @@
         pot-container = (rust pkgs).package;
         # the msb backend (a microVM per run; draft): pot-msb probe|prepare|run|after|cleanup RUNDIR
         pot-msb = (rust pkgs).msbPackage;
-      } // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
-        # msb, pinned for the msb backend (nix/msb.nix): x86_64 Linux only in this release
+      } // lib.optionalAttrs (lib.elem pkgs.stdenv.hostPlatform.system [ "x86_64-linux" "aarch64-darwin" ]) {
+        # msb, pinned for the msb backend (nix/msb.nix): x86_64 Linux and Apple-silicon macOS in this release
         msb = import ./nix/msb.nix { inherit pkgs; };
       } // lib.optionalAttrs pkgs.stdenv.isLinux {
         # pot for a host without Nix (a CI runner): a tarball of a static pot-container and the core
@@ -184,8 +185,8 @@
         pot-root-container = if pkgs.stdenv.isLinux then mkRoot { inherit pkgs; name = "check-container";
           container.engine = "podman"; defaultBackend = "container"; } else pkgs.runCommand "pot-root-container" { } "touch $out";
         # the msb backend: a root offering it, named by a clone context, builds on x86_64 Linux (its manifest entry, its
-        # config: tests/run.sh msb); elsewhere, and as the default backend, or for a context that is not a clone, it is
-        # refused when the root evaluates or builds
+        # config: tests/run.sh msb) and on aarch64-darwin (below); elsewhere, and as the default backend, or for a
+        # context that is not a clone, it is refused when the root evaluates or builds
         pot-root-msb = if pkgs.stdenv.hostPlatform.system == "x86_64-linux" then let
           root = mkRoot { inherit pkgs; name = "check-msb"; msb = { };
             contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
@@ -204,14 +205,55 @@
             # the image is an uncompressed tar (msb loads no gzip)
             tar -tf "$(jq -r .image "$cfg")" > /dev/null
             touch $out
+          '' else if pkgs.stdenv.hostPlatform.system == "aarch64-darwin" then let
+          # on macOS: the guest's programs are aarch64-linux builds from the cache, the guest store is the union of
+          # their closures, and the config names each path by its side (host darwin, guest Linux), with no Linux-only key
+          root = mkRoot { inherit pkgs; name = "check-msb"; msb = { };
+            contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
+          m = root.passthru.root;
+        in assert m.backends.msb.kind == "msb";
+          assert lib.hasSuffix "/bin/pot-backend-msb" m.backends.msb.program;
+          assert m.backends ? seatbelt && m.defaultBackend == "seatbelt";
+          pkgs.runCommand "pot-root-msb" { nativeBuildInputs = [ pkgs.jq pkgs.file ]; } ''
+            test -x ${root}/bin/pot
+            cfg=$(grep -o -- '--config [^ ]*' ${root.passthru.msbBackend}/bin/pot-backend-msb | cut -d' ' -f2)
+            jq -e '.msbVersion == "0.8.5" and .guestKernel == "6.12.118" and .cpus == 2 and .memory == "4G"
+              and .msbSigningId == "msb-55554944e6c7309cd30536eaadec7def3171b8a4"
+              and .sandboxExec == "/usr/bin/sandbox-exec" and .shortDir == "~/.local/state/pot/m"
+              and (.imageRef | startswith("localhost/pot-msb-check-msb:"))
+              and ([has("bwrap", "kvm", "setpriv", "msbClosure")] | any | not)' "$cfg"
+            for k in msb image git tar python pins msblook proxy broker; do test -e "$(jq -r ".$k" "$cfg")"; done
+            for k in baseClosure guestClosure netClosure shimClosure; do test -s "$(jq -r ".$k" "$cfg")"; done
+            store=$(jq -r .guestStore "$cfg")
+            # the host's programs are darwin's, the guest's aarch64-linux's, and each guest path is in the guest store
+            for k in msb git tar python; do file -L "$(jq -r ".$k" "$cfg")"; done > host
+            ! grep -v Mach-O host
+            for k in sh shell env mount socat guestGit guestTar guestPython; do
+              p=$(jq -r ".$k" "$cfg"); file -L "$p" > kind; grep -q 'ELF 64-bit LSB.*ARM aarch64' kind
+              test -e "$store/''${p#/nix/store/}"
+            done
+            for k in cacert terminfo tzdir shim; do p=$(jq -r ".$k" "$cfg"); test -e "$store/''${p#/nix/store/}"; done
+            # every standard package has its Linux build, in the guest store; the guest store holds exactly the closures
+            test "$(jq '.guestPackages | length' "$cfg")" = 24
+            jq -r '.guestPackages[]' "$cfg" | while read -r p; do test -d "$store/''${p#/nix/store/}"; done
+            jq -r '.guestPackages | keys[]' "$cfg" > keys; jq -r '.standard[]' ${root.passthru.rootJson} | sort > std
+            cmp keys std
+            cat $(jq -r '.baseClosure, .guestClosure, .netClosure, .shimClosure' "$cfg") | sort -u > want
+            ls "$store" | sed 's|^|/nix/store/|' | sort > have
+            comm -23 want have > missing; test ! -s missing
+            tar -tf "$(jq -r .image "$cfg")" > /dev/null
+            touch $out
           '' else pkgs.runCommand "pot-root-msb" { } "touch $out";
         pot-msb-refused = let
           fails = x: !(builtins.tryEval (builtins.deepSeq x true)).success;
           root = system: args: (mkRoot ({ pkgs = nixpkgs.legacyPackages.${system}; } // args)).drvPath;
           vm = { extends = "dispatch"; backend = "msb"; };
         in assert fails (root "x86_64-darwin" { msb = { }; });
-          assert fails (root "aarch64-darwin" { msb = { }; });
           assert fails (root "aarch64-linux" { msb = { }; });
+          assert fails (root "aarch64-darwin" { msb = { }; defaultBackend = "msb"; });
+          assert fails (root "aarch64-darwin" { msb = { cpus = 0; }; });
+          assert fails (root "aarch64-darwin" { contexts.vm = vm; });
+          assert !fails (root "aarch64-darwin" { msb = { }; contexts.vm = vm; });
           assert fails (root "x86_64-linux" { msb = { }; defaultBackend = "msb"; });
           assert fails (root "x86_64-linux" { msb = { gpus = 1; }; });
           assert fails (root "x86_64-linux" { msb = { memory = 4; }; });

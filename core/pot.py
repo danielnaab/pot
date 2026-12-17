@@ -1117,6 +1117,18 @@ def exported_kit(host, w, rel, ctxname):
 BUNDLES = ("pot-kits", "graft-kits")   # graft-kits: v2.15.0's, asked for only to refuse it (gone in v2.17.0)
 
 
+def flake_store_copy(nix, fdir):
+    """The flake directory FDIR copied into the store, as a path: flake copies it: `nix flake prefetch --json`'s
+    storePath, a folder in the store, or None. Not `nix flake metadata --json`'s path, which nix's lazy trees
+    (Determinate Nix's default) leave out, and with it the copy."""
+    r = subprocess.run([nix, "flake", "prefetch", "--json", path_ref(fdir)], stdout=subprocess.PIPE, text=True)
+    try:
+        src = json.loads(r.stdout).get("storePath") if r.returncode == 0 else None
+    except (ValueError, AttributeError):
+        return None
+    return src if isinstance(src, str) and src.startswith("/") and os.path.isdir(src) else None
+
+
 def repo_kit(host, w, rel, ctxname="work"):
     """The repo kit's bundle: packages.<system>.pot-kits (v2.15.0's graft-kits alone is refused), always built with
     path:, cached in pot's state by the flake directory's contents and the scions' state. Returns
@@ -1147,15 +1159,10 @@ def repo_kit(host, w, rel, ctxname="work"):
                         "workspace: run nix flake lock there, on the host, and commit it")
     # the flake directory copied into the store once, as a path: flake copies it, and built from that copy: what a
     # gitlink move is judged on (release_moves) is then the bytes the bundle was built from, never the disk after
-    r = subprocess.run([nix, "flake", "metadata", "--json", "--no-write-lock-file", path_ref(fdir)], stdout=subprocess.PIPE,
-                       text=True)
-    try:
-        src = json.loads(r.stdout)["path"] if r.returncode == 0 else None
-    except (ValueError, KeyError, TypeError):
-        src = None
-    if not isinstance(src, str) or not src.startswith("/") or not os.path.isdir(src):
+    src = flake_store_copy(nix, fdir)
+    if src is None:
         raise C.Refusal(f"pot ({ctxname}): the flake at {C.canon_path(fdir, host.home)} could not be copied into the store "
-                        "(nix flake metadata, above): fix it, or run pot host CMD")
+                        "(nix flake prefetch, above): fix it, or run pot host CMD")
     flake = path_ref(src)
     names = json.dumps(list(BUNDLES))
     r = subprocess.run([nix, "eval", "--json", "--no-write-lock-file", f"{flake}#packages",
@@ -5635,6 +5642,11 @@ def discard(host, rec, ev, rd):
     return 0
 
 
+
+def msb_works(platform):
+    """The msb backend's doctor row when its probe proves something: KVM's on Linux, Hypervisor.framework's on macOS."""
+    return "Hypervisor.framework and msb work" if platform == "darwin" else "KVM and msb work"
+
 def doctor(host, root, rootjson, as_json=False):
     """pot doctor (architecture §4): on the host; files by path, mode and presence, never their contents.
     Exit 1 when a line starts with !. AS_JSON (pot doctor --json, contract doctor/1): the same facts as one JSON
@@ -5699,7 +5711,7 @@ def doctor(host, root, rootjson, as_json=False):
             g = [x for x in g if x != "resource-limits"]
             lacks = [x for x in C.GUARANTEES if x not in g and not (x == "resource-limits" and held)]
             bj.update(proves=g, lacks=lacks)
-            works = "the engine works" if container else "KVM and msb work" if msb else \
+            works = "the engine works" if container else msb_works(sys.platform) if msb else \
                 "sandbox-exec works" if sys.platform == "darwin" else "user namespaces work"
             row(label, f"{name}: {works}; proves {' '.join(g)}"
                 + ("; resource-limits: for runs without a terminal" if held else "") + f"; lacks {' '.join(lacks)}", into=bj)
