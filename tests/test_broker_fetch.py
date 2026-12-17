@@ -27,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BROKER = next(p for p in (os.path.join(HERE, "broker.py"), os.path.join(HERE, "..", "core", "broker.py"))
               if os.path.exists(p))
 REAL_SSH = shutil.which("ssh")
+WAITID = hasattr(os, "waitid")
 
 # a fake host ssh (or workmux): `-G` is the real ssh's (its path in real-ssh beside it; its argv in g-calls); otherwise
 # it records its pid, its argv, its -F config and whether it has KRB5CCNAME (one JSON line in calls), then acts as $FAKE_MODE in its folder says:
@@ -93,6 +94,7 @@ def alive(pid):
 
 
 @unittest.skipUnless(REAL_SSH, "no ssh on PATH: the broker asks ssh -G")
+@unittest.skipUnless(WAITID, "no os.waitid in this Python (macOS before 3.13): broker.py refuses to start (Refused)")
 class Fetch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -730,6 +732,21 @@ class Fetch(unittest.TestCase):
             time.sleep(0.02)
         self.assertFalse(alive(pid))
         self.assertFalse(alive(broker))
+
+
+class Refused(unittest.TestCase):
+    def test_no_waitid_is_refused_at_start(self):
+        # a worker's exit is seen without reaping it: with no os.waitid (macOS's Python before 3.13) the broker would
+        # wait for its workers forever, so it does not start
+        code = ("import os, runpy, sys; os.__dict__.pop('waitid', None); sys.argv = [sys.argv[1], '--context', 'work', '--denials', "
+                "'denials', '--git', 'git.sock', '--ssh', 'false', '--binding', '--remote', 'ssh://a.example/*']; "
+                "runpy.run_path(sys.argv[0], run_name='__main__')")
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, "-I", "-c", code, BROKER], cwd=d, capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, timeout=30)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertEqual(r.stderr, "broker.py: this Python has no os.waitid (on macOS it needs Python 3.13 or later)\n")
+            self.assertFalse(os.path.exists(os.path.join(d, "git.sock")))
 
 
 @unittest.skipUnless(REAL_SSH, "no ssh on PATH")

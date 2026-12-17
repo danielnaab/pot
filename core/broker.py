@@ -37,7 +37,8 @@ Workers (host ssh, its -G, host workmux; finding 2): each leads a process group 
   closed its output, the broker waits POST_EOF seconds for it to exit, then kills its group. SIGCHLD is set to its
   default first (review 3, finding 5); a worker reaped by another all the same (ECHILD) is never signalled again. On SIGTERM or SIGINT, or
   once pot's backend, its parent, is gone, the broker kills and reaps every worker, then exits. Workers keep the
-  broker's working folder. Sockets are relative paths in the run directory (AF_UNIX allows 108 bytes).
+  broker's working folder. A Python with no os.waitid (macOS's before 3.13) is refused at start, exit 1 with one
+  line. Sockets are relative paths in the run directory (AF_UNIX allows 108 bytes).
 Bounded (msb network review 1, finding 4): each refusal is written to the denials once, at most DENIED_MAX of them,
   then one line saying the rest are not listed; its log (stderr) stops at LOG_MAX bytes with one line, "log full".
   An error at a request (a malformed one), or in the event loop, is one line of that log, never a traceback (review
@@ -559,4 +560,8 @@ async def main():
     await asyncio.gather(*(stop(p) for p in list(WORKERS)))  # then asyncio.run cancels the requests: no new worker
 
 
+if not hasattr(os, "waitid"):
+    # a worker's exit is seen without reaping it (Worker): Linux's Python always has waitid, macOS's from 3.13 (a
+    # root's python is newer); without it the broker would wait for its workers forever
+    sys.exit("broker.py: this Python has no os.waitid (on macOS it needs Python 3.13 or later)")
 asyncio.run(main())

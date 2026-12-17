@@ -28,7 +28,8 @@ its cap, or did not stage is `fetch_failed` (K1), never "no commits". Host GIT r
 
 Prints the clone fields as JSON, exit 0; when every bundle staged, writes RUNDIR/msb/look/staged (pot-msb's cleanup
 removes the bundles only then). It writes nothing else: RUNDIR/staging/ and that marker. Exit 1 with one line on
-stderr when RUNDIR's own files can't be read. Reads RUNDIR's files never through a link. The standard library only.
+stderr when RUNDIR's own files can't be read, or when this Python has no os.waitid (macOS's before 3.13). Reads
+RUNDIR's files never through a link. The standard library only.
 """
 import json
 import os
@@ -491,6 +492,10 @@ def main(argv):
         print("usage: msblook.py GIT RUNDIR", file=sys.stderr)
         return 1
     git, rundir = argv
+    if not hasattr(os, "waitid"):
+        # run_bounded sees a git call's exit without reaping it: Linux's Python always has waitid, macOS's from 3.13
+        print("msblook.py: this Python has no os.waitid (on macOS it needs Python 3.13 or later)", file=sys.stderr)
+        return 1
     try:
         policy, launch = P.read_own(rundir, "policy.json"), P.read_own(rundir, "launch.json")
         if policy is None or launch is None:

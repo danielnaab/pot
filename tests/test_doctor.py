@@ -127,6 +127,7 @@ class DoctorJson(unittest.TestCase):
         write(self.host.grants_path, json.dumps({"version": 1, "canonical": 1, "grants": {}, "machines": {}}), 0o644)
         repo = os.path.join(self.home, "src", "r")
         os.makedirs(repo)
+        repo = os.path.realpath(repo)   # as the working folder reads it (macOS's /tmp is /private/tmp)
         git(repo, "init", "-q")
         git(repo, "commit", "-q", "--allow-empty", "-m", "init")
         os.chdir(repo)

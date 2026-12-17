@@ -22,6 +22,8 @@ import pins as P
 
 GIT = shutil.which("git")
 FIND = shutil.which("find")
+WAITID = hasattr(os, "waitid")
+NO_WAITID = "no os.waitid in this Python (macOS before 3.13): msblook refuses to run (MsbLook.test_no_waitid_is_refused)"
 HERE = os.path.dirname(os.path.abspath(B.__file__))
 ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_COUNT": "1",
@@ -225,6 +227,24 @@ class Fixture(unittest.TestCase):
 
 @unittest.skipUnless(GIT and FIND, "needs git and find")
 class MsbLook(Fixture):
+    def setUp(self):
+        if not WAITID and self._testMethodName != "test_no_waitid_is_refused":
+            self.skipTest(NO_WAITID)
+        super().setUp()
+
+    def test_no_waitid_is_refused(self):
+        # run_bounded sees a git call's exit without reaping it: with no os.waitid (macOS's Python before 3.13) it
+        # could not, so msblook does not start, and writes nothing
+        self.one_commit()
+        code = ("import os, sys; os.__dict__.pop('waitid', None); sys.path.insert(0, sys.argv[1]); import msblook as M; "
+                "sys.exit(M.main(sys.argv[2:]))")
+        r = subprocess.run([sys.executable, "-I", "-S", "-c", code, HERE, GIT, self.rd], capture_output=True, text=True,
+                           env={**os.environ, **ENV}, stdin=subprocess.DEVNULL)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertEqual(r.stderr, "msblook.py: this Python has no os.waitid (on macOS it needs Python 3.13 or later)\n")
+        self.assertFalse(self.staged())
+        self.assertFalse(os.path.exists(os.path.join(self.rd, "staging")))
+
     # ------------------------------------------------------------------ equivalence
 
     def test_the_look_is_bubblewraps(self):
@@ -691,6 +711,7 @@ class ScionKeys(Fixture):
             self.assertEqual(P.scion_path(P.scion_key(p)), p)
         self.assertIsNone(P.scion_path("top"))
 
+    @unittest.skipUnless(WAITID, NO_WAITID)
     def test_each_scion_staged_apart(self):
         g = self.guest
         for path in self.SUBS:

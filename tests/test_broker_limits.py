@@ -30,6 +30,8 @@ while not os.path.exists(os.path.join(d, "release")):
 
 
 @unittest.skipUnless(REAL_SSH, "no ssh on PATH: the broker asks ssh -G")
+@unittest.skipUnless(hasattr(os, "waitid"), "no os.waitid in this Python (macOS before 3.13): broker.py refuses to start "
+                     "(test_broker_fetch.Refused)")
 class Broker(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
