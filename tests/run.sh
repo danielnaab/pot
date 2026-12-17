@@ -3530,6 +3530,10 @@ PROBE
 # in the work directory, never the person's own.
 sec_rollback() {
   local from=${POT_ROLLBACK_FROM:-github:danielnaab/graft/v2.21.0}
+  if [ "$(uname)" = Darwin ]; then
+    echo "skip rollback (its runs are bubblewrap's, which is Linux's)"
+    return 0
+  fi
   local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip rollback (bubblewrap can't create an unprivileged user namespace here)"
