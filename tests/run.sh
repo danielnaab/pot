@@ -1595,6 +1595,30 @@ pot_seatbelt() {
   ran "pot (seatbelt): pot why, inside" sb_ pot why denied.example
   expect "answers from the run's folder" holds "denied.example"
 
+  # a run reads nothing of a process outside it. (deny default) does not cover process-info*: v0.1.0 to
+  # v0.13.0's profile let a run read any process's KERN_PROCARGS2, its arguments and environment. A host process
+  # with a harmless marker in each; the probe says only whether a marker came back, never what did
+  py -c ''          # py_bin, so the host process below is python itself (its pid, to stop)
+  env POT_TEST_MARK=pot-procargs-env "$py_bin" -I -S -c 'import time; time.sleep(60)' pot-procargs-arg </dev/null >/dev/null 2>&1 &
+  local pa=$!
+  # shellcheck disable=SC2016 # python's own code
+  ran "pot (seatbelt): another process's arguments and environment" sb_ python3 -I -c '
+import ctypes, ctypes.util, sys
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+pid, own = int(sys.argv[1]), __import__("subprocess").Popen(["sleep", "60", "pot-procargs-arg"])
+for who, p in (("outside", pid), ("own", own.pid)):
+    for name, n in (("procargs2", 49), ("procargs", 38)):
+        mib = (ctypes.c_int * 3)(1, n, p); size = ctypes.c_size_t(1 << 18); buf = ctypes.create_string_buffer(1 << 18)
+        ctypes.set_errno(0)
+        rc = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)
+        got = buf.raw[:size.value] if rc == 0 else b""
+        print(who, name, rc, ctypes.get_errno(), *[m for m in ("arg", "env") if b"pot-procargs-" + m.encode() in got])
+own.kill()' "$pa"
+  kill "$pa" 2>/dev/null || true
+  expect "KERN_PROCARGS2 of a host process is refused" has "outside procargs2 -1 1"
+  expect "and KERN_PROCARGS" has "outside procargs -1 1"
+  expect "the run's own processes are still read" has "own procargs2 0 0 arg"
+
   # processes: the run's group is stopped when the command exits, and what left it by setsid
   sb_ bash -c 'sleep 307 & python3 -I -c "import os; os.fork() or (os.setsid(), os.execvp(\"sleep\", [\"sleep\", \"308\"]))"' >/dev/null 2>&1
   sleep 0.5

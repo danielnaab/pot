@@ -1,7 +1,9 @@
 """The Seatbelt backend's pure parts (core/seatbelt.py): its links never go through a planted link (P3),
 where a ~/ entry lands, the run's folder in the command's arguments, and the profile's parameters. Runs on any
 system: sandbox-exec itself is tested by tests/run.sh on macOS (pot_seatbelt)."""
+import json
 import os
+import sys
 import tempfile
 import unittest
 
@@ -63,6 +65,10 @@ class Profile(unittest.TestCase):
         self.assertEqual(p.params, ['-DP0=/a "b") (allow default', "-DP1=/c"])
         self.assertIn('(subpath (param "P0"))', t)
 
+    def test_process_info_is_denied_but_its_own(self):
+        # (deny default) does not cover process-info*: denied explicitly, then its own allowed (ProcessInfo runs it)
+        self.assertLess(S.BASE.index("(deny process-info*)"), S.BASE.index("(allow process-info* (target same-sandbox))"))
+
     def test_store_paths_are_checked(self):
         with self.assertRaisesRegex(S.Stop, "not a store path"):
             S.store_rules(S.Profile(), ['/nix/store/x") (allow default'])
@@ -89,6 +95,73 @@ class FixRound4(unittest.TestCase):
         up = S.sandboxed_git({"gitClosure": clos, "env": "/usr/bin/env", "git": "/g", "python": "/p"}, d,
                              os.path.join(d, "clone"), ["upload-pack", "--strict", "/clone/.git"])
         self.assertEqual(up[5], "0")
+
+    def test_a_stale_git_profile_is_rewritten(self):
+        # a run folder from v0.13.0 or earlier keeps a git.sb without (deny process-info*): a later look (pot review)
+        # writes this pot's profile over it, never runs the old one
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        clos = os.path.join(d, "closure")
+        open(clos, "w").write("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-git\n")
+        os.makedirs(os.path.join(d, "clone"))
+        cfg = {"gitClosure": clos, "env": "/usr/bin/env", "git": "/g", "python": "/p"}
+        S.sandboxed_git(cfg, d, os.path.join(d, "clone"), ["status"])
+        prof = os.path.join(d, "git.sb")
+        fresh, params = open(prof).read(), open(prof + ".params").read()
+        open(prof, "w").write(fresh.replace("(deny process-info*)\n", ""))      # v0.13.0's
+        open(prof + ".params", "w").write("[]")
+        argv = S.sandboxed_git(cfg, d, os.path.join(d, "clone"), ["status"])
+        self.assertEqual(open(prof).read(), fresh)
+        self.assertEqual(open(prof + ".params").read(), params)
+        self.assertIn("(deny process-info*)", open(prof).read())
+        at = argv.index(S.real(prof)) + 1
+        self.assertEqual(argv[at:at + len(json.loads(params))], json.loads(params))    # the new parameters, too
+
+    def git_look(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        clos = os.path.join(d, "closure")
+        open(clos, "w").write("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-git\n")
+        os.makedirs(os.path.join(d, "clone"))
+        cfg = {"gitClosure": clos, "env": "/usr/bin/env", "git": "/g", "python": "/p"}
+        return d, lambda: S.sandboxed_git(cfg, d, os.path.join(d, "clone"), ["status"])
+
+    def test_a_planted_temp_name_never_reaches_the_profile(self):
+        # N1: a git.sb.new left in the run's folder (here a link to a file outside) is never written through
+        d, look = self.git_look()
+        outside = os.path.join(d, "outside")
+        open(outside, "w").write("keep\n")
+        for n in ("git.sb.new", "git.sb.params.new"):
+            os.symlink(outside, os.path.join(d, n))
+        look()
+        self.assertEqual(open(outside).read(), "keep\n")
+        self.assertIn("(deny process-info*)", open(os.path.join(d, "git.sb")).read())
+
+    def test_two_interleaved_rewrites_leave_a_whole_profile(self):
+        # N1: two looks at one run folder (pot review while the run's end stages), both rewriting: each writes its own
+        # temporary file, so neither truncates the other's nor fails its rename, and none is left behind
+        d, look = self.git_look()
+        look()
+        prof = os.path.join(d, "git.sb")
+        fresh = open(prof).read()
+        real_replace, inner = os.replace, []
+
+        def replace(a, b):
+            if not inner:
+                inner.append(1)
+                for f in (prof, prof + ".params"):
+                    open(f, "w").write("stale")
+                look()                       # the second look, between the first's write and its rename
+            real_replace(a, b)
+        for f in (prof, prof + ".params"):
+            open(f, "w").write("stale")
+        os.replace = replace
+        try:
+            look()
+        finally:
+            os.replace = real_replace
+        self.assertEqual(open(prof).read(), fresh)
+        self.assertEqual(sorted(os.listdir(d)), ["clone", "closure", "git.sb", "git.sb.params", "gittmp"])
 
     def test_leftovers(self):
         # F2/F3: Seatbelt says which processes are the run's; TMPDIR only from the environment, never argv
@@ -170,6 +243,99 @@ class FixRound4(unittest.TestCase):
         made = []
         S.link(d, "a/b/c/x", "/nix/store/y", made)
         self.assertEqual(made, [os.path.join(d, "a/b"), os.path.join(d, "a/b/c"), os.path.join(d, "a/b/c/x")])
+
+
+# What a sandboxed process reads of another process (PROBE PID): for each of KERN_PROCARGS2 and KERN_PROCARGS, the
+# sysctl's result, its errno and whether the markers are in what it returned (never the buffer itself: it holds the
+# process's environment), then proc_listpids and proc_pidpath's results.
+PROBE = r'''
+import ctypes, ctypes.util, json, sys
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+pid, marks, out = int(sys.argv[1]), [m.encode() for m in sys.argv[2:]], {}
+for name, mib in (("procargs2", (1, 49, pid)), ("procargs", (1, 38, pid))):
+    m = (ctypes.c_int * 3)(*mib); size = ctypes.c_size_t(1 << 18); buf = ctypes.create_string_buffer(1 << 18)
+    ctypes.set_errno(0)
+    rc = libc.sysctl(m, 3, buf, ctypes.byref(size), None, 0)
+    got = buf.raw[:size.value] if rc == 0 else b""
+    out[name] = [rc, ctypes.get_errno(), [mk in got for mk in marks]]
+path = ctypes.create_string_buffer(4096)
+ctypes.set_errno(0)
+out["pidpath"] = [libc.proc_pidpath(pid, path, 4096), ctypes.get_errno()]
+print(json.dumps(out))
+'''
+# A harmless argument and variable of the process the test starts: what a leak would show
+ARG_MARK, ENV_MARK = "pot-procargs-arg-5c1e", "pot-procargs-env-9b7d"
+
+
+@unittest.skipUnless(os.uname().sysname == "Darwin", "sandbox-exec is macOS's")
+class ProcessInfo(unittest.TestCase):
+    """A run reads nothing of a process outside it: `(deny default)` does not cover process-info*, so BASE denies it
+    (KERN_PROCARGS2 is a process's arguments and environment). v0.1.0 to v0.13.0 only allowed its own."""
+
+    def setUp(self):
+        import subprocess
+        try:
+            ok = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                                capture_output=True).returncode == 0
+        except OSError:
+            ok = False
+        if not ok:
+            self.skipTest("sandbox-exec can't apply a profile here (nix's build sandbox is itself Seatbelt); "
+                          "tests/run.sh's pot_seatbelt covers it")
+        if not os.path.realpath(sys.executable).startswith("/nix/store/"):
+            # the store stands in for python's closure; a Homebrew or Command Line Tools python reaches files (its
+            # links, /opt/homebrew/opt/…) that a run's closure never holds
+            self.skipTest(f"python is not from the nix store ({sys.executable}): run it with a nix python")
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
+
+    def outside(self):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-I", "-S", "-c", "import time; time.sleep(60)", ARG_MARK],
+                             env={"POT_TEST_MARK": ENV_MARK}, stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p.pid
+
+    def sandboxed(self, code, *args):
+        """CODE in python under BASE, with python's files readable and runnable (as a run's closure is: the store
+        stands in for python's closure)"""
+        import subprocess
+        prof = S.Profile()
+        prof.paths("allow file-read* process-exec", "subpath", ["/nix/store"])
+        with open(os.path.join(self.d, "p.sb"), "w") as f:
+            f.write(prof.text())
+        r = subprocess.run(["/usr/bin/sandbox-exec", "-f", os.path.join(self.d, "p.sb"), *prof.params,
+                            sys.executable, "-I", "-S", "-c", code, *args], capture_output=True, text=True, timeout=60,
+                           env={"PATH": "/usr/bin:/bin"})
+        if "sandbox_apply: Operation not permitted" in r.stderr:
+            # a process already under a profile that denies by default (nix's builder, here and on most Macs) can't
+            # apply another
+            self.skipTest("sandbox-exec can't apply pot's profile here (already sandboxed); tests/run.sh's "
+                          "pot_seatbelt covers it")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_another_process_s_arguments_and_environment_are_not_read(self):
+        out = self.sandboxed(PROBE, str(self.outside()), ARG_MARK, ENV_MARK)
+        for name in ("procargs2", "procargs"):
+            rc, errno, found = out[name]
+            self.assertEqual(found, [False, False], f"{name}: an outside process's arguments or environment were read")
+            self.assertEqual((rc, errno), (-1, 1), name)                          # EPERM
+        self.assertEqual(out["pidpath"], [0, 1])                                  # nor its program's path
+
+    def test_its_own_processes_are_still_read(self):
+        # the run's own child: process-info for the same sandbox stays allowed (ps, a Node pty, a supervisor)
+        code = ("import subprocess, sys\n"
+                "p = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)', sys.argv[1]])\n"
+                "sys.argv[1:] = [str(p.pid), sys.argv[1]]\n"
+                "try:\n"
+                f"    exec({PROBE!r}, {{}})\n"
+                "finally:\n"
+                "    p.kill(); p.wait()\n")
+        out = self.sandboxed(code, ARG_MARK)
+        self.assertEqual(out["procargs2"][:2], [0, 0])
+        self.assertEqual(out["procargs2"][2], [True])
+        self.assertGreater(out["pidpath"][0], 0)
 
 
 if __name__ == "__main__":
