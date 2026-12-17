@@ -117,6 +117,52 @@ class FixRound4(unittest.TestCase):
         at = argv.index(S.real(prof)) + 1
         self.assertEqual(argv[at:at + len(json.loads(params))], json.loads(params))    # the new parameters, too
 
+    def git_look(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        clos = os.path.join(d, "closure")
+        open(clos, "w").write("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-git\n")
+        os.makedirs(os.path.join(d, "clone"))
+        cfg = {"gitClosure": clos, "env": "/usr/bin/env", "git": "/g", "python": "/p"}
+        return d, lambda: S.sandboxed_git(cfg, d, os.path.join(d, "clone"), ["status"])
+
+    def test_a_planted_temp_name_never_reaches_the_profile(self):
+        # N1: a git.sb.new left in the run's folder (here a link to a file outside) is never written through
+        d, look = self.git_look()
+        outside = os.path.join(d, "outside")
+        open(outside, "w").write("keep\n")
+        for n in ("git.sb.new", "git.sb.params.new"):
+            os.symlink(outside, os.path.join(d, n))
+        look()
+        self.assertEqual(open(outside).read(), "keep\n")
+        self.assertIn("(deny process-info*)", open(os.path.join(d, "git.sb")).read())
+
+    def test_two_interleaved_rewrites_leave_a_whole_profile(self):
+        # N1: two looks at one run folder (pot review while the run's end stages), both rewriting: each writes its own
+        # temporary file, so neither truncates the other's nor fails its rename, and none is left behind
+        d, look = self.git_look()
+        look()
+        prof = os.path.join(d, "git.sb")
+        fresh = open(prof).read()
+        real_replace, inner = os.replace, []
+
+        def replace(a, b):
+            if not inner:
+                inner.append(1)
+                for f in (prof, prof + ".params"):
+                    open(f, "w").write("stale")
+                look()                       # the second look, between the first's write and its rename
+            real_replace(a, b)
+        for f in (prof, prof + ".params"):
+            open(f, "w").write("stale")
+        os.replace = replace
+        try:
+            look()
+        finally:
+            os.replace = real_replace
+        self.assertEqual(open(prof).read(), fresh)
+        self.assertEqual(sorted(os.listdir(d)), ["clone", "closure", "git.sb", "git.sb.params", "gittmp"])
+
     def test_leftovers(self):
         # F2/F3: Seatbelt says which processes are the run's; TMPDIR only from the environment, never argv
         rd, tmp = "/st/runs/ab12", "/st/runs/ab12/tmp"

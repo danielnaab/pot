@@ -2958,8 +2958,8 @@ first on `PATH` wins; `command -v pot` says which.
     clone.
 22. **macOS is weaker.** A Seatbelt run shares the host's processes and network stack: it reads the arguments and
     environment of its own processes alone, but it can look up any process of this user's by pid or process group
-    (its name, owner, parent, group, terminal and start; [On macOS](#on-macos)). Sockets it creates are on the host's file system; a protected folder
-    is a path rule, not a mount point; there is no resource limit.
+    (its name, owner, parent, group, terminal and start; [On macOS](#on-macos)). Sockets it creates are on the
+    host's file system; a protected folder is a path rule, not a mount point; there is no resource limit.
 23. **Gone in v2.20.0** (a parent held everything its nested children got): a sibling holds nothing of its caller's,
     and its caller nothing of the sibling's ([siblings, not nesting](pot-siblings.md)).
 24. **`by: run` events are claims** their writers can forge. Every line of a sibling's log is the host's (`by: host`).

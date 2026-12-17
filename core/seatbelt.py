@@ -31,9 +31,10 @@ flattened into its parent).
 
 Residuals (design §16, 12): no process isolation (a run signals and reads the process info of its own
 processes alone, and lists none, but kern.proc.pid. and kern.proc.pgrp. give any process's name, owner,
-parent, process group, terminal and start time, not its arguments or environment); sockets a run creates are on the host's file system;
-a protected folder is a path rule, not a mount point. (deny default) does not cover process-info*: until
-BASE denied it, a run read every process's KERN_PROCARGS2, its arguments and environment.
+parent, process group, terminal and start time, not its arguments or environment); sockets a run creates
+are on the host's file system; a protected folder is a path rule, not a mount point. (deny default) does
+not cover process-info*: until BASE denied it, a run read every process's KERN_PROCARGS2, its arguments
+and environment.
 """
 import json
 import os
@@ -44,6 +45,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 
@@ -870,16 +872,26 @@ def sandboxed_git(cfg, rundir, clone, args, cwd="/clone", timeout=600):
     store_rules(p, closure)
     p.paths("allow file-read-metadata", "literal", ancestors([clone, tmp]))
     text, params = p.text() + GIT_PROFILE + git_denies(), p.params
-    for path, body in ((prof, text), (prof + ".params", json.dumps(params))):
+    # the parameters first, then the profile; each through a temporary file of this look's own (two looks at one run
+    # folder, pot review while the run's end stages, never share one, and a name left in the folder is never opened)
+    for path, body in ((prof + ".params", json.dumps(params)), (prof, text)):
         try:
             with open(path) as f:
                 same = f.read() == body
         except OSError:
             same = False
         if not same:
-            with open(path + ".new", "w") as f:
-                f.write(body)
-            os.replace(path + ".new", path)
+            fd, new = tempfile.mkstemp(dir=rundir, prefix=os.path.basename(path) + ".")
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write(body)
+                os.replace(new, path)
+            except BaseException:
+                try:
+                    os.unlink(new)
+                except OSError:
+                    pass
+                raise
     at = lambda a: clone + a[len("/clone"):] if a == "/clone" or a.startswith("/clone/") else a   # noqa: E731
     # cwd is the git directory's top: run git from there (sandbox-exec has no --chdir)
     quiet = "0" if args[:1] == ["upload-pack"] else "1"
