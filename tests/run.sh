@@ -1803,8 +1803,7 @@ EOF
     echo new > made.txt && git add made.txt && git commit -qm "run: made" && git log -1 --format=%s
     touch .git/hooks/x 2>/dev/null || echo "hooks: read-only"; git config core.fsmonitor x 2>/dev/null || echo "config: read-only"
     echo .. > .git/commondir 2>/dev/null || echo "commondir: refused"'
-  # (macOS: the workspace's real path, mktemp's /var/folders being /private/var/folders)
-  if [ -n "$mac" ]; then expect "at the original path" has "$(cd "$c" && pwd -P)"; else expect "at the original path" has "$c"; fi
+  expect "at the original path" has "$c"
   expect "POT_CLONE=1" has "clone=1"
   expect "from the base, not the working tree" has "0"
   expect "the commit is made in the clone" has "run: made"

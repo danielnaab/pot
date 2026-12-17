@@ -240,6 +240,7 @@ impl Config {
     }
 
     /// sandbox-exec's program (macOS): the config's, an absolute path that is a file.
+    #[cfg(target_os = "macos")]
     pub fn sandbox_exec(&self) -> Result<&str, String> {
         program(self.sandbox_exec.as_deref(), "sandboxExec")
     }

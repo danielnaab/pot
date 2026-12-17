@@ -1262,6 +1262,8 @@ impl Vm {
     /// Wait until no `msb machine` of this VM's runs in the run's namespace (msb's VM process outlives `stop` for a
     /// moment); SIGKILL after 30 s. Only ever after a stop msb said succeeded: never under a VM that may be running.
     fn wait_machine(&self) -> Result<(), String> {
+        // (off macOS the jail has one variant, Bwrap)
+        #[allow(clippy::infallible_destructuring_match)]
         let b = match &self.jail {
             Jail::Bwrap(b) => b,
             #[cfg(target_os = "macos")]
@@ -2183,6 +2185,8 @@ fn start_host_helpers(cfg: &Config, f: &Files, vm: &Vm, lock: &Lock) -> Result<H
         #[cfg(target_os = "macos")]
         session: None,
     };
+    // (off macOS the jail has one variant, Bwrap)
+    #[allow(clippy::infallible_destructuring_match)]
     let bw = match &vm.jail {
         Jail::Bwrap(b) => b,
         #[cfg(target_os = "macos")]
