@@ -29,9 +29,12 @@ v2.14.0's `sandbox` on).
   bubblewrap, KVM or setpriv. Seatbelt stays the default backend, and msb is never one. Nothing changes on Linux (every Linux check's derivation
   is the same). [msb's inputs](docs/reference/msb.md#inputs).
 - **The msb backend's helpers' supervisor and machine finder for macOS** (`run`, `after` and `cleanup` use them
-  there). `pot-msb supervise` leads the host helpers' session, records it in `msb/helpers-session` and ends
-  everything in it, also from its record once the supervisor was killed, but only while the session can be told to be
-  the run's; the VM's `msb machine` is found by its executable and command line, and signalled only while it is still
+  there). `pot-msb supervise` leads the host helpers' session, records it and each helper's pid and start time in
+  `msb/helpers-session` and ends everything in it, also from its record once the supervisor was killed, but only
+  while the session can be told to be the run's (a recorded helper still in it, nothing in it another user's or older
+  than the supervisor, the session's id not held by another process, such as a terminal's root `login`); another
+  user's process in the session is never signalled, and each group is read again just before its signal. The run's
+  msb clients are registered from their spawn, as sandbox-exec, and ended with the session; the VM's `msb machine` is found by its executable and command line, and signalled only while it is still
   that process. No signal ever goes to pid 0, 1, a negative id or the caller's own pid, group or session. pot-msb takes
   libproc on macOS only, to read processes without unsafe code. [The helpers' supervisor
   (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
