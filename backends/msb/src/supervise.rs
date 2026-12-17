@@ -2,7 +2,7 @@
 //! holder ([`crate::holder::Helpers`]): macOS has no PID namespace whose end takes every helper, so the helpers run in
 //! a session of their own, led by `pot-msb supervise`, and its end kills every process left in that session.
 //!
-//! `run` starts it ([`Session::start`]) with `RUNDIR/msb/run.lock`'s open file as its stdin (so the lock, which is the
+//! `run` starts it ([`Session::start_with`]) with `RUNDIR/msb/run.lock`'s open file as its stdin (so the lock, which is the
 //! open file's, stays held while the supervisor lives: `after` and `cleanup` see 75 until it has exited, M3) and one
 //! end of a socket pair as its stdout, the channel both ways. It calls `setsid`, reads the helpers to start (one JSON
 //! line, [`Spec`]), writes `msb/helpers-session` (0600, whole, renamed into place: [`Recorded`], its pid, which is the
@@ -88,10 +88,6 @@ struct Spec {
     sandbox: Option<PathBuf>,
     helpers: Vec<Helper>,
 }
-
-/// The sandbox-exec every msb client starts as (it execs the pinned msb once the profile is applied, keeping its pid
-/// and start time).
-pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// The record: the session's id (the supervisor's pid), the supervisor's start time, the boot session, and each
 /// helper the supervisor started, by its pid and start time (review H1: what ties the session to the run once its
@@ -207,25 +203,14 @@ pub struct Session {
 }
 
 impl Session {
-    /// Start the supervisor (this program's `supervise`) for `MSB_DIR` (`RUNDIR/msb`), its stdin LOCK (`run.lock`, held),
-    /// MSB the pinned msb its clients must be, and start HELPERS in its session. A record already there is a refusal.
+    /// Start the supervisor (EXE, this program, its `supervise`) for `MSB_DIR` (`RUNDIR/msb`), its stdin LOCK
+    /// (`run.lock`, held), MSB the pinned msb and SANDBOX the sandbox-exec its clients must run (`run` starts it
+    /// through [`crate::jail::Seatbelt::start_session`], with the ones its clients are started with), and start HELPERS
+    /// in its session. A record already there is a refusal.
     ///
     /// # Errors
     ///
     /// The supervisor or a helper did not start (said why); what did start is torn down.
-    pub fn start(msb_dir: &Path, lock: &fs::File, msb: &Path, helpers: &[Helper]) -> Result<Session, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
-        Session::start_with(
-            &exe,
-            msb_dir,
-            lock,
-            Some(msb),
-            Some(Path::new(SANDBOX_EXEC)),
-            helpers,
-        )
-    }
-
-    /// [`Session::start`], with EXE as pot-msb and SANDBOX as sandbox-exec.
     pub(crate) fn start_with(
         exe: &Path,
         msb_dir: &Path,
@@ -465,8 +450,9 @@ pub(crate) fn end_recorded_with(p: &impl Procs, record: &Path, poll: Duration) -
         for g in groups {
             let t = Target::new(g).map_err(|e| format!("the helpers' session {}: {e}", r.sid))?;
             // read again immediately before the signal (review L4): a group that emptied since it was listed, its id
-            // taken again, is skipped
-            if p.group(g)?.iter().all(|m| recorded_member(&r, m).is_ok()) {
+            // taken again, is skipped, as is one that emptied (review round 2, L-b)
+            let now = p.group(g)?;
+            if !now.is_empty() && now.iter().all(|m| recorded_member(&r, m).is_ok()) {
                 p.killpg(t);
             }
         }

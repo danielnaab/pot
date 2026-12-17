@@ -552,6 +552,8 @@ struct Fake {
     signals: std::cell::RefCell<Vec<String>>,
     /// Processes that appear in the group named, at its next read alone (its id taken again since it was listed).
     reused: std::cell::RefCell<Vec<(i32, P)>>,
+    /// Groups whose processes exit just before their next read (after the session was listed), which finds it empty.
+    exited: std::cell::RefCell<Vec<i32>>,
     /// Processes that appear after the first signal (forked meanwhile).
     forked: std::cell::RefCell<Vec<P>>,
 }
@@ -591,6 +593,12 @@ impl Procs for Fake {
             .collect())
     }
     fn group(&self, pgid: i32) -> Result<Vec<Member>, String> {
+        let mut exited = self.exited.borrow_mut();
+        if let Some(i) = exited.iter().position(|g| *g == pgid) {
+            exited.remove(i);
+            self.procs.borrow_mut().retain(|p| p.pgid != pgid);
+        }
+        drop(exited);
         let mut v: Vec<Member> = self
             .procs
             .borrow()
@@ -849,6 +857,25 @@ fn a_group_whose_id_was_taken_again_since_it_was_listed_is_skipped() {
     remove(&dir);
 }
 
+#[test]
+fn a_group_that_emptied_since_it_was_listed_is_not_signalled() {
+    let dir = scratch("sim-emptied");
+    // review round 2, L-b: group sim 3 listed with the session, its processes gone before the read just ahead of its
+    // signal; an empty group's every member is the run's, but it gets no killpg (its id may be taken by then)
+    let (path, _) = sim_record(&dir, &[(1, 1001)]);
+    let f = Fake::new(&[mine(1, 1001, 1), mine(3, 1003, 3)]);
+    f.exited.borrow_mut().push(sim(3));
+    end_recorded_with(&f, &path, Duration::ZERO).unwrap();
+    assert_eq!(f.signals(), [format!("killpg {}", sim(1))]);
+    assert_eq!(read_record(&path), Ok(Record::None));
+    // the live leader's teardown: the same
+    let f = Fake::new(&[mine(1, 1001, 1), mine(3, 1003, 3)]);
+    f.exited.borrow_mut().push(sim(3));
+    teardown_with(&f, sim(0), &mut || {}, Duration::ZERO).unwrap();
+    assert_eq!(f.signals(), [format!("killpg {}", sim(1))]);
+    remove(&dir);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // the record's helpers, for real
 
@@ -997,5 +1024,37 @@ fn a_client_registered_as_sandbox_exec_is_ended_with_the_session() {
     assert!(other.try_wait().unwrap().is_none());
     other.kill().unwrap();
     other.wait().unwrap();
+    remove(&dir);
+}
+
+/// Review round 2, L-d: the session `run` starts takes the sandbox-exec its Seatbelt starts clients with (the root's
+/// `sandboxExec`), not a fixed `/usr/bin/sandbox-exec`: a client of the configured one is registered and ended.
+#[test]
+fn the_session_takes_the_configured_sandbox_exec() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let dir = scratch("configured-sandbox");
+    let Some(msb) = crate::machine::tests::fake_msb(&dir) else {
+        return;
+    };
+    let Some(sandbox) = fake_sandbox(&dir) else { return };
+    let held = lock(&dir);
+    let seatbelt = crate::jail::Seatbelt::for_test(&sandbox, &msb, &dir);
+    seatbelt.start_session_with(&pot_msb(), &dir, &held, &[]).unwrap();
+    // sandbox-exec still when it is registered and when the session ends
+    let mut client = Command::new(&sandbox).args(["60000"]).arg(&msb).spawn().unwrap();
+    seatbelt.register(client.id());
+    std::thread::sleep(Duration::from_millis(300));
+    let s = seatbelt.session.lock().unwrap().take().unwrap();
+    s.end().unwrap();
+    let ended = client.try_wait().unwrap();
+    if ended.is_none() {
+        client.kill().unwrap();
+        client.wait().unwrap();
+    }
+    assert_eq!(
+        ended.and_then(|e| e.signal()),
+        Some(15),
+        "the configured sandbox-exec's client was not ended"
+    );
     remove(&dir);
 }

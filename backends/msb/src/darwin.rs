@@ -48,7 +48,8 @@ pub const PROFILE: &str = r#"(version 1)
 ; msb stop/ls/remove: proc_pidinfo and proc_pidfdinfo on the machine, which another msb command started
 (allow process-info-pidinfo process-info-pidfdinfo (target-signing-identifier (param "MSB_ID")))
 
-; sysctls that libc reads (no kern.proc.all: no listing every process)
+; sysctls that libc reads. No kern.proc.all, but kern.proc.pid.N lets msb walk pids and read each process's
+; kinfo_proc (command name, uid, ppid, any user's), never its arguments or environment (kern.procargs2 is denied)
 (allow sysctl-read
   (sysctl-name "hw.activecpu") (sysctl-name "hw.busfrequency_compat") (sysctl-name "hw.byteorder")
   (sysctl-name "hw.cacheconfig") (sysctl-name "hw.cachelinesize_compat") (sysctl-name "hw.cpufamily")

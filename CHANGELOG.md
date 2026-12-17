@@ -12,11 +12,11 @@ v2.14.0's `sandbox` on).
 - **The msb backend runs on Apple-silicon macOS** (dispatch clones, offline or with the network, `status.relay` and
   `git.fetch` over vsock). pot-msb reads the darwin root's config (and refuses the other OS's keys, each way); probe
   checks msb's signature and hypervisor entitlement, Hypervisor.framework and msb under Seatbelt, and lists no
-  `closure-store` there; every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP,
-  no other process's environment, no reads of the caller's files beyond the run's own and the names in each folder
-  above it: a guest that escapes into msb's VMM can list `~` and the other runs' folders); msb's sockets reach the run
-  folder through short links in `STATEDIR/m`; the helpers and the run's msb clients run under the helpers'
-  supervisor, and the VM's machine is found by its command line. Refused there: packages with no Linux build (only
+  `closure-store` there; every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP;
+  no other process's arguments or environment, though its name, uid and parent can be read; no reads of the caller's
+  files beyond the run's own and the names in each folder above it: a guest that escapes into msb's VMM can list `~`
+  and the other runs' folders); msb's sockets reach the run folder through short links in `STATEDIR/m`; the helpers
+  and the run's msb clients run under the helpers' supervisor, and the VM's machine is found by its command line. Refused there: packages with no Linux build (only
   the standard set's Linux builds run), the nix binding, `closure-store`, fixed files outside the guest store; the
   run's pot is not placed in the VM. Linux is unchanged. [macOS](docs/reference/msb.md#macos).
 - **A root on Apple-silicon macOS offers the msb backend's inputs.** mkRoot's `msb = { }` evaluates and builds on
@@ -50,12 +50,19 @@ v2.14.0's `sandbox` on).
 - **The msb backend under a stateDir reached through a link** (`/tmp` on macOS, a linked home): `prepare` refused
   every run, `a clone that is not the run folder's`, comparing pot's path of the clone with the run folder's resolved
   one. It now takes the run folder as the policy names it when that is the same folder.
-
+- **The msb backend's teardown from a killed supervisor's record on macOS** sent `killpg` to a group that had
+  emptied since the session was listed (every member of an empty group passed the check), so a group id taken again
+  meanwhile could be signalled. An empty group is skipped now, as the live supervisor's teardown already did.
+  [The helpers' supervisor (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
+- **The msb backend's helpers' supervisor on macOS takes the config's `sandboxExec`.** It accepted only msb clients
+  running `/usr/bin/sandbox-exec`, while `run` starts them with the root's `sandboxExec`; a root naming another one
+  had its clients refused, so the supervisor would not end them. It now takes the one the clients are started with.
+  [The helpers' supervisor (macOS)](docs/reference/msb.md#the-helpers-supervisor-macos).
 - **pot's Rust backends build on macOS.** `nix flake check` failed on aarch64-darwin: `pot-msb` and `pot-container`
   used calls only Linux has (pidfds, `mkfifoat`, its device numbers). Both build there now, and their tests pass. At
-  run time both stay Linux's: off Linux, pot-msb's `probe` still says `the msb backend runs on Linux only in this
-  release`, and the container backend, which mkRoot offers on Linux only, can't make its named pipe. The tests that
-  need Linux (`/proc`, pidfds, the holders' PID namespaces, the container's run folders, the msb `probe` transcripts)
+  run time the container backend stays Linux's: mkRoot offers it on Linux only, and off Linux it can't make its named
+  pipe. pot-msb runs on aarch64-darwin as well (Added: **The msb backend runs on Apple-silicon macOS**). The tests
+  that need Linux (`/proc`, pidfds, the holders' PID namespaces, the container's run folders, the msb `probe` transcripts)
   are compiled there only, and so is every test that runs a guest's script: those end with `kill -KILL -1`, and off
   Linux no PID namespace holds them. Nothing changes on Linux.
   [Test](docs/development.md#test).
@@ -78,7 +85,6 @@ v2.14.0's `sandbox` on).
   `/proc` to see whether a process runs ask `ps` there; until now several passed there without checking anything.
   The one for `PR_SET_PDEATHSIG` (a SIGKILLed broker takes its workers with it) is Linux's and skipped elsewhere.
   Nothing changes on Linux. [Test](docs/development.md#test).
-
 - **A repository with a flake, under nix's lazy trees.** pot found the repo kit's store copy of the flake directory
   in `nix flake metadata --json`'s `path`, which lazy trees (Determinate Nix's default) leave out, so a run whose
   repo kit pot builds from a flake (one at or above a submodule that `.gitmodules` at `HEAD` names) refused
