@@ -3647,7 +3647,7 @@ EOF
 # It runs in the EXIT trap, where errexit still applies: no command in it may fail it part-way (review round 3, M2),
 # so each one that can fail (a name file gone, a candidate exited, no txt entry) moves on to the next.
 msb_reap() {
-  local f n p
+  local f n p txt
   for f in "${msb_state:-$work/mstate}"/runs/*/msb/name; do
     [ -f "$f" ] || continue
     n=$(cat "$f" 2>/dev/null) || continue
@@ -3659,9 +3659,10 @@ msb_reap() {
         if [ "$sys" = aarch64-darwin ]; then
           [ -n "${msb_bin:-}" ] || continue
           for p in $(pgrep -U "$(id -u)" -f -- "machine .*--name $n( |\$)" 2>/dev/null); do
-            # any of its txt entries, not the first; exited, or none: not one (grep reads all of lsof's output, not
-            # -q, so lsof is never cut off by SIGPIPE, which pipefail would take for a failure)
-            /usr/sbin/lsof -a -p "$p" -d txt -Fn 2>/dev/null | grep -xF "n$msb_bin" >/dev/null || continue
+            # any of its txt entries, not the first; exited, or none: not one (lsof's whole output is read first, so
+            # no grep can cut lsof off with SIGPIPE, which pipefail would take for a failure)
+            txt=$(/usr/sbin/lsof -a -p "$p" -d txt -Fn 2>/dev/null) || continue
+            grep -qxF "n$msb_bin" <<<"$txt" || continue
             kill -KILL "$p" 2>/dev/null || true
           done
         else
