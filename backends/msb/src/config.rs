@@ -4,7 +4,6 @@
 //! (Apple silicon) Seatbelt, the short folder and the guest's own store paths, and each refuses the other's keys, so a
 //! config built for one OS fails closed on the other ([`platform_gaps`]).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -68,15 +67,12 @@ pub struct Config {
     pub bundle_max: Option<String>,
     /// macOS only (aarch64-darwin): the host's and the guest's store paths differ, so `git`, `tar` and `python` are the
     /// host's, and `sh`, `shell`, `env`, `cacert`, `terminfo`, `tzdir`, `mount`, `socat` and `shim` the guest's
-    /// (aarch64-linux). Each standard package's darwin store path, mapped to its Linux build: a run's `package` item
-    /// is carried out only when it is one of these (lead decision 2).
-    pub guest_packages: Option<BTreeMap<String, String>>,
-    /// git, tar and python in the guest (the seed's check, the collect; the shims' python).
+    /// (aarch64-linux builds, in the host's store too, as the root's dependencies). The guest's `/nix/store` is each
+    /// run's own (launch.json's `guestStore`), never the config's. git, tar and python in the guest (the seed's
+    /// check, the collect; the shims' python):
     pub guest_git: Option<String>,
     pub guest_tar: Option<String>,
     pub guest_python: Option<String>,
-    /// The host folder holding exactly the guest's closures, shared read-only as the guest's `/nix/store`.
-    pub guest_store: Option<String>,
     /// `/usr/bin/sandbox-exec`, which wraps every msb process in place of bubblewrap.
     pub sandbox_exec: Option<String>,
     /// The folder of short links for msb's sockets (the root's `stateDir` and `/m`; a leading `~` is the caller's
@@ -91,11 +87,9 @@ pub const LINUX_KEYS: &[&str] = &["bwrap", "kvm", "setpriv", "msbClosure"];
 
 /// The keys only a macOS config has.
 pub const MACOS_KEYS: &[&str] = &[
-    "guestPackages",
     "guestGit",
     "guestTar",
     "guestPython",
-    "guestStore",
     "sandboxExec",
     "shortDir",
     "msbSigningId",
@@ -112,11 +106,9 @@ pub fn platform_gaps(c: &Config, macos: bool) -> Vec<&'static str> {
         c.msb_closure.is_some(),
     ];
     let mac = [
-        c.guest_packages.is_some(),
         c.guest_git.is_some(),
         c.guest_tar.is_some(),
         c.guest_python.is_some(),
-        c.guest_store.is_some(),
         c.sandbox_exec.is_some(),
         c.short_dir.is_some(),
         c.msb_signing_id.is_some(),
@@ -396,7 +388,6 @@ pub fn read(path: Option<&Path>) -> Result<Config, String> {
         &mut cfg.setpriv,
         &mut cfg.net_closure,
         &mut cfg.shim_closure,
-        &mut cfg.guest_store,
         &mut cfg.sandbox_exec,
     ]
     .into_iter()
@@ -471,12 +462,22 @@ mod tests {
         std::fs::write(d.join("c.json"), r#"{"msb": "./bin/msb", "other": 1}"#).unwrap();
         let e = read(Some(&d.join("c.json"))).unwrap_err();
         assert!(e.ends_with("unknown field `other`"), "{e}");
+        // composition: the guest's packages are the run's own, its store the run's (launch.json's guestStore)
+        for gone in ["guestPackages", "guestStore"] {
+            std::fs::write(
+                d.join("c.json"),
+                format!(r#"{{"msb": "./bin/msb", "{gone}": {{}}}}"#),
+            )
+            .unwrap();
+            let e = read(Some(&d.join("c.json"))).unwrap_err();
+            assert!(e.ends_with(&format!("unknown field `{gone}`")), "{e}");
+        }
         std::fs::write(
             d.join("c.json"),
             // setpriv is a Linux config's (the nix relay's), refused on macOS
             if cfg!(target_os = "macos") {
                 r#"{"msb": "./bin/msb", "cpus": 4, "proxy": "./proxy.py", "broker": "./broker.py", "shim": "./shim.py",
-                "socat": "./socat", "netClosure": "./net.txt", "shimClosure": "./shim.txt", "guestStore": "./setpriv"}"#
+                "socat": "./socat", "netClosure": "./net.txt", "shimClosure": "./shim.txt", "sandboxExec": "./setpriv"}"#
             } else {
                 r#"{"msb": "./bin/msb", "cpus": 4, "proxy": "./proxy.py", "broker": "./broker.py", "shim": "./shim.py",
                 "socat": "./socat", "setpriv": "./setpriv", "netClosure": "./net.txt", "shimClosure": "./shim.txt"}"#
@@ -485,7 +486,7 @@ mod tests {
         .unwrap();
         let mut c = read(Some(&d.join("c.json"))).unwrap();
         if cfg!(target_os = "macos") {
-            c.setpriv = c.guest_store.take();
+            c.setpriv = c.sandbox_exec.take();
         }
         assert_eq!(c.msb.unwrap(), d.join("bin/msb").to_string_lossy());
         // the network's and the relays' keys, bwrap's names
@@ -514,7 +515,7 @@ mod tests {
         };
         let mac = Config {
             sandbox_exec: Some("/usr/bin/sandbox-exec".into()),
-            guest_packages: Some(BTreeMap::new()),
+            guest_git: Some("/g".into()),
             short_dir: Some("~/.local/state/pot/m".into()),
             ..Config::default()
         };
@@ -522,7 +523,7 @@ mod tests {
         assert_eq!(platform_gaps(&linux, false), Vec::<&str>::new());
         assert_eq!(
             platform_gaps(&mac, false),
-            ["guestPackages", "sandboxExec", "shortDir"]
+            ["guestGit", "sandboxExec", "shortDir"]
         );
         assert_eq!(platform_gaps(&mac, true), Vec::<&str>::new());
         let every = Config {
@@ -531,20 +532,13 @@ mod tests {
             guest_git: Some("/g".into()),
             guest_tar: Some("/t".into()),
             guest_python: Some("/p".into()),
-            guest_store: Some("/s".into()),
             msb_signing_id: Some("msb-1".into()),
             ..linux.clone()
         };
         assert_eq!(platform_gaps(&every, true), LINUX_KEYS);
         assert_eq!(
             platform_gaps(&every, false),
-            [
-                "guestGit",
-                "guestTar",
-                "guestPython",
-                "guestStore",
-                "msbSigningId"
-            ]
+            ["guestGit", "guestTar", "guestPython", "msbSigningId"]
         );
         assert_eq!(
             other_os("/c.json", &["bwrap"], true),
@@ -552,8 +546,8 @@ mod tests {
              one OS fails closed on the other"
         );
         assert_eq!(
-            other_os("/c.json", &["shortDir", "guestStore"], false),
-            "the backend's --config /c.json has macOS keys (shortDir, guestStore): this pot-msb is Linux's, and a \
+            other_os("/c.json", &["shortDir", "guestGit"], false),
+            "the backend's --config /c.json has macOS keys (shortDir, guestGit): this pot-msb is Linux's, and a \
              config built for one OS fails closed on the other"
         );
         // read refuses it, on this OS, for the other's keys

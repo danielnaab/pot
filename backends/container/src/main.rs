@@ -166,7 +166,22 @@ fn load(rundir: &Path) -> Result<(Policy, Launch), Refusal> {
         .map_err(|e| e.to_string())
         .and_then(policy::decode)
         .map_err(|e| Refusal::new(&p.context, format!("launch.json: {e}")))?;
+    other_system(&p, &l, &pot_backend::policy::host_system()).map_err(|m| Refusal::new(&p.context, m))?;
     Ok((p, l))
+}
+
+/// A run for another system than HOST (policy.json's `system`, launch.json's `guestStore`): the container runs the
+/// host's packages only, so either is refused (ignoring it would run packages this host can't).
+fn other_system(p: &Policy, l: &Launch, host: &str) -> Result<(), String> {
+    if let Some(s) = p.system.as_deref().filter(|s| *s != host) {
+        return Err(format!(
+            "the container backend runs packages built for this host ({host}), not {s}"
+        ));
+    }
+    if l.guest_store.is_some() {
+        return Err("launch.json names a guestStore, which the container backend does not use".into());
+    }
+    Ok(())
 }
 
 /// The context's name, for a refusal before or without a valid policy.
@@ -2626,6 +2641,34 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    /// Composition: a policy for another system, or a launch with a guest store, is refused; the host's is not.
+    #[test]
+    fn another_system_is_refused() {
+        let text = include_str!("../../../docs/reference/container/prepare.in/read-only/policy.json");
+        let mut v: serde_json::Value = serde_json::from_str(text).unwrap();
+        let l = |gs: Option<&str>| -> super::Launch {
+            serde_json::from_value(
+                serde_json::json!({ "argv": ["a"], "cwd": "/w", "home": "/h", "user": "u",
+                "group": "g", "uid": 1000, "gid": 100, "guestStore": gs }),
+            )
+            .unwrap()
+        };
+        let p = super::policy::parse(&v.to_string()).unwrap();
+        assert_eq!(super::other_system(&p, &l(None), "x86_64-linux"), Ok(()));
+        v["system"] = "x86_64-linux".into();
+        let p = super::policy::parse(&v.to_string()).unwrap();
+        assert_eq!(super::other_system(&p, &l(None), "x86_64-linux"), Ok(()));
+        assert_eq!(
+            super::other_system(&p, &l(None), "aarch64-linux").unwrap_err(),
+            "the container backend runs packages built for this host (aarch64-linux), not x86_64-linux"
+        );
+        assert!(
+            super::other_system(&p, &l(Some("/nix/store/x")), "x86_64-linux")
+                .unwrap_err()
+                .contains("guestStore")
+        );
+    }
+
     use super::*;
 
     #[test]

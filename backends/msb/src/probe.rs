@@ -23,9 +23,10 @@ pub const GUARANTEES: &[&str] = &[
     "closure-store",
 ];
 
-/// What every run proves on Apple-silicon macOS: [`GUARANTEES`] but `closure-store` (the macOS slice's lead decision
-/// 3: the guest's store is one share of the root's guest closures, the same for every run, not the run's own).
-/// `separate-kernel` rests there on Hypervisor.framework.
+/// What every run proves on Apple-silicon macOS: [`GUARANTEES`]. `separate-kernel` rests there on
+/// Hypervisor.framework; `closure-store` (composition) on the run's own guest store, launch.json's `guestStore`,
+/// shared as the guest's whole `/nix/store` once prepare has checked that it holds exactly the run's closure (with
+/// the config's base, guest, net and shim closures: plan.rs's `guest_store_gaps`).
 pub const MACOS_GUARANTEES: &[&str] = &[
     "separate-kernel",
     "own-netns",
@@ -33,6 +34,7 @@ pub const MACOS_GUARANTEES: &[&str] = &[
     "no-tiocsti",
     "local-listen",
     "same-path-clone",
+    "closure-store",
 ];
 
 /// The guarantees every run proves on this OS (MACOS: Apple silicon's).
@@ -44,19 +46,8 @@ pub fn base(macos: bool) -> &'static [&'static str] {
 /// Whether this pot-msb is macOS's (its config's paths are named by side, its confinement Seatbelt).
 pub const MACOS: bool = cfg!(target_os = "macos");
 
-/// Every guarantee this backend's probe can list on its OS (MACOS: [`known`] without `closure-store`). A policy that
-/// proves another is refused (plan.rs).
-#[must_use]
-pub fn known(macos: bool) -> Vec<&'static str> {
-    KNOWN
-        .iter()
-        .copied()
-        .filter(|g| !macos || *g != "closure-store")
-        .collect()
-}
-
 /// Every guarantee this backend's probe can list: [`GUARANTEES`] and `private-proxy` (the run's only way to the
-/// network is pot's proxy, over vsock). A policy that proves another is refused (plan.rs).
+/// network is pot's proxy, over vsock), on either OS. A policy that proves another is refused (plan.rs).
 pub const KNOWN: &[&str] = &[
     "separate-kernel",
     "own-netns",
@@ -72,8 +63,8 @@ pub const KNOWN: &[&str] = &[
 /// under a path of `netClosure`, which the guest's store then shares) and is the host's nix relay; and util-linux's
 /// setpriv (the nix relay's `--pdeathsig`; `setsid` beside it starts the guest's relays). With FILES, each must be a
 /// file on the host too; without (`prepare --print`), only the config is read: its keys and its closure files.
-/// On macOS socat is the guest's, a real file in the guest store, and there is
-/// no setpriv (no nix relay: the nix binding is refused there).
+/// On macOS socat is the guest's (an aarch64-linux build, which the host's store holds as the root's dependency), a
+/// real file there, and there is no setpriv (no nix relay: the nix binding is refused there).
 pub fn relay_gaps_on(cfg: &Config, files: bool, macos: bool) -> Vec<String> {
     let mut out = vec![];
     let keys: &[(&str, &Option<String>)] = if macos {
@@ -103,7 +94,7 @@ pub fn relay_gaps_on(cfg: &Config, files: bool, macos: bool) -> Vec<String> {
                 }
             }
         }
-        if files && !real_file(&guest_path(cfg, socat, macos)) {
+        if files && !real_file(socat) {
             out.push(format!("socat {socat} is not a real file (no link)"));
         }
     }
@@ -125,20 +116,11 @@ pub fn net_gaps_on(cfg: &Config, files: bool, macos: bool) -> Vec<String> {
     out
 }
 
-/// A guest program's path P as the host finds it: on macOS in the guest store (the guest's `/nix/store`), elsewhere P.
-#[must_use]
-pub fn guest_path(cfg: &Config, p: &str, macos: bool) -> String {
-    match (macos, &cfg.guest_store, p.strip_prefix("/nix/store/")) {
-        (true, Some(store), Some(rest)) => format!("{}/{rest}", store.trim_end_matches('/')),
-        _ => p.to_string(),
-    }
-}
-
 /// The broker's and the shims' programs (status.relay, git.fetch): python and broker.py run on the host; the shims run
 /// python and shim.py in the guest, so each, and python's real path, must be under a path of `shimClosure`, which the
 /// guest's store then shares; and every route's ([`relay_gaps_on`]).
 /// [`broker_gaps`] for MACOS or Linux: on macOS the shims' python is the guest's (`guestPython`), and it and the shim
-/// are files in the guest store.
+/// are files of the guest's builds (in the host's store, as the root's dependencies).
 pub fn broker_gaps_on(cfg: &Config, files: bool, macos: bool) -> Vec<String> {
     if macos {
         return broker_gaps_macos(cfg, files);
@@ -191,7 +173,7 @@ pub fn broker_gaps_on(cfg: &Config, files: bool, macos: bool) -> Vec<String> {
 }
 
 /// macOS's [`broker_gaps`]: python and broker.py on the host; guestPython and shim.py in the guest, each under a path
-/// of `shimClosure` (and with FILES, a file in the guest store, python's real path under `shimClosure` too).
+/// of `shimClosure` (and with FILES, a file, python's real path under `shimClosure` too).
 fn broker_gaps_macos(cfg: &Config, files: bool) -> Vec<String> {
     let mut out = host_files(
         &[
@@ -204,8 +186,8 @@ fn broker_gaps_macos(cfg: &Config, files: bool) -> Vec<String> {
     for (key, v) in [("guestPython", &cfg.guest_python), ("shim", &cfg.shim)] {
         match v {
             None => out.push(format!("no {key}")),
-            Some(f) if files && !is_file(&guest_path(cfg, f, true)) => {
-                out.push(format!("{key} {f} is not a file in the guest store"));
+            Some(f) if files && !is_file(f) => {
+                out.push(format!("{key} {f} is not a file"));
             }
             Some(_) => {}
         }
@@ -219,14 +201,13 @@ fn broker_gaps_macos(cfg: &Config, files: bool) -> Vec<String> {
                         .iter()
                         .any(|c| crate::plan::under(f, c.trim_end_matches('/')))
                 };
-                // python is a link in nixpkgs: its real path must be shared too, as the guest store holds it
-                let real_py = cfg.guest_python.as_deref().filter(|_| files).and_then(|p| {
-                    let store = cfg.guest_store.as_deref()?.trim_end_matches('/');
-                    let real = std::fs::canonicalize(guest_path(cfg, p, true)).ok()?;
-                    let store = std::fs::canonicalize(store).ok()?;
-                    let rest = real.strip_prefix(&store).ok()?;
-                    Some(format!("/nix/store/{}", rest.display()))
-                });
+                // python is a link in nixpkgs: its real path must be shared too
+                let real_py = cfg
+                    .guest_python
+                    .as_deref()
+                    .filter(|_| files)
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                    .map(|r| r.to_string_lossy().into_owned());
                 for (key, f) in [
                     ("guestPython", cfg.guest_python.clone()),
                     ("guestPython's real path", real_py),
@@ -371,9 +352,9 @@ fn plain(e: &std::io::Error) -> String {
 /// What clone mode, this slice's only mode, needs of the config.
 pub const CLONE_TOOLS: &str = "python, pins, msblook, git, tar, mount and guestClosure";
 
-/// The same on macOS, where git and tar are the host's and the guest's are named apart, in the guest store.
+/// The same on macOS, where git and tar are the host's and the guest's are named apart.
 pub const CLONE_TOOLS_MACOS: &str =
-    "python, pins, msblook, git, tar, mount, guestGit, guestTar, guestClosure and guestStore";
+    "python, pins, msblook, git, tar, mount, guestGit, guestTar and guestClosure";
 
 /// [`CLONE_TOOLS`] on this OS.
 #[must_use]
@@ -382,7 +363,7 @@ pub fn clone_tools_text() -> &'static str {
 }
 
 /// The clone's programs are named and each is a file (`guestClosure` a file of store paths); on macOS the guest's
-/// (mount, guestGit, guestTar) files in the guest store, a folder.
+/// (mount, guestGit, guestTar) too, aarch64-linux builds in the host's store.
 pub fn clone_tools(cfg: &Config) -> bool {
     clone_tools_on(cfg, MACOS)
 }
@@ -403,15 +384,7 @@ pub fn clone_tools_on(cfg: &Config, macos: bool) -> bool {
     if !macos {
         return host && file(&cfg.mount);
     }
-    let in_guest = |v: &Option<String>| {
-        v.as_deref()
-            .is_some_and(|f| std::path::Path::new(&guest_path(cfg, f, true)).is_file())
-    };
-    host && cfg.guest_store.as_deref().is_some_and(|s| {
-        pot_backend::files::is_real_dir(std::path::Path::new(s)) || std::path::Path::new(s).is_dir()
-    }) && [&cfg.mount, &cfg.guest_git, &cfg.guest_tar]
-        .into_iter()
-        .all(in_guest)
+    host && [&cfg.mount, &cfg.guest_git, &cfg.guest_tar].into_iter().all(file)
 }
 
 /// Run PROGRAM ARGS with an empty environment but `HOME` and `MSB_HOME`, a private folder of its own (removed after);
@@ -834,7 +807,7 @@ mod tests {
     }
 
     /// Lead decisions 1 and 3: the pinned signing identifier and the hypervisor entitlement; Hypervisor.framework;
-    /// macOS lists no closure-store, and a policy proving it is refused there.
+    /// composition: macOS lists closure-store (the run's own guest store), as Linux does.
     #[test]
     fn macos_signature_hypervisor_and_guarantees() {
         let id = "msb-55554944e6c7309cd30536eaadec7def3171b8a4";
@@ -861,31 +834,30 @@ mod tests {
         assert!(hv_gap("").is_some());
         assert_eq!(base(false), GUARANTEES);
         assert_eq!(base(true), MACOS_GUARANTEES);
-        assert!(!MACOS_GUARANTEES.contains(&"closure-store"));
-        assert!(known(false).contains(&"closure-store"));
-        assert!(!known(true).contains(&"closure-store") && known(true).contains(&"private-proxy"));
-        assert_eq!(
-            GUARANTEES
-                .iter()
-                .filter(|g| !MACOS_GUARANTEES.contains(g))
-                .collect::<Vec<_>>(),
-            [&"closure-store"]
-        );
+        assert!(MACOS_GUARANTEES.contains(&"closure-store"));
+        assert!(KNOWN.contains(&"closure-store") && KNOWN.contains(&"private-proxy"));
+        assert_eq!(MACOS_GUARANTEES, GUARANTEES);
     }
 
-    /// macOS's network and broker programs: socat, guestPython and shim.py the guest's, found in the guest store; no
-    /// setpriv; python and the proxy and broker the host's. The clone's guest tools are in the guest store too.
+    /// macOS's network and broker programs: socat, guestPython and shim.py the guest's (aarch64-linux builds the host's
+    /// store holds, found at their own paths: composition has no root-wide guest store); no setpriv; python and the
+    /// proxy and broker the host's. The clone's guest tools are files too.
     #[test]
+    #[allow(clippy::too_many_lines)] // each program, found and not
     fn macos_programs_are_found_by_side() {
         let (d, c) = tools("mac");
-        // the guest store: a copy of the guest's paths (net/, py/, pot/), under its own folder
+        // the guest's builds, as the host's store holds them (here under their own folder)
         let store = d.join("gstore");
-        std::fs::create_dir_all(store.join("n-socat/bin")).unwrap();
-        std::fs::create_dir_all(store.join("p-python/bin")).unwrap();
-        std::fs::create_dir_all(store.join("q-pot")).unwrap();
-        std::fs::create_dir_all(store.join("u-ul/bin")).unwrap();
-        std::fs::create_dir_all(store.join("g-git/bin")).unwrap();
-        std::fs::create_dir_all(store.join("t-tar/bin")).unwrap();
+        for sub in [
+            "n-socat/bin",
+            "p-python/bin",
+            "q-pot",
+            "u-ul/bin",
+            "g-git/bin",
+            "t-tar/bin",
+        ] {
+            std::fs::create_dir_all(store.join(sub)).unwrap();
+        }
         for f in [
             "n-socat/bin/socat",
             "p-python/bin/python3.13",
@@ -897,10 +869,11 @@ mod tests {
             std::fs::write(store.join(f), "").unwrap();
         }
         std::os::unix::fs::symlink("python3.13", store.join("p-python/bin/python3")).unwrap();
-        std::fs::write(d.join("gnet.txt"), "/nix/store/n-socat\n").unwrap();
-        std::fs::write(d.join("gshim.txt"), "/nix/store/p-python\n/nix/store/q-pot\n").unwrap();
+        let g = |f: &str| Some(store.join(f).to_string_lossy().into_owned());
+        let line = |f: &str| format!("{}\n", g(f).unwrap());
+        std::fs::write(d.join("gnet.txt"), line("n-socat")).unwrap();
+        std::fs::write(d.join("gshim.txt"), line("p-python") + &line("q-pot")).unwrap();
         let s = |f: &str| Some(d.join(f).to_string_lossy().into_owned());
-        let g = |f: &str| Some(format!("/nix/store/{f}"));
         let mac = Config {
             setpriv: None,
             socat: g("n-socat/bin/socat"),
@@ -908,29 +881,35 @@ mod tests {
             guest_python: g("p-python/bin/python3"),
             net_closure: s("gnet.txt"),
             shim_closure: s("gshim.txt"),
-            guest_store: Some(store.to_string_lossy().into_owned()),
             ..c.clone()
         };
         assert_eq!(net_gaps_on(&mac, true, true), Vec::<String>::new());
         assert_eq!(broker_gaps_on(&mac, true, true), Vec::<String>::new());
         assert!(guarantees_on(&mac, true).contains(&"private-proxy"));
-        assert!(!guarantees_on(&mac, true).contains(&"closure-store"));
-        assert_eq!(
-            guest_path(&mac, "/nix/store/n-socat/bin/socat", true),
-            format!("{}/n-socat/bin/socat", store.display())
-        );
-        assert_eq!(
-            guest_path(&mac, "/nix/store/n-socat/bin/socat", false),
-            "/nix/store/n-socat/bin/socat"
-        );
-        // not in the guest store
+        assert!(guarantees_on(&mac, true).contains(&"closure-store"));
+        // not there
         let missing = Config {
             shim: g("q-pot/gone.py"),
             ..mac.clone()
         };
         assert_eq!(
             broker_gaps_on(&missing, true, true),
-            ["shim /nix/store/q-pot/gone.py is not a file in the guest store"]
+            [format!("shim {} is not a file", g("q-pot/gone.py").unwrap())]
+        );
+        // python's real path must be under shimClosure too
+        std::fs::write(d.join("gshim.txt"), line("q-pot")).unwrap();
+        assert_eq!(
+            broker_gaps_on(&mac, true, true),
+            [
+                format!(
+                    "guestPython {} is not under a path of shimClosure",
+                    g("p-python/bin/python3").unwrap()
+                ),
+                format!(
+                    "guestPython's real path {} is not under a path of shimClosure",
+                    g("p-python/bin/python3.13").unwrap()
+                ),
+            ]
         );
         let none = Config {
             guest_python: None,
@@ -943,8 +922,8 @@ mod tests {
             ["no guestPython", "no shim", "no socat"]
         );
         assert_eq!(net_gaps_on(&none, false, true), ["no socat"]);
-        // the clone's tools: the host's files, the guest's in the guest store
-        std::fs::write(d.join("gclosure.txt"), "/nix/store/g-git\n").unwrap();
+        // the clone's tools: the host's files and the guest's
+        std::fs::write(d.join("gclosure.txt"), line("g-git")).unwrap();
         let clone = Config {
             pins: s("pot/proxy.py"),
             msblook: s("pot/proxy.py"),
@@ -957,10 +936,6 @@ mod tests {
             ..mac.clone()
         };
         assert!(clone_tools_on(&clone, true));
-        assert!(
-            !clone_tools_on(&clone, false),
-            "the guest's mount is no host file"
-        );
         assert!(!clone_tools_on(
             &Config {
                 guest_tar: g("t-tar/bin/gone"),
@@ -970,7 +945,7 @@ mod tests {
         ));
         assert!(!clone_tools_on(
             &Config {
-                guest_store: None,
+                guest_git: None,
                 ..clone.clone()
             },
             true
