@@ -2119,7 +2119,9 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   information only, never marked: `aarch64-linux: builds here (…)`, `none (…); what no cache has can't be built
   (docs/guides/linux-builder.md)` or `unknown (…)`. It reads Nix's `system`, `extra-platforms`, `builders` (an
   `@file` too) and `external-builders`, each alone, never the whole configuration; a run's failed build for the guest
-  reads the same to say `… needs builds for aarch64-linux, and this Nix has no Linux builder`. Not in `--json`.
+  reads the same to say `… needs builds for aarch64-linux, and this Nix has no Linux builder`. A hint: a builder
+  these settings do not show (whether Determinate Nix's native one shows is unchecked) builds all the same, so the
+  guide's check is a build. Not in `--json`.
   ([A Linux builder for the msb backend on macOS](../guides/linux-builder.md).)
 - `workspace` appears only inside a repository (it builds the repo kit, cached, for the system the default context's
   backend runs): its name and identity, its repo

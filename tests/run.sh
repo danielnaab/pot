@@ -3698,17 +3698,27 @@ msb_reap() {
   done
 }
 
-# no_macho STORE: no program under STORE/*/bin is a Mach-O file (64-bit, either byte order, or universal), and there
-# is one at least (a run's guest store on macOS, its out-link RUNDIR/msb-store)
+# no_macho STORE: no regular file anywhere under STORE is a Mach-O file (its first 4 bytes 32- or 64-bit magic, either
+# byte order, or universal: feedface, feedfacf, cefaedfe, cffaedfe, cafebabe), and it holds programs at least (a run's
+# guest store on macOS, its out-link RUNDIR/msb-store). One python pass reads 4 bytes of each file (some 20000);
+# cafebabe is also a Java class file's magic, which a guest store of Linux builds does not hold here
 no_macho() {
-  local f m n=0
-  for f in "$1"/*/bin/*; do
-    [ -f "$f" ] || continue
-    m=$(od -An -tx1 -N4 "$f" | tr -d ' \n')
-    case "$m" in cffaedfe|feedfacf|cafebabe) echo "a Mach-O file in the run's store: $f" >&2; return 1 ;; esac
-    n=$((n + 1))
-  done
-  [ "$n" -gt 0 ]
+  py -c '
+import os, sys
+magic = {bytes.fromhex(m) for m in ("feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe")}
+n = bins = 0
+for d, dirs, files in os.walk(os.path.realpath(sys.argv[1])):
+    for f in files:
+        p = os.path.join(d, f)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        with open(p, "rb") as h:
+            if h.read(4) in magic:
+                sys.exit(f"a Mach-O file in the run'"'"'s store: {p}")
+        n += 1
+        bins += os.path.basename(d) == "bin"
+sys.exit(0 if n and bins else "no program in the run'"'"'s store")
+' "$1"
 }
 
 sec_msb() {
@@ -4001,7 +4011,9 @@ EOF
   cd "$c"
 
   # macOS: a real kitsFor bundle for aarch64-linux (its runCommand an aarch64-linux derivation) needs a Linux builder:
-  # without one (pot doctor's builder row) the run is refused, naming the guide; with one, its tool runs in the guest
+  # with one, its tool runs in the guest; without one the run is refused, naming the guide. Decided by what the run
+  # does, not by pot doctor's builder row, which is a hint (Determinate's native builder may not show in the settings
+  # it reads: review round 1, L4)
   if [ -n "$mac" ]; then
     local b=$work/mk && mkdir -p "$b" && git_ -C "$b" init -q && cd "$b"
     cat > flake.nix <<EOF
@@ -4017,13 +4029,14 @@ EOF
     echo "# mk" > README.md
     by_hand smb && commit init && quiet nix flake lock && commit lock
     ran "msb: pot doctor's builder row" doctor_
-    if holds "aarch64-linux: none ("; then
-      refused "msb: a real kitsFor bundle for aarch64-linux, with no Linux builder" ml vm true
-      expect "is refused, naming the guide" holds "needs builds for aarch64-linux, and this Nix has no Linux builder: set one up (docs/guides/linux-builder.md), or run on the host"
-      echo "skip msb: a real kitsFor bundle for aarch64-linux in the VM: this Nix has no Linux builder (docs/guides/linux-builder.md)"
-    else
-      ran "msb: a real kitsFor bundle for aarch64-linux (this Nix has a Linux builder)" ml vm sh -c 'hello'
+    local row; row=$(grep -o 'aarch64-linux: [a-z ]*' <<<"$out" | head -1)
+    if out=$(ml vm sh -c 'hello' 2>&1); then
+      pass "msb: a real kitsFor bundle for aarch64-linux runs (this Nix built it; doctor's row: ${row:-?})"
       expect "its tool runs in the guest" has "Hello, world!"
+    else
+      expect "msb: a real kitsFor bundle for aarch64-linux, with no Linux builder: refused, naming the guide (doctor's row: ${row:-?})" \
+        holds "needs builds for aarch64-linux, and this Nix has no Linux builder: set one up (docs/guides/linux-builder.md), or run on the host"
+      echo "skip msb: a real kitsFor bundle for aarch64-linux in the VM: this Nix has no Linux builder (docs/guides/linux-builder.md)"
     fi
     cd "$c"
   fi

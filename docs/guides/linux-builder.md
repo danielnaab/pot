@@ -20,8 +20,8 @@ Without a builder:
 - **Needs a builder.** Any aarch64-linux derivation that the cache does not have. Even a trivial one needs it
   (`writeShellScriptBin`, `runCommand`, `buildEnv`). That includes:
   - **every repository's kits bundle** for the guest, `packages.aarch64-linux.pot-kits`. kitsFor builds it with
-    aarch64-linux `runCommand`s: a typical bundle has about 20 small derivations to build. This applies to the repo
-    kit and to each submodule kit's bundle;
+    aarch64-linux `runCommand`s: a typical bundle has about 20 small derivations to build. pot builds one bundle per
+    flake directory, and the repo kit and its submodule kits are all inside it;
   - a `msb.guestTools` entry or a `--package` attribute that the cache does not have: an overridden package, an
     overlay's, or a nixpkgs revision the cache has not built yet.
 
@@ -36,7 +36,25 @@ no aarch64-linux builder. Otherwise Nix's own error stands.
 
 ## Check
 
-`pot doctor` on a Mac has a `builder` row for the guest's system:
+A build is the check. This one builds a trivial aarch64-linux derivation that no cache has (its name holds the
+time), with nixpkgs' standard environment, which the cache has:
+
+```
+nix build --impure --no-link --print-out-paths --expr 'with (builtins.getFlake "nixpkgs").legacyPackages.aarch64-linux; runCommand "linux-builder-check-${toString builtins.currentTime}" { } "uname -m > $out"'
+```
+
+It plans `this derivation will be built` (one: the rest is cached). With a builder it prints a store path, and
+the file there says `aarch64`. Without one, Nix stops (Determinate Nix 3.15.2's words):
+
+```
+error: Cannot build '/nix/store/…-linux-builder-check-….drv'.
+       Reason: required system or feature not available
+       Required system: 'aarch64-linux' with features {}
+```
+
+`builtins.getFlake "nixpkgs"` takes nixpkgs from your flake registry.
+
+`pot doctor` on a Mac has a `builder` row for the guest's system, a hint:
 
 ```
 builder    aarch64-linux: none (no builder for aarch64-linux (system, extra-platforms, builders, external-builders)); what no cache has can't be built (docs/guides/linux-builder.md)
@@ -44,7 +62,9 @@ builder    aarch64-linux: none (no builder for aarch64-linux (system, extra-plat
 
 The row reads four Nix settings, one at a time (`nix config show KEY`): `system`, `extra-platforms`, `builders`
 (including the lines of an `@FILE` that exists) and `external-builders`. `builds here` means one of them names
-aarch64-linux.
+aarch64-linux. It can say `none` while builds work: whether Determinate Nix's native Linux builder shows in any of
+these settings has not been checked. pot refuses a run for want of a builder only after the build fails, so a row
+that says `none` never stops a build; trust the build above.
 
 To see what a repository's bundle would build, without building it, run this from the repository:
 
@@ -53,7 +73,7 @@ nix build --dry-run "path:$PWD#packages.aarch64-linux.pot-kits"
 ```
 
 `these N derivations will be built` lists what needs a builder. `these N paths will be fetched` lists what comes
-from the cache.
+from the cache. A bundle whose one kit has a cached tool plans 3 builds; a real repository's, about 20.
 
 ## Get a builder
 
@@ -73,7 +93,7 @@ FlakeHub signup is free.
 2. If it is not enabled, Determinate's troubleshooting page suggests logging out and in again
    (`determinate-nixd auth logout`, then `determinate-nixd auth login`), or restarting the daemon
    (`sudo launchctl kickstart -k system/systems.determinate.nix-daemon`).
-3. Check it with the build that page gives, or with `pot doctor`'s `builder` row.
+3. Check it with the build that page gives, or the one under [Check](#check).
 
 The builder VM's memory defaults to 8 GiB. `builder.memoryBytes` in determinate-nixd's configuration changes it.
 
@@ -127,6 +147,9 @@ Which machine, user and key to use is your choice. Mind that `trusted-users` is 
 
 - [msb: macOS](../reference/msb.md#macos); [core/pot.py](../../core/pot.py): `builder_capability`, `no_builder`, the
   doctor row
+- Checked on an Apple-silicon Mac with Determinate Nix 3.15.2 and no builder (2026-12-18, review round 1): the
+  check build above (one derivation planned; the error quoted) and a dry run of a one-kit `kitsFor` bundle for
+  aarch64-linux (3 derivations planned)
 - Probes on an Apple-silicon Mac with Determinate Nix 3.15.2 (2026-12-17, the composition slice): no builder
   configured; nixpkgs' aarch64-linux packages substitute with no builder; any uncached aarch64-linux derivation can't
   be built; a repository's `packages.aarch64-linux.pot-kits` needed 20 derivations built; a per-run store's cost
