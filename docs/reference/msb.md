@@ -6,11 +6,11 @@ status: draft
 pot's fourth backend, beside bubblewrap, Seatbelt and the [container backend](container.md): it carries out a run's
 [policy.json/1](../../contracts/policy-1.md) in a microVM of its own, booted by a pinned
 [microsandbox](https://github.com/superradcompany/microsandbox) (`msb` 0.8.5, its guest kernel Linux 6.12.118) under
-KVM, or on Apple-silicon macOS under Hypervisor.framework ([macOS](#macos), unreleased). The run's command runs under a kernel that is not the host's, so this backend proves `separate-kernel`, which no
+KVM, or on Apple-silicon macOS under Hypervisor.framework ([macOS](#macos), 0.14.0). The run's command runs under a kernel that is not the host's, so this backend proves `separate-kernel`, which no
 other backend does. It is a binary of its own behind the policy-1 contract (`backends/msb/`, the flake's
 `packages.pot-msb`), sharing the strict policy reader with the container backend (`backends/common/`, `pot-backend`).
 
-It runs dispatch clones only, on x86_64 Linux and (unreleased) Apple-silicon macOS. The clone goes into the VM over `msb exec`'s stdin (a tar) and its
+It runs dispatch clones only, on x86_64 Linux and (0.14.0) Apple-silicon macOS. The clone goes into the VM over `msb exec`'s stdin (a tar) and its
 commits come back over its stdout (git bundles), which the host validates and stages as it stages a bubblewrap
 clone's; the VM sees no host folder but the store paths it is given. Since its second slice (0.13.0; 0.12.0 was
 offline, with no bindings) the run's network goes through pot's proxy on the host, and the `status.relay`,
@@ -48,7 +48,7 @@ Then `pot vm CMD` runs CMD in a VM, in a dispatch clone of the repository. The r
 ([Inputs](#inputs)) and a `pot-backend-msb` wrapper, and adds `backends.msb = { kind = "msb"; program = …; }` to its
 manifest. Checked when the root evaluates ([Home-manager options](pot.md#home-manager-options)):
 
-- x86_64 Linux and Apple-silicon macOS (aarch64-darwin, unreleased): `nix/msb.nix` pins msb's build for each, by its
+- x86_64 Linux and Apple-silicon macOS (aarch64-darwin, 0.14.0): `nix/msb.nix` pins msb's build for each, by its
   sha256 in the release's `checksums.sha256`; the macOS one as shipped, its ad-hoc signature, hypervisor entitlement
   and signing identifier checked when it builds. Elsewhere, `pot.lib.mkRoot: msb: the msb backend's msb is pinned for
   x86_64-linux and aarch64-darwin only in this release (this root is aarch64-linux's)`. A pot-msb built for another
@@ -87,7 +87,7 @@ a cache: KVM's and msb's state change under one build ([Which backend](pot.md#wh
 | `proxy`, `broker`, `shim`, `socat`, `setpriv`, `netClosure`, `shimClosure` | The network's and the relays' programs (bwrap's names). pot's proxy and broker run on the host; the shims (python, `shim.py`) run in the guest under `shimClosure`; socat is a real file under `netClosure` (the guest's relays, and the host's nix relay under setpriv's `--pdeathsig`). `netClosure` joins the guest's store with any route, `shimClosure` with `status.relay` or `git.fetch` |
 | `cpus`, `memory`, `disk`, `maxDuration`, `bundleMax` | The VM's limits ([Limits](#limits)) |
 
-On macOS (aarch64-darwin, unreleased) the host and the guest have different store paths, so each shared name keeps
+On macOS (aarch64-darwin, 0.14.0) the host and the guest have different store paths, so each shared name keeps
 its meaning by side, and the config has no `msbClosure`, `kvm`, `bwrap` or `setpriv` (a Linux config has none of
 the keys below):
 
@@ -780,7 +780,7 @@ a hard link), with its message. `prepare` can run again, until `run` has made th
 
 ## macOS
 
-On Apple-silicon macOS (aarch64-darwin; unreleased) the backend runs the same verbs, the same clone round trip, the
+On Apple-silicon macOS (aarch64-darwin; 0.14.0) the backend runs the same verbs, the same clone round trip, the
 same guest scripts and, over vsock, the same proxy, `status.relay` and `git.fetch` as on Linux, with these
 differences. The macOS slice's design and review are in pot's development records; the transcripts are
 [msb/macos.md](msb/macos.md); `backends/msb/tests/vm/macos.rs` boots real VMs on a Mac (`POT_TEST_MSB`; GitHub's
