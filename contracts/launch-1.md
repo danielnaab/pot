@@ -64,7 +64,7 @@ backend leaves it as written and need not read it. **Backend**: added by a backe
 | `home` | absolute path | MUST | The run's `HOME`; `~/…` in the policy (state mounts, `env.set`, files) is under it. |
 | `user`, `group` | string | MUST | The caller's names: `USER`, `LOGNAME`, and the run's `passwd` and `group` entries. |
 | `uid`, `gid` | integer | MUST | The caller's ids: the run's user is the caller, never root. |
-| `closure` | list of store paths | MUST | The store paths the run sees when the backend proves `closure-store`: the root's, the bundles', `--package`'s and the kits' files' closures. A backend adds its own runtime's closure. With the `nix` binding, or inspect's `view`, the whole store is visible instead. |
+| `closure` | list of store paths | MUST | The store paths the run sees when the backend proves `closure-store`: the root's, the bundles', `--package`'s and the kits' files' closures. A backend adds its own runtime's closure. With the `nix` binding, or inspect's `view`, the whole store is visible instead. For a run whose policy names a `system` (policy.json/1: the msb backend on macOS), only that system's builds: the root manifest's `guest.<system>.closure`, the workspace bundles' (built for it), and the closure of the bundles themselves, the root's guest tools and `--package`'s; nothing of the root's own closure, root kits, kits' files, dir links or `argv`. |
 | `git` | `{ name?, email? }` | MUST | The host's `user.name` and `user.email`, each when set: the run's generated `~/.gitconfig` ([pot reference](../docs/reference/pot.md)), which signs nothing. |
 | `xdgRuntime` | `/run/user/<uid>` | Info | The caller's runtime folder. bubblewrap's inspect view keeps it empty; a backend whose view hides `/run` need not read it. |
 | `potBin` | absolute path, or `null` | MUST | This pot's `bin/`: bound read-only at `mounts.launcher` (policy.json/1), on the run's `PATH`, and the `pot trailer` hook in `~/.gitconfig` (when it is in the store). `null`: no launcher in the run. |
@@ -97,6 +97,7 @@ backend leaves it as written and need not read it. **Backend**: added by a backe
 | `rootRepo` | clone mode, of the root's repository | MUST | `true`: `after` flags changes to the root's files (`root_attention`). |
 | `grantsRel` | with `rootRepo`, when the grants file is inside it | MUST | The grants file's path in the repository, flagged too. |
 | `pins` | write access, a workspace in place (0.3.0) | MUST | Each in-place workspace's pins, which pot's core resolved at the run's start ([below](#pins)). |
+| `guestStore` | a run whose policy names a `system` | MUST | A store path, `/nix/store/<hash>-<name>`: a folder holding exactly the closure of `closure`, built by pot's core with the root's `guestStoreExpr` and kept by the run folder's `msb-store` link. The msb backend on macOS shares it as the guest's `/nix/store` and checks it is exactly that; it is required there and refused on Linux. pot writes it only for that backend, which refuses a field it does not know; bubblewrap, Seatbelt and the container backend refuse it (`launch.json names a guestStore, which the Seatbelt backend does not use`); a backend that ignored it would see `closure` alone, never more, so ignoring it can never widen a run. |
 
 ### pins
 
@@ -181,6 +182,7 @@ has its launch.json under the same name, from the same run; Seatbelt's was compo
 |---|---|
 | `work-bindings.json`, `git-fetch.json`, `pi-agent.json`, `work-siblings.json` | a top run in place: `hostTools`, `hostPot`, `pane`, a `closureCount` |
 | `dispatch-clone.json` | `clone`, with a scion |
+| `darwin-msb.json` | the msb backend on macOS: `guestStore`, the run's own guest store (derived from `dispatch-clone.json` by hand; `tests/run.sh msb` validates what its runs on a Mac write) |
 | `root-repo.json` | a clone of the root's repository: `rootRepo` |
 | `sibling.json` | a sibling: `siblingOf`, `depth` 1, empty `hookEnv` |
 | `hook.json` | a pre-commit hook's sibling: `hookEnv` with `GIT_INDEX_FILE` and `GIT_PREFIX` |

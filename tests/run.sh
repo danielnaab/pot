@@ -3665,8 +3665,11 @@ EOF
 # whose pot is killed recovered by pot runs, pot work under it refused, pot doctor's row, and no VM left; with the
 # network (vmnet) and a repo kit asking for example.com and nix, a run through pot's proxy and the nix relay.
 # On Apple-silicon macOS (aarch64-darwin, sysctl kern.hv_support 1) the same, with a short stateDir (msb's socket
-# paths go through its short links, 51 bytes at most), no nix relay (the nix binding is refused there), and the repo
-# kit's own package refused (refuse-only: only the root's standard set runs, as its Linux builds).
+# paths go through its short links, 51 bytes at most) and no nix relay (the nix binding is refused there); and
+# composition: each run's packages are aarch64-linux builds in a guest store of the run's own (--package hello, a
+# root's msb.guestTools, a repo kit's aarch64-linux bundle built with no Linux builder: a darwin build of Linux
+# paths), never a Mach-O file in it; a root kit's darwin tool and a repo kit's command (no launcher in the VM) gaps;
+# a real kitsFor bundle for aarch64-linux needs a Linux builder (refused without one, naming the guide).
 # It runs in the EXIT trap, where errexit still applies: no command in it may fail it part-way (review round 3, M2),
 # so each one that can fail (a name file gone, a candidate exited, no txt entry) moves on to the next.
 msb_reap() {
@@ -3693,6 +3696,32 @@ msb_reap() {
         fi ;;
     esac
   done
+}
+
+# no_macho STORE: no regular file anywhere under STORE is a Mach-O file (its first 4 bytes 32- or 64-bit magic, either
+# byte order: feedface, feedfacf, cefaedfe, cffaedfe; or universal, cafebabe or cafebabf then a count of
+# architectures below 20, as file(1) tells it from a Java class file's cafebabe and version, 45 or more), and it holds
+# programs at least (a run's guest store on macOS, its out-link RUNDIR/msb-store). One python pass reads 8 bytes of
+# each file (some 20000)
+no_macho() {
+  py -c '
+import os, sys
+thin = {bytes.fromhex(m) for m in ("feedface", "feedfacf", "cefaedfe", "cffaedfe")}
+fat = {bytes.fromhex(m) for m in ("cafebabe", "cafebabf")}
+n = bins = 0
+for d, dirs, files in os.walk(os.path.realpath(sys.argv[1])):
+    for f in files:
+        p = os.path.join(d, f)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        with open(p, "rb") as h:
+            b = h.read(8)
+            if b[:4] in thin or b[:4] in fat and len(b) == 8 and int.from_bytes(b[4:], "big") < 20:
+                sys.exit(f"a Mach-O file in the run'"'"'s store: {p}")
+        n += 1
+        bins += os.path.basename(d) == "bin"
+sys.exit(0 if n and bins else "no program in the run'"'"'s store")
+' "$1"
 }
 
 sec_msb() {
@@ -3729,17 +3758,24 @@ sec_msb() {
   by_hand smb && commit init
   local base && base=$(git_ rev-parse HEAD)
   local r=$work/mroot && mkdir -p "$r"
+  # macOS: a guest tool (msb.guestTools, from the guest's package set) and a root kit whose tool is a darwin build
+  local mguest="" mrootkit="" mctx=""
+  if [ -n "$mac" ]; then
+    mguest='guestTools = p: [ p.cowsay ];'
+    mrootkit='kits.mactool.tools = [ pkgs.hello ];'
+    mctx='contexts.vmk = { extends = "dispatch"; backend = "msb"; network = "none"; include = [ "mactool" ]; };'
+  fi
   cat > "$r/flake.nix" <<EOF
 {
   inputs.pot.url = "path:$pot";
   inputs.nixpkgs.follows = "pot/nixpkgs";
   outputs = { pot, nixpkgs, ... }: let pkgs = nixpkgs.legacyPackages.$sys;
     common = { inherit pkgs; name = "msb"; grantsFile = "$work/mgrants/grants.json"; stateDir = "$msb_state";
-      msb = { cpus = 1; memory = "1G"; disk = "2G"; }; }; in {
+      msb = { cpus = 1; memory = "1G"; disk = "2G"; $mguest }; $mrootkit }; in {
     packages.$sys = {
       # vm offline; vmnet with the kits' network and the root's nix binding (a grove-like repo's)
       pot = pot.lib.mkRoot (common // { contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; };
-        contexts.vmnet = { extends = "dispatch"; backend = "msb"; }; bindings.nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }; });
+        contexts.vmnet = { extends = "dispatch"; backend = "msb"; }; $mctx bindings.nix."*" = { via = "daemon-untrusted"; trustDaemon = true; }; });
       # a context under msb that is not a clone: refused when the root builds
       inplace = pot.lib.mkRoot (common // { contexts.vmw = { extends = "work"; backend = "msb"; }; });
     };
@@ -3830,6 +3866,24 @@ EOF
   expect "the side branch, into the scion's repository" test "$(git_ -C scions/smb log -1 --format=%s "refs/remotes/pot-$sid/side")" = vm-side
   expect "and the run is fetched" test "$(m_ runs "$sid" --json | jq -r '"\(.state) \(.clone.fetched | length)"')" = "exited 1"
 
+  # macOS, composition: --package and a root guest tool run in the guest from the run's own store, Linux builds alone
+  # (no Mach-O file in it); a root kit's darwin tool is a gap, refused naming it and its kit
+  if [ -n "$mac" ]; then
+    ran "msb: --package hello runs in the guest" ml vm --package hello sh -c 'hello; command -v hello'
+    expect "its aarch64-linux build" has "Hello, world!"
+    local pid_ && pid_=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
+    expect "the run's store holds no Mach-O file" no_macho "$st/$pid_/msb-store"
+    expect "its policy names the guest's system" jq -e '.system == "aarch64-linux"' "$st/$pid_/policy.json"
+    expect "its launch.json the run's store" test "$(jq -r .guestStore "$st/$pid_/launch.json")" = "$(readlink "$st/$pid_/msb-store")"
+    ran "msb: a root's guest tool (msb.guestTools) runs in the guest" ml vm sh -c 'cowsay moo; command -v cowsay'
+    expect "cowsay, pkgsLinux's" has "< moo >"
+    local tid_ && tid_=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
+    expect "and no Mach-O file in its store" no_macho "$st/$tid_/msb-store"
+    refused "msb: a root kit's darwin tool" ml vmk true
+    expect "is a gap, naming its package and kit" holds "the msb backend does not carry out yet: a package built for macOS ("
+    expect "from kit root:mactool, not in the run's Linux store" holds "from kit root:mactool): not in the run's Linux store"
+  fi
+
   # a detached dispatch whose pot is killed with its process group (SIGKILL), once its command has committed: the
   # next pot runs recovers it (the VM's commits collected and staged)
   ran "msb: a detached run to kill" m_ vm --detach sh -c 'git -c user.name=t -c user.email=t@e commit -q --allow-empty -m crash && echo committed && sleep 300'
@@ -3871,22 +3925,40 @@ EOF
   # run under vmnet: the allowed host reached through pot's proxy, nix evaluating through the host's daemon, a host not
   # asked for refused, named on the exit line and in the run's record; its discard removes msb/
   local n=$work/mn && mkdir -p "$n" && git_ -C "$n" init -q && cd "$n"
-  # macOS: no nix relay, and the kit's own curl has no Linux build there: the network alone, the standard set's curl
-  local mkit='requests.capabilities = [ { name = "nix"; } ];
-        tools = [ pkgs.curl ];'
-  [ -z "$mac" ] || mkit=""
-  cat > flake.nix <<EOF
+  # macOS: no nix relay; the kit's bundle for the guest (packages.aarch64-linux.pot-kits) is the builder-free fixture:
+  # kitsFor's own bundle as a darwin build (its runCommand, buildEnv and closureInfo darwin's) whose contents are
+  # aarch64-linux builds from the binary cache (hello; the wrappers' bash, coreutils and grep), so it builds on a Mac
+  # with no Linux builder; its aarch64-darwin bundle asks the same (pot grant reads it, under the default context)
+  if [ -n "$mac" ]; then
+    cat > flake.nix <<EOF
+{
+  inputs.pot.url = "path:$pot";
+  outputs = { pot, ... }: let
+    d = pot.inputs.nixpkgs.legacyPackages.aarch64-darwin; l = d.pkgsLinux;
+    kit = p: { requests.network = [ "example.com" ]; tools = [ p.hello ]; commands.greet.program = "\${p.hello}/bin/hello"; };
+    bundle = pkgs: p: pot.lib.pot.kitsFor { inherit pkgs; self = { kit = kit p; file = "flake.nix (fixture)"; };
+      files = [ "scions" ]; };
+  in {
+    packages.aarch64-darwin.pot-kits = bundle d d;
+    packages.aarch64-linux.pot-kits = bundle (d // { inherit (l) bash coreutils gnugrep; }) l;
+  };
+}
+EOF
+  else
+    cat > flake.nix <<EOF
 {
   inputs.pot.url = "path:$pot";
   outputs = { pot, ... }: {
     packages.$sys.pot-kits = let pkgs = pot.inputs.nixpkgs.legacyPackages.$sys; in pot.lib.pot.kitsFor {
       inherit pkgs;
-      self = { kit = { requests.network = [ "example.com" ]; $mkit }; file = "flake.nix (fixture)"; };
+      self = { kit = { requests.network = [ "example.com" ]; requests.capabilities = [ { name = "nix"; } ];
+        tools = [ pkgs.curl ]; }; file = "flake.nix (fixture)"; };
       files = [ "scions" ];
     };
   };
 }
 EOF
+  fi
   # a flake repo kit is read where a submodule is (pot-kits/1's flake directory)
   echo "# vmnet" > README.md
   by_hand smb && commit init && quiet nix flake lock && commit lock
@@ -3906,18 +3978,20 @@ EOF
   else
     expect "it records the kit's network and nix" jq -e '.grants["repo:fake.example/mn"].requests | index("capability nix") and index("network example.com:443")' "$work/mgrants/grants.json"
   fi
-  # macOS, refuse-only: a repo kit's bundle (pot-kits) is a darwin build with no Linux one, so a run under it is
-  # refused, naming it; the network is then the run's own --net, in the vm repository, through the standard set's curl
-  local netflag=()
+  # macOS: a run under the repo kit gets its aarch64-linux bundle: the kit's tool runs in the guest; its command's
+  # wrapper finds no launcher in the VM (pot puts none there) and exits 126, saying so (a gap of this release)
   if [ -n "$mac" ]; then
-    refused "msb: a run under a repo kit (macOS: its bundle is a darwin build)" ml vmnet true
-    expect "is refused, naming the kit's package built for macOS" holds "the msb backend does not carry out yet: a package built for macOS ("
-    expect "and its kit" holds "-pot-kits, from kit repo:fake.example/mn)"
-    cd "$c"
-    netflag=(--net example.com)
+    # shellcheck disable=SC2016 # the run's shell expands them
+    ran "msb: a run under a repo kit (macOS: its aarch64-linux bundle, built with no Linux builder)" ml vmnet sh -c 'hello; command -v hello; greet; echo "greet=$?"'
+    expect "runs the kit's tool in the guest" has "Hello, world!"
+    expect "a repo kit's command exits 126 in the VM" has "greet=126"
+    expect "saying why" holds "pot: greet: this run's launcher (/run/pot/launcher) is missing, so its children table can't be reached: run greet on the host"
+    local kid_ && kid_=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | head -1)
+    expect "its bundle is in the run's closure, so in its store" jq -e '.closure | map(select(endswith("-pot-kits"))) | length == 1' "$st/$kid_/launch.json"
+    expect "and no Mach-O file in that store" no_macho "$st/$kid_/msb-store"
   fi
   # shellcheck disable=SC2016 # the run's shell expands them
-  ran "msb: a run with the network and nix (vmnet)" ml vmnet "${netflag[@]}" sh -c 'curl -sS -o /dev/null --max-time 20 -w "allowed=%{http_code}\n" https://example.com/
+  ran "msb: a run with the network and nix (vmnet)" ml vmnet sh -c 'curl -sS -o /dev/null --max-time 20 -w "allowed=%{http_code}\n" https://example.com/
     if command -v nix >/dev/null; then echo "eval=$(nix eval --expr 1+1)"; fi
     curl -sS -o /dev/null --max-time 20 -w "denied=%{http_connect}\n" https://example.org/ 2>/dev/null
     git -c user.name=t -c user.email=t@e -c commit.gpgsign=false commit -q --allow-empty -m vm-net; echo "proxy=$HTTPS_PROXY"'
@@ -3938,6 +4012,37 @@ EOF
   ran "msb: its discard (vmnet)" m_ review "$nid" --discard
   expect "removes its msb folder, the helpers' sockets with it" test ! -e "$st/$nid/msb"
   cd "$c"
+
+  # macOS: a real kitsFor bundle for aarch64-linux (its runCommand an aarch64-linux derivation) needs a Linux builder:
+  # with one, its tool runs in the guest; without one the run is refused, naming the guide. Decided by what the run
+  # does, not by pot doctor's builder row, which is a hint (Determinate's native builder may not show in the settings
+  # it reads: review round 1, L4)
+  if [ -n "$mac" ]; then
+    local b=$work/mk && mkdir -p "$b" && git_ -C "$b" init -q && cd "$b"
+    cat > flake.nix <<EOF
+{
+  inputs.pot.url = "path:$pot";
+  outputs = { pot, ... }: {
+    packages.aarch64-linux.pot-kits = let pkgs = pot.inputs.nixpkgs.legacyPackages.aarch64-linux; in pot.lib.pot.kitsFor {
+      inherit pkgs; self = { kit.tools = [ pkgs.hello ]; file = "flake.nix (fixture)"; }; };
+  };
+}
+EOF
+    # a flake repo kit is read where a submodule is (pot-kits/1's flake directory)
+    echo "# mk" > README.md
+    by_hand smb && commit init && quiet nix flake lock && commit lock
+    ran "msb: pot doctor's builder row" doctor_
+    local row; row=$(grep -o 'aarch64-linux: [a-z ]*[a-z]' <<<"$out" | head -1)
+    if out=$(ml vm sh -c 'hello' 2>&1); then
+      pass "msb: a real kitsFor bundle for aarch64-linux runs (this Nix built it; doctor's row: ${row:-?})"
+      expect "its tool runs in the guest" has "Hello, world!"
+    else
+      expect "msb: a real kitsFor bundle for aarch64-linux, with no Linux builder: refused, naming the guide (doctor's row: ${row:-?})" \
+        holds "needs builds for aarch64-linux, and this Nix has no Linux builder: set one up (docs/guides/linux-builder.md), or run on the host"
+      echo "skip msb: a real kitsFor bundle for aarch64-linux in the VM: this Nix has no Linux builder (docs/guides/linux-builder.md)"
+    fi
+    cd "$c"
+  fi
 
   expect "msb: every policy.json validates" policies_valid "$msb_state"
   expect "msb: every launch.json validates" launches_valid "$msb_state"

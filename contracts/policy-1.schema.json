@@ -190,6 +190,11 @@
           }
         }
       }
+    },
+    "system": {
+      "description": "The system the run's packages are built for, written only when it is not the root's (the msb backend on macOS: its guest's, aarch64-linux). Absent: the root's own system.",
+      "type": "string",
+      "pattern": "^[a-z0-9_]+-[a-z0-9_]+$"
     }
   },
   "allOf": [

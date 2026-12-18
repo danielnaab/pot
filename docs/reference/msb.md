@@ -55,12 +55,11 @@ manifest. Checked when the root evaluates ([Home-manager options](pot.md#home-ma
   OS proves nothing: `the msb backend runs on Linux and Apple-silicon macOS only in this release`; each OS's
   pot-msb refuses a config built for the other (`the backend's --config C has a Linux key (bwrap): this pot-msb is
   macOS's, and a config built for one OS fails closed on the other`).
-- On macOS the guest is aarch64-linux, and every program it runs is the root's nixpkgs' aarch64-linux build
-  (`pkgs.pkgsLinux`), from the binary cache: no Linux builder is needed. What pot makes for the guest is built on
-  the Mac: the image, the closure lists and the guest store, one folder of exactly those closures (cloned, not
-  copied, on APFS), which the VM sees as its `/nix/store` through one read-only share. It is the root's, the same
-  for every run, so `closure-store` is not claimed on macOS. The root's `tools`, kits' packages and `--package` have
-  no Linux build there: only the standard set's ([Inputs](#inputs): `guestPackages`).
+- On macOS the guest is aarch64-linux, and every program it runs is an aarch64-linux build: core resolves each run's
+  packages for the guest's system ([Composition on macOS](#composition-on-macos)) and builds the run's own guest
+  store, one folder holding exactly the run's closure, which the VM sees as its `/nix/store` through one read-only
+  share; so `closure-store` is claimed on macOS too. What is cached for aarch64-linux needs no Linux builder; a
+  repository's kits bundle and anything else uncached need one ([A Linux builder](../guides/linux-builder.md)).
 - Never the default backend, which runs every context: `pot.lib.mkRoot: defaultBackend = "msb": the msb backend runs
   dispatch clones only, …`. A context under it that is not a clone fails when the root builds: `the root's contexts:
   vm: backend = "msb" runs dispatch clones only: give mode = "clone" (or extends = "dispatch")`.
@@ -100,9 +99,10 @@ the keys below):
 | `shortDir` | host | The root's `stateDir` and `/m` (`~/.local/state/pot/m`, `~` as the root gives it): the folder of short links for msb's sockets (macOS refuses socket paths of 104 bytes or more) |
 | `sh`, `shell`, `env`, `cacert`, `terminfo`, `tzdir`, `mount`, `socat`, `shim` | guest (aarch64-linux) | As on Linux, the guest's builds; `shim` is pot's `shim.py`, run by `guestPython` |
 | `guestGit`, `guestTar`, `guestPython` | guest | git and tar in the guest (the seed's check, the collect) and the shims' python |
-| `baseClosure`, `guestClosure`, `netClosure`, `shimClosure` | guest | Closure lists of the guest's programs: the base set, git, tar and util-linux, socat, and python with pot's sources |
-| `guestStore` | host folder, guest `/nix/store` | One folder holding exactly the union of those closures and `guestPackages`' builds, shared read-only as the guest's `/nix/store` |
-| `guestPackages` | both | Each standard package's darwin store path, mapped to the aarch64-linux build of the same nixpkgs attribute: a run's `package` item is carried out only when it is one of these |
+| `baseClosure`, `guestClosure`, `netClosure`, `shimClosure` | guest | Closure lists of the guest's programs: the base set, git, tar and util-linux, socat, and python with pot's sources. Each is in every run's guest store |
+
+The guest's `/nix/store` is not the config's: it is launch.json's `guestStore`, the run's own
+([Composition on macOS](#composition-on-macos)).
 
 ### Limits
 
@@ -773,8 +773,9 @@ msb`), an unknown guarantee, kind or field, a reserved or unknown capability, an
   folder's (X, not Y)`), more than one workspace's clone, and launch.json without the clone's base (`launch.json names
   no clone base (clone.base)`) or with an odd scion.
 
-On macOS, also: a package with no Linux build, the nix binding, `closure-store`, a fixed file outside the guest store
-and a short folder too long for msb's sockets ([Refusals on macOS](#refusals-on-macos)). It stops the run, as bwrap does and not as a gap, on a pin `pins.py clone` refuses (a link,
+On macOS, also: a policy whose `system` is not aarch64-linux, a guest store that is missing or does not hold exactly
+the run's closure, a package or a guest program outside it, the nix binding, a fixed file outside it and a short
+folder too long for msb's sockets ([Refusals on macOS](#refusals-on-macos)). It stops the run, as bwrap does and not as a gap, on a pin `pins.py clone` refuses (a link,
 a hard link), with its message. `prepare` can run again, until `run` has made the VM.
 
 ## macOS
@@ -787,7 +788,56 @@ macOS runners can't run nested VMs, so only on a Mac).
 
 **Opting in.** As on Linux, mkRoot's `msb = { }` and a clone context; the root builds the darwin config
 ([Inputs](#inputs)): host programs (darwin) and guest programs (the root's nixpkgs' aarch64-linux builds, from the
-binary cache) named apart, the guest store, `guestPackages`, `sandboxExec`, `shortDir` and `msbSigningId`.
+binary cache) named apart, `sandboxExec`, `shortDir` and `msbSigningId`; and the root's manifest names the guest's
+system, the expression each run's guest store is built from and the guest's packages
+([Composition on macOS](#composition-on-macos)).
+
+### Composition on macOS
+
+Each run's packages are built for the system the guest runs, aarch64-linux; the host's darwin builds never reach the
+VM. mkRoot on aarch64-darwin writes into the root's manifest `backends.msb.system = "aarch64-linux"`,
+`backends.msb.guestStoreExpr` (a `.nix` file that evaluates no nixpkgs) and a `guest."aarch64-linux"` table: the
+standard set's Linux builds, the closure every VM run holds (the standard set and the backend's guest programs) and
+the root's guest tools ([pot: mkRoot's `msb`](pot.md#home-manager-options)). For a run under the msb backend, core resolves every
+source for that system ([pot: Which backend](pot.md#which-backend)):
+
+| Source | In a run on macOS |
+|---|---|
+| The standard set | `guest."aarch64-linux".standard` |
+| The root's tools | `msb.guestTools = pkgs: [ … ]`, a function of the guest's package set, in place of `tools` (the Mac's); each realised when a run needs it (its `.drv`, which the root package's runtime closure keeps, root.json's and not `closure`, the root closure Seatbelt reads, adding the tools' build graph, `.drv` files and small sources, about 1.5 MB for hello, to the generation; built for its output; when that `.drv` is gone or its build fails, the output by its path from a binary cache; else a refusal naming it); one with no aarch64-linux build, unfree or broken is a refusal naming it (`the root's guest tool NAME is not available for aarch64-linux (meta.platforms): take it out of msb.guestTools, or run on the host`) |
+| `--package NAME` | the root's nixpkgs' `legacyPackages.aarch64-linux.NAME` |
+| A repo kit and its submodule kits | the flake directory's one bundle, `packages.aarch64-linux.pot-kits` (kitsFor's, as on Linux; the submodule kits are inside it); its packages and files' sources named by plain store-path strings have their closures added, as on Linux |
+| The root's `repoKits` | gaps: their packages and files are the root's darwin builds, merged into the repo kit (below) |
+| Root kits | unchanged: their packages and files are darwin builds, gaps (below) |
+
+The policy names the system (`"system": "aarch64-linux"`, [policy-1](../../contracts/policy-1.md); a policy whose
+packages are the root's own system names none). launch.json's `closure` is Linux builds alone: the guest's closure,
+each bundle's closure and the bundles themselves, and the closures of the guest tools, `--package` and the store
+paths a bundle's `kit.json` names; nothing of the root's darwin closure, root kits, the root's `repoKits`, other
+files, folder links or argv. Core then builds the run's guest store from it,
+`nix build --impure --out-link RUNDIR/msb-store --expr 'import EXPR { list = FILE; }'` with the root's
+`guestStoreExpr`: a darwin derivation that clones each path of the closure into one folder (`cp -a --reflink=auto`:
+APFS clones, about 5 MB of disk), named in launch.json's `guestStore` ([launch-1](../../contracts/launch-1.md)).
+A package set seen for the first time costs about 9 to 12 s (Nix hashes every byte of the copy); a set built
+before costs about 1 s (core caches it by the closure's digest, and Nix has it). The out-link is its GC root, gone
+with the run folder. Determinate Nix's `always-allow-substitutes` makes Nix ask the caches for each new store's
+narinfo first ([A Linux builder: Notes](../guides/linux-builder.md#notes)).
+
+The backend checks it before any VM: `guestStore` is a store path (`/nix/store/`, 32 characters of Nix's base32,
+`-NAME`), a folder (never a link) at its real path, whose entries are exactly the store paths of launch.json's
+`closure` and of the config's `baseClosure`, `guestClosure`, `netClosure` and `shimClosure`, in both directions:
+the net and shim closures are in every run's store, with or without a route or shim, since core builds the store
+before the backend decides the routes. Every `package` item, fixed file's source and guest program the config names
+must be in it. So the run's `/nix/store` is exactly its closure: **`closure-store`** is claimed on macOS.
+
+What needs a Linux builder: anything uncached for aarch64-linux, above all every repository's kits bundle (kitsFor's
+derivations are aarch64-linux's). Without one, the run is refused before any VM: `pot (CTX): the repo kit
+(path:…#packages.aarch64-linux.pot-kits) needs builds for aarch64-linux, and this Nix has no Linux builder: set one
+up (docs/guides/linux-builder.md), or run on the host` (likewise `--package NAME` and `the root's guest tool NAME`).
+pot decides it from Nix's settings (`system`, `extra-platforms`, `builders` and an `@FILE` of it, Determinate Nix's
+`external-builders`), never from Nix's error text; where they show a builder, or can't be read, Nix's own error
+stands. `pot doctor` shows the same reading as its `builder` row. pot never configures a builder
+([A Linux builder](../guides/linux-builder.md)).
 
 ### Probe on macOS
 
@@ -797,13 +847,12 @@ with an empty environment but `HOME` and `MSB_HOME`; msb's code signature (`/usr
 its identifier is `msbSigningId` (`msb's signing identifier is X, not the pinned Y`) and it carries
 `com.apple.security.hypervisor` (a re-signed copy loses it); `sysctl kern.hv_support` is 1 (`this Mac has no
 Hypervisor.framework support …`); `msb --version` again under the backend's Seatbelt profile; the clone's tools
-(`python, pins, msblook, git, tar, mount, guestGit, guestTar, guestClosure and guestStore`: the guest's found in
-the guest store); the short folder within macOS's socket limits, and when it is there, the caller's alone. It lists
-`separate-kernel`, `own-netns`, `own-pidns`, `no-tiocsti`, `local-listen` and `same-path-clone`, and
-`private-proxy` with the network's programs (python and the proxy on the host; socat a real file in the guest store
-under `netClosure`; no setpriv). **Not `closure-store`**: the guest's `/nix/store` is one read-only share of the
-root's guest store, the union of its guest closures, the same for every run, not the run's own closure (the container
-backend withholds it for the same shape). `separate-kernel` rests on Hypervisor.framework: every run still compares
+(`python, pins, msblook, git, tar, mount, guestGit, guestTar and guestClosure`: the guest's found at
+their own store paths); the short folder within macOS's socket limits, and when it is there, the caller's alone. It
+lists `separate-kernel`, `own-netns`, `own-pidns`, `no-tiocsti`, `local-listen`, `same-path-clone` and
+`closure-store` (the run's own guest store, checked at `prepare`: [Composition on macOS](#composition-on-macos)), and
+`private-proxy` with the network's programs (python and the proxy on the host; socat a real file under
+`netClosure`; no setpriv). `separate-kernel` rests on Hypervisor.framework: every run still compares
 the guest's boot id with the host's, here `kern.bootsessionuuid`, which a Linux guest's can't match, so the check is
 kept uniform but proves nothing on macOS; the guest's kernel release must still be `guestKernel`.
 
@@ -811,22 +860,39 @@ kept uniform but proves nothing on macOS; the guest's kernel release must still 
 
 Beside [Linux's](#refusals), in the gaps' words ([transcripts](msb/macos.md#refusals)):
 
-- `a package built for macOS (PATH, from SOURCE): the msb backend on macOS runs the root's standard set only, as its
-  Linux builds`: a `package` item is carried out only when its darwin path is one of the root's standard set
-  (`guestPackages`), as that package's Linux build, on `PATH` and in `POT_TOOLS`. A root's `tools`, kits' packages,
-  the workspace's tools bundle and `--package` have no Linux build here and are refused (composition for the guest's
-  system is the next slice). SOURCE names the item's sources: `the root's tools`, `kit K`, `--package`.
+- `packages built for the host (policy.json names no system: the msb backend on macOS runs packages built for
+  aarch64-linux only)`, and `packages built for S (…)` for another system.
+- `no guest store (launch.json names no guestStore: on macOS pot builds each run's own)`, `a guest store that is not
+  a store path (P)`, `the guest store P is a link` (or `is not a folder`, `is not its real path (R)`), and `the guest
+  store P (it does not hold exactly the run's closure: N missing, as X; M more, as Y)`.
+- `a package built for macOS (PATH, from SOURCE): not in the run's Linux store (the msb backend on macOS runs
+  packages built for aarch64-linux only)`: a `package` item is carried out when it is in the run's store, on `PATH`
+  and in `POT_TOOLS` as the policy names it. In practice this is a **root kit's** tool, a darwin build (root kits
+  are not resolved for the guest's system in this release). SOURCE names the item's sources: `kit root:K`, `the
+  root's tools`, `--package`. A darwin build can reach the run's closure, and so its store, too (a producer's
+  `kit.json` naming it, a bundle's closure), where pot-msb's check would pass: so core, before it builds the run's
+  store, reads the first bytes of each `package` item's `bin/` entries (a link followed only within `/nix/store`;
+  nothing run) and refuses the run with this gap on a Mach-O file (thin or universal magic; a Java class file's
+  `cafebabe` is told apart, as file(1) does). It looks at packages' `bin/` only: a darwin library or other file
+  elsewhere is not refused, and fails in the guest (an exec format error). A package not in the host's store, or
+  whose `bin/` can't be listed, is refused as well (`a package not in this host's store (PATH, from SOURCE)`, `a
+  package whose bin/ could not be read (PATH, from SOURCE)`), never passed unread.
+- `the guest's KEY (PATH: not in the run's guest store, the closures of launch.json and the config)`: a guest
+  program the config names (`sh`, `shell`, `env`, `cacert`, `terminfo`, `tzdir`, `mount`, `guestGit`, `guestTar`,
+  `socat`, `shim`, `guestPython`) outside the run's store: the guest could not run it.
 - `a nix binding (the msb backend on macOS has no nix relay)`: a relay would need Linux builds. pot's core only
   notes it on macOS; this refusal is the barrier.
-- `the closure-store guarantee` (above).
-- `the fixed file ~/F (its source S is not in the guest's store: on macOS the guest shares the root's guest store
-  only)`.
+- `the fixed file ~/F (its source S is not in the run's Linux store: on macOS the guest shares the run's guest store
+  only)`: a root kit's file is a darwin build, so a gap.
 - `the msb backend's short folder (SHORTDIR/00000000) is too long for macOS's socket paths (N bytes; 51 at most): set
   programs.pot.stateDir shorter` (likewise a route's socket path over 103 bytes): a refusal of its own, not a gap.
 
 The run's pot is not placed in the VM (pot's Linux build needs a Linux builder): `prepare` adds the start note `the
 msb backend on macOS puts no pot in the VM: pot explain and pot why are not available inside the run`;
-`/run/pot/policy.json`, `explain.txt` and `why.json` are still placed.
+`/run/pot/policy.json`, `explain.txt` and `why.json` are still placed. So a repo kit's or submodule kit's **command**
+(its wrapper in the bundle's `bin/`, which execs the run's launcher) does not run in the VM: it exits 126 with
+`pot: NAME: this run's launcher (/run/pot/launcher) is missing, so its children table can't be reached: run NAME on
+the host`, and a recipe that runs one fails the same way. The kit's tools run.
 
 ### Confinement on macOS: Seatbelt
 
@@ -890,7 +956,17 @@ the user's processes in the guest, before the collect); `after` and `cleanup` en
 
 ### Known limits on macOS
 
-- **No `closure-store`**, **refuse-only packages** and **no guest launcher** (above); **no nix**.
+- **No guest launcher** (above): kit commands exit 126 in the VM; **no nix**.
+- **Root kits and the root's `repoKits` are not composed for the guest:** their packages and files are darwin
+  builds, refused (above).
+- **Only `msb.guestTools` reach the guest** from the root: a root's `tools` list is the Mac's and is not used in a VM
+  run.
+- **A Linux builder for anything uncached,** every kits bundle among it ([A Linux builder](../guides/linux-builder.md)).
+- **A new package set costs about 9 to 12 s** to build its store (about 1 s when seen before).
+- **Darwin's case-hack names reach the guest:** Nix on macOS stores names that differ only by case with a
+  `~nix~case~hack~N` suffix, and the guest store is a copy made on the Mac, so a few files keep that name in the
+  guest (ncurses' terminfo has about 11, such as `a~nix~case~hack~1`). The guest's terminfo is the config's, so this
+  touches little; known, not fixed.
 - **`maxDuration` excludes sleep:** the deadline is a monotonic clock that stops while the Mac sleeps; msb's own
   backstop likewise.
 - **`separate-kernel` rests on Hypervisor.framework** (above).
@@ -959,9 +1035,17 @@ can't commit in the VM until siblings come.
   [core/bwrap.py](../../core/bwrap.py): `clone_after`, `stage`; [core/pins.py](../../core/pins.py): `clone`, `before`
 - [core/pot.py](../../core/pot.py): the msb probe never cached, the in-place refusal, `uncommitted_text`, the doctor
   row; [core/compose.py](../../core/compose.py): a context under msb must be a clone
-- [nix/root.nix](../../nix/root.nix): mkRoot's `msb`, its checks, the guest's image and the config;
+- [nix/root.nix](../../nix/root.nix): mkRoot's `msb`, its checks, the guest's image and the config, the guest table,
+  `msb.guestTools`, `guestStoreExpr`; [nix/guest-store.nix](../../nix/guest-store.nix): a run's guest store;
+  [core/pot.py](../../core/pot.py): `ctx_system`, `guest_tools`, `guest_store`, `builder_capability`, `launch_facts`;
   [nix/msb.nix](../../nix/msb.nix): the pinned msb 0.8.5 and libkrunfw 5.6.1
-- [tests/run.sh](../../tests/run.sh) `sec_msb` (with `POT_TEST_MSB=1` and a `/dev/kvm` that opens): a run in a VM under
+- Probes on an Apple-silicon Mac (2026-12-17, the composition slice): what builds for aarch64-linux with no builder;
+  a per-run guest store's cost (9.6 to 12.4 s new, 1.2 s repeat, about 5 MB; GNU `cp --reflink` clones on APFS in a
+  darwin build); the case-hack names
+- [tests/run.sh](../../tests/run.sh) `sec_msb` (with `POT_TEST_MSB=1` and a `/dev/kvm` that opens, or on an
+  Apple-silicon Mac; there also `--package hello`, a guest tool and a repo kit's tool run in the guest from the run's
+  store, no Mach-O file in it, a root kit's darwin tool refused, a kit command's 126, and a real kitsFor bundle
+  refused without a Linux builder): a run in a VM under
   kernel 6.12.118 with a boot id not the host's, at the workspace's path, a top and a scion commit collected and
   fetched, the uncommitted file reported discarded, an in-place run refused with exit 2, a killed detached run
   recovered by `pot runs`; under `vmnet`, a repo kit's example.com reached through the proxy, `nix eval` through the

@@ -1,0 +1,5 @@
+/nix/store/llllllllllllllllllllllllllllllll-bash-interactive-5.3p9
+/nix/store/llllllllllllllllllllllllllllllll-coreutils-9.11
+/nix/store/llllllllllllllllllllllllllllllll-nss-cacert-3.131
+/nix/store/llllllllllllllllllllllllllllllll-ncurses-6.5
+/nix/store/llllllllllllllllllllllllllllllll-tzdata-2026f

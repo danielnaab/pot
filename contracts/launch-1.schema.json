@@ -235,6 +235,10 @@
         "$ref": "#/$defs/pins"
       }
     },
+    "guestStore": {
+      "description": "A run whose policy names a system (the msb backend on macOS): the store folder holding exactly the closure of closure, built by pot's core (guestStoreExpr), which the backend shares as the guest's /nix/store.",
+      "$ref": "#/$defs/storePath"
+    },
     "clone": {
       "type": "object",
       "required": [

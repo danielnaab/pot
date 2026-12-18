@@ -9,9 +9,12 @@ only (`backends/msb/tests/transcripts.rs` skips them elsewhere, and skips the Li
 boots VMs is tested by `backends/msb/tests/vm/macos.rs` instead.
 
 They run in `macos.in/`. `config.json` is a darwin root's: host paths (darwin) and guest paths (Linux) named apart,
-`guestPackages` mapping the fixture's standard packages to Linux builds, `guestStore` a folder here and `bin/msb`
-probe's stand-in (`--version` only). The run folders are the [refusals](refusals.md)' clone policy, made macOS's
-(no `closure-store`), written by the test before the pages run. No store path named here exists.
+the guest's programs in its own base, guest and shim closures (each guest program must be in the run's store), and
+`bin/msb` probe's stand-in (`--version` only). The run folders are the [refusals](refusals.md)' clone policy,
+made macOS's (`system` `aarch64-linux`, each package a Linux build, `closure-store` proved), and a launch.json whose
+closure holds those packages and whose `guestStore` names the run's own guest store, written by the test before the
+pages run. No store path named here exists: `prepare --print` checks the guest store's path, not what it holds,
+which `prepare` checks.
 
 ## Probe
 
@@ -32,23 +35,32 @@ $ pot-msb --config config.json probe .
 
 ## Refusals
 
-Refuse-only on macOS, until composition for the guest's system: a repo kit's own bundle (`pot-kits`) is a darwin
-build with no Linux one, so **every run under a repo kit is refused**, as is any other package outside the root's
-standard set. A package with no Linux build (here a kit's), the nix binding and `closure-store` are refused before anything is
-placed:
+A run's packages are aarch64-linux builds, which pot names in the policy (`system`) and puts in the run's own guest
+store. A package not in that store (here a kit's darwin build), the nix binding, a policy naming no system (its
+packages are the host's), and a launch.json naming no guest store, or one that is not a store path, are refused
+before anything is placed (so is a guest program the config names outside the run's store, `the guest's KEY (…)`:
+[msb.md](../msb.md#refusals-on-macos)):
 
 ```console
 $ pot-msb --config config.json prepare --print darwin-package
 ? 1
-pot (vm): the msb backend does not carry out yet: a package built for macOS (/nix/store/k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0-kit-tool, from kit repo:/tmp/pot-test/nc): the msb backend on macOS runs the root's standard set only, as its Linux builds
+pot (vm): the msb backend does not carry out yet: a package built for macOS (/nix/store/k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0-kit-tool, from kit repo:/tmp/pot-test/nc): not in the run's Linux store (the msb backend on macOS runs packages built for aarch64-linux only)
 
 $ pot-msb --config config.json prepare --print nix
 ? 1
 pot (vm): the msb backend does not carry out yet: a nix binding (the msb backend on macOS has no nix relay)
 
-$ pot-msb --config config.json prepare --print closure-store
+$ pot-msb --config config.json prepare --print no-system
 ? 1
-pot (vm): the msb backend does not carry out yet: the closure-store guarantee
+pot (vm): the msb backend does not carry out yet: packages built for the host (policy.json names no system: the msb backend on macOS runs packages built for aarch64-linux only)
+
+$ pot-msb --config config.json prepare --print no-store
+? 1
+pot (vm): the msb backend does not carry out yet: no guest store (launch.json names no guestStore: on macOS pot builds each run's own)
+
+$ pot-msb --config config.json prepare --print not-a-store
+? 1
+pot (vm): the msb backend does not carry out yet: a guest store that is not a store path (/tmp/pot-test/guest-store)
 
 $ pot-msb --config long-short.json prepare --print clone
 ? 1
@@ -58,17 +70,17 @@ pot (vm): the msb backend's short folder (/tmp/sssssssssssssssssssssssssssssssss
 
 ## The plan
 
-Every msb runs under the backend's Seatbelt profile; the guest's store is the guest store, whole; each package is
-its Linux build on `PATH`; no guest launcher:
+Every msb runs under the backend's Seatbelt profile; the guest's store is the run's guest store, whole; each package
+is on `PATH` as the policy names it; no guest launcher:
 
 ```console
 $ pot-msb --config config.json prepare --print clone
 # the msb backend's commands for this run (pot explain --backend-command); NAME is pot-RUN and 8 random hex digits
-# each msb runs under Seatbelt, with umask 077 and an environment of HOME and MSB_HOME (SHORTDIR/ID, a link to $RUNDIR/msb/home; ID is NAME's random part), TMPDIR (SHORTDIR/ID/tmp) and PATH=/nonexistent, as: /usr/bin/sandbox-exec -f '$RUNDIR/msb/msb.sb' -D MSB_PKG=[CWD]/bin/msb -D 'MSB_HOME=$RUNDIR/msb/home' -D IMAGE=/nix/store/4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4-docker-image-pot-msb-default.tar -D STORE=[CWD]/guest-store -D 'VSOCK=$RUNDIR/msb/vsock' -D VSOCK_LINK=SHORTDIR -D LINK_HOME=SHORTDIR/ID -D LINK_VSOCK=SHORTDIR/IDv -D MSB_ID=msb-55554944e6c7309cd30536eaadec7def3171b8a4 -D TTY=/dev/null [CWD]/bin/msb ARGS
+# each msb runs under Seatbelt, with umask 077 and an environment of HOME and MSB_HOME (SHORTDIR/ID, a link to $RUNDIR/msb/home; ID is NAME's random part), TMPDIR (SHORTDIR/ID/tmp) and PATH=/nonexistent, as: /usr/bin/sandbox-exec -f '$RUNDIR/msb/msb.sb' -D MSB_PKG=[CWD]/bin/msb -D 'MSB_HOME=$RUNDIR/msb/home' -D IMAGE=/nix/store/4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4-docker-image-pot-msb-default.tar -D STORE=/nix/store/0123456789abcdfghijklmnpqrsvwxyz-pot-guest-store -D 'VSOCK=$RUNDIR/msb/vsock' -D VSOCK_LINK=SHORTDIR -D LINK_HOME=SHORTDIR/ID -D LINK_VSOCK=SHORTDIR/IDv -D MSB_ID=msb-55554944e6c7309cd30536eaadec7def3171b8a4 -D TTY=/dev/null [CWD]/bin/msb ARGS
 # SHORTDIR is /tmp/pot-test/m; $RUNDIR/msb/msb.sb is the backend's profile (prepare writes it); exec -t gives TTY the caller's terminal, and an exec without one runs in a process group of its own
 # the helpers' supervisor, pot-msb supervise $RUNDIR/msb, in a session of its own, starts the host helpers in it and kills that session, and the run's msb clients, when run ends
 msb load -i /nix/store/4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4-docker-image-pot-msb-default.tar -t localhost/pot-msb-default:4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4
-msb create -q --pull never --no-net --name NAME --label pot-run=7446 -c 2 -m 4096M --root-disk 16384M --max-duration 45000s -v [CWD]/guest-store:/nix/store:ro localhost/pot-msb-default:4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4
+msb create -q --pull never --no-net --name NAME --label pot-run=7446 -c 2 -m 4096M --root-disk 16384M --max-duration 45000s -v /nix/store/0123456789abcdfghijklmnpqrsvwxyz-pot-guest-store:/nix/store:ro localhost/pot-msb-default:4m1f6x9q2kz7v8b3c0d5e1g7h2j9k3l4
 msb exec --stream -u 0:0 NAME -- /nix/store/llllllllllllllllllllllllllllllll-bash-interactive-5.3p9/bin/bash -c "$SETUP" pot-msb /nix/store/llllllllllllllllllllllllllllllll-coreutils-9.11/bin:/nix/store/llllllllllllllllllllllllllllllll-util-linux-2.42.4-bin/bin:/nix/store/llllllllllllllllllllllllllllllll-git-minimal-2.54.0/bin:/nix/store/llllllllllllllllllllllllllllllll-gnutar-1.35/bin 1000 100 u users /home/u /nix/store/llllllllllllllllllllllllllllllll-bash-interactive-5.3p9/bin/bash /nix/store/llllllllllllllllllllllllllllllll-nss-cacert-3.131/etc/ssl/certs/ca-bundle.crt /nix/store/llllllllllllllllllllllllllllllll-bash-interactive-5.3p9/bin/sh /nix/store/llllllllllllllllllllllllllllllll-coreutils-9.11/bin/env /tmp/pot-test/nc   # the host checks its kernel and boot id
 msb exec --stream -u 0:0 NAME -- /nix/store/llllllllllllllllllllllllllllllll-bash-interactive-5.3p9/bin/bash -c "$POLICY" pot-msb /nix/store/llllllllllllllllllllllllllllllll-coreutils-9.11/bin:/nix/store/llllllllllllllllllllllllllllllll-util-linux-2.42.4-bin/bin:/nix/store/llllllllllllllllllllllllllllllll-git-minimal-2.54.0/bin:/nix/store/llllllllllllllllllllllllllllllll-gnutar-1.35/bin /home/u 1000 100 '' '(the hidden items)' < policy.json explain.txt why.json (NUL-terminated)
 /nix/store/76df6j9sq1ar58id3y3v4rkijany1wxp-gnutar-1.35/bin/tar -C [CWD]/clone/clone --numeric-owner --no-xattrs --no-acls --one-file-system --anchored --no-wildcards --exclude=./.git/config --exclude=./.git/modules/NAME/config… -cf - .; then the git configs with no URL (remote.*.url, pushurl, submodule.*.url, url.*.insteadOf) | msb exec --stream -u 1000:100 NAME -- /nix/store/llllllllllllllllllllllllllllllll-gnutar-1.35/bin/tar -C /tmp/pot-test/nc --ignore-zeros -xf -
@@ -105,3 +117,5 @@ BUNDLE='PATH=$1 gd=$2 base=$3; [ -d "$gd" ] || exit 3; export GIT_CONFIG_NOSYSTE
 - [backends/msb/src/probe.rs](../../../backends/msb/src/probe.rs) (`probe_macos`, `signing_gap`),
   [plan.rs](../../../backends/msb/src/plan.rs) (the macOS gaps), [darwin.rs](../../../backends/msb/src/darwin.rs)
   (the profile, the short paths), [config.rs](../../../backends/msb/src/config.rs) (`platform_gaps`)
+- [contracts/launch-1.md](../../../contracts/launch-1.md) (`guestStore`) and
+  [contracts/policy-1.md](../../../contracts/policy-1.md) (`system`)

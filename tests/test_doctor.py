@@ -64,6 +64,26 @@ class DoctorJson(unittest.TestCase):
             rc = pot.doctor(self.host, self.root, self.manifest, as_json=as_json)
         return rc, out.getvalue()
 
+    def test_guest_builder_line(self):
+        # the msb backend's guest system on macOS: whether this Nix can build for it, an information line (never marked,
+        # not in --json); none on Linux, and none for a root whose backends all run its own system
+        self.root.update(system="aarch64-darwin", backends=dict(self.root["backends"], msb={
+            "kind": "msb", "program": self.vm, "system": "aarch64-linux"}))
+        for plat, cap, want in [("darwin", {"can": False, "how": "no builder for aarch64-linux (…)"},
+                                 "builder    aarch64-linux: none (no builder for aarch64-linux (…)); what no cache has "
+                                 "can't be built (docs/guides/linux-builder.md)"),
+                                ("darwin", {"can": True, "how": "a remote builder for aarch64-linux (builders)"},
+                                 "builder    aarch64-linux: builds here (a remote builder for aarch64-linux (builders))"),
+                                ("linux", None, None)]:
+            with mock.patch.object(pot.sys, "platform", plat), \
+                    mock.patch.object(pot, "builder_capability", return_value=cap) as bc:
+                rc, out = self.doctor(False)
+                rcj, outj = self.doctor(True)
+            lines = [l for l in out.splitlines() if l.startswith("builder")]
+            self.assertEqual(lines, [want] if want else [])
+            self.assertNotIn("builder", outj.replace('"builder"', ""))
+            self.assertEqual(bc.call_args[0][1] if want else None, "aarch64-linux" if want else None)
+
     def test_shape(self):
         rc, out = self.doctor(True)
         d = json.loads(out)

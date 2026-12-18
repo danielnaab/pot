@@ -102,6 +102,11 @@ pub struct Policy {
     pub bindings: Vec<Binding>,
     pub children: BTreeMap<String, Child>,
     pub grants: Vec<Grant>,
+    /// The Nix system the run's packages are built for, written only when it differs from the root's (the msb
+    /// backend on macOS: `aarch64-linux`, its guest's). Absent: the root's, which is the host's. A backend checks it
+    /// ([`host_system`]); one that does not know the field refuses the policy, as for any unknown field.
+    #[serde(default)]
+    pub system: Option<String>,
 }
 
 // Info fields are parsed so that an unknown one is refused; a backend must not act on them.
@@ -264,6 +269,18 @@ impl Policy {
     pub fn proves(&self, guarantee: &str) -> bool {
         self.backend.proved.iter().any(|g| g == guarantee)
     }
+}
+
+/// This host's Nix system, as a root built here names its own (`x86_64-linux`, `aarch64-darwin`): what a policy
+/// with no `system` means.
+#[must_use]
+pub fn host_system() -> String {
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
+    format!("{}-{os}", std::env::consts::ARCH)
 }
 
 /// Read policy.json/1 from TEXT: the version, the shape, then the rules a backend relies on.
@@ -730,6 +747,27 @@ mod tests {
         assert!(
             e.ends_with("backend.resources.other: unknown field `other`"),
             "{e}"
+        );
+    }
+
+    /// Composition: the run's packages' system, optional, read; an absent one is the root's.
+    #[test]
+    fn the_system_is_read() {
+        let text = include_str!("../../../docs/reference/container/prepare.in/read-only/policy.json");
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parse(&v.to_string()).unwrap().system, None);
+        v["system"] = "aarch64-linux".into();
+        assert_eq!(
+            parse(&v.to_string()).unwrap().system.as_deref(),
+            Some("aarch64-linux")
+        );
+        v["system"] = 1.into();
+        let e = parse(&v.to_string()).unwrap_err().to_string();
+        assert_eq!(e, "pot (review): policy.json/1: system: expected a string");
+        let h = host_system();
+        assert!(
+            ["x86_64-linux", "aarch64-linux", "aarch64-darwin", "x86_64-darwin"].contains(&h.as_str()),
+            "{h}"
         );
     }
 

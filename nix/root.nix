@@ -28,7 +28,10 @@
 #                                   # image ? docker's empty image (localhost/pot-empty:1) }
 #     msb ? null;                   # x86_64 Linux and aarch64-darwin: the msb backend too (a microVM per run, KVM or
 #                                   # Hypervisor.framework; dispatch clones only): { cpus ? 2; memory ? "4G"; disk ? "16G";
-#                                   # maxDuration ? "12h"; bundleMax ? "2G"; }, named by a context's backend = "msb"
+#                                   # maxDuration ? "12h"; bundleMax ? "2G"; guestTools ? null; }, named by a context's
+#                                   # backend = "msb". guestTools (macOS only): pkgs: [ … ], called with the guest's package
+#                                   # set (pkgs.pkgsLinux): the packages on a VM run's PATH in place of tools, each built
+#                                   # when a run needs it, never with the root; one with no aarch64-linux build is a gap
 #     defaultBackend ? null;        # the backend of a context whose backend is "auto": bubblewrap (Seatbelt on
 #                                   # Darwin) unless "container" (never "msb", which runs dispatch clones only)
 #     releaseSigners ? null;        # 0.6.0: an allowed_signers file (a path): a changed source that only moves pins
@@ -209,14 +212,14 @@ let
   # read-only share; the clone travels in over exec's stdin and its commits come back as bundles, which core's
   # msblook.py stages (docs/reference/msb.md). x86_64 Linux, and Apple-silicon macOS (below), in this release (msb.nix
   # pins those builds).
-  msbKeys = [ "cpus" "memory" "disk" "maxDuration" "bundleMax" ];
+  msbKeys = [ "cpus" "memory" "disk" "maxDuration" "bundleMax" "guestTools" ];
   system = pkgs.stdenv.hostPlatform.system;
   msbSystems = [ "x86_64-linux" "aarch64-darwin" ];
   size = v: builtins.isString v && builtins.match "[1-9][0-9]*[KMGT]?" v != null;
   badMsb = if msb == null then null
-    else if !(builtins.isAttrs msb) then "pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; }"
+    else if !(builtins.isAttrs msb) then "pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; guestTools; }"
     else if removeAttrs msb msbKeys != { } then
-      "pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; } (not ${lib.concatStringsSep ", " (lib.attrNames (removeAttrs msb msbKeys))})"
+      "pot.lib.mkRoot: msb is { cpus; memory; disk; maxDuration; bundleMax; guestTools; } (not ${lib.concatStringsSep ", " (lib.attrNames (removeAttrs msb msbKeys))})"
     else if !(lib.elem system msbSystems) then
       "pot.lib.mkRoot: msb: the msb backend's msb is pinned for x86_64-linux and aarch64-darwin only in this release (this root is ${system}'s)"
     else if !(builtins.isInt (msb.cpus or 2) && (msb.cpus or 2) >= 1) then
@@ -225,8 +228,17 @@ let
       "pot.lib.mkRoot: msb.memory, msb.disk and msb.bundleMax are sizes such as \"4G\" (a number, then K, M, G or T)"
     else if !(builtins.isString (msb.maxDuration or "12h") && builtins.match "[1-9][0-9]*[smh]" (msb.maxDuration or "12h") != null) then
       "pot.lib.mkRoot: msb.maxDuration is a duration such as \"12h\" (a number, then s, m or h)"
+    else if (msb.guestTools or null) != null && !darwin then
+      "pot.lib.mkRoot: msb.guestTools is macOS's (its guest is aarch64-linux): a Linux root's VM runs the host's own packages, so give them in tools"
+    else if (msb.guestTools or null) != null && !(builtins.isFunction msb.guestTools) then
+      "pot.lib.mkRoot: msb.guestTools is a function of the guest's package set: pkgs: [ pkgs.ripgrep … ]"
+    else if !(builtins.isList guestToolsGiven) then
+      "pot.lib.mkRoot: msb.guestTools returns a list of packages: pkgs: [ pkgs.ripgrep … ]"
+    else if badGuestTools != [ ] then
+      "pot.lib.mkRoot: msb.guestTools gives packages, not ${lib.concatStringsSep ", " badGuestTools}"
     else null;
-  msb' = { cpus = 2; memory = "4G"; disk = "16G"; maxDuration = "12h"; bundleMax = "2G"; } // (if msb == null then { } else msb);
+  msb' = { cpus = 2; memory = "4G"; disk = "16G"; maxDuration = "12h"; bundleMax = "2G"; }
+    // (if msb == null then { } else removeAttrs msb [ "guestTools" ]);
   msbPkg = import ./msb.nix { inherit pkgs; };
   # the guest's image: nothing of its own but the files a boot and a user need (fakeNss's /etc passwd, group and
   # nsswitch.conf, as real files: the run's setup appends the caller to them, and a link into the store would name
@@ -275,27 +287,66 @@ let
     c = json.load(open(sys.argv[1])); c["socat"] = os.path.realpath(c["socat"])
     json.dump(c, open(sys.argv[2], "w"), indent=1, sort_keys=True)' "$configPath" $out
   '';
-  # On Apple-silicon macOS (lead decisions 1-3 of the macOS slice): the guest is aarch64-linux, and every program it
-  # runs is this nixpkgs' aarch64-linux build (pkgs.pkgsLinux), fetched from the binary cache: no Linux builder. What
-  # pot makes for the guest is built on the Mac: the image (above), the closure lists and the guest store, one folder
-  # holding exactly the closures below, which the VM sees as its /nix/store through one read-only share (the root's,
-  # not the run's: closure-store is not claimed). The config names each program by its side: msb, python (pins,
-  # msblook, the proxy, the broker), git (staging) and tar (the seed, GNU tar) are the host's darwin builds; sh, shell,
-  # env, cacert, terminfo, tzdir, mount, socat, shim and the guest* keys are the guest's Linux paths. guestPackages maps
-  # each standard package's darwin path to its Linux build of the same attribute: a run's package item is carried out
-  # only when it is one of these. The run's own Seatbelt profile around msb is pot-msb's (sandboxExec, msbSigningId);
-  # its short links (msb's 104-byte socket paths) are under shortDir, which keeps the root's ~.
+  # On Apple-silicon macOS (lead decisions 1-3 of the macOS slice; the composition slice's): the guest is
+  # aarch64-linux, and every program it runs is this nixpkgs' aarch64-linux build (pkgs.pkgsLinux), fetched from the
+  # binary cache: no Linux builder. What pot makes for the guest is built on the Mac: the image (above) and the closure
+  # lists; a run's guest store, one folder holding exactly the run's closure, which its VM sees as its /nix/store
+  # through one read-only share, is built by core at run time with guestStoreExpr (./guest-store.nix). The config
+  # names each program by its side: msb, python (pins, msblook, the proxy, the broker), git (staging) and tar (the
+  # seed, GNU tar) are the host's darwin builds; sh, shell, env, cacert, terminfo, tzdir, mount, socat, shim and the
+  # guest* keys are the guest's Linux paths. The run's own Seatbelt profile around msb is pot-msb's (sandboxExec,
+  # msbSigningId); its short links (msb's 104-byte socket paths) are under shortDir, which keeps the root's ~.
   pkgsLinux = pkgs.pkgsLinux;
+  guestSystem = pkgsLinux.stdenv.hostPlatform.system;
   guestBase = with pkgsLinux; [ bashInteractive coreutils cacert ncurses tzdata ];
-  guestTools = with pkgsLinux; [ gitMinimal gnutar util-linux ];
+  guestUtils = with pkgsLinux; [ gitMinimal gnutar util-linux ];
   guestNet = [ pkgsLinux.socat ];
   guestShim = [ pkgsLinux.python3 potSrc ];
-  guestStandard = lib.listToAttrs (map (n: { name = builtins.unsafeDiscardStringContext "${pkgs.${n}}"; value = pkgsLinux.${n}; }) standardAttrs);
-  guestStore = pkgs.runCommand "pot-msb-guest-store-${name}" { } ''
-    mkdir $out
-    while read -r p; do cp -a --reflink=auto "$p" "$out/"; done < ${pkgs.closureInfo {
-      rootPaths = guestBase ++ guestTools ++ guestNet ++ guestShim ++ lib.attrValues guestStandard; }}/store-paths
+  guestStandard = map (n: pkgsLinux.${n}) standardAttrs;
+  # every run's part of the guest's store: the standard set and the backend's own closures (the config's base, guest,
+  # net and shim closures are in it)
+  guestClosure = closureOf "pot-guest-root-closure" (guestStandard ++ guestBase ++ guestUtils ++ guestNet ++ guestShim);
+  # the guest store's expression: ./guest-store.nix applied to this root's darwin bash and coreutils, by their store
+  # paths (no nixpkgs is evaluated when core builds a run's store); `import EXPR { list = FILE; }`
+  guestStoreExpr = pkgs.writeText "pot-guest-store.nix" ''
+    # pot's guest store for the msb backend on macOS (mkRoot): import THIS { list = FILE; }, FILE one store path per line
+    { list }:
+    import ${./guest-store.nix} {
+      bash = builtins.storePath "${pkgs.bash}";
+      coreutils = builtins.storePath "${pkgs.coreutils}";
+    } (map builtins.storePath (builtins.filter (l: builtins.isString l && l != "") (builtins.split "\n" (builtins.readFile list))))
   '';
+  # msb.guestTools, called with the guest's package set: each entry is realised by core when a run needs it, so the
+  # root never builds one: out carries no context, and drv only its .drv file's own (unsafeDiscardOutputDependency),
+  # which makes the .drv files part of the root package's runtime closure (root.json's, not closure, the root closure
+  # Seatbelt reads), kept from a GC, and builds nothing (review round 1, M1); it adds the guest tools' build graph
+  # (.drv files and small sources, about 1.5 MB for hello) to the generation;
+  # one with no aarch64-linux build, or that does not evaluate for it, is a gap entry and never fails the root
+  guestToolsGiven = if darwin && builtins.isFunction (msb.guestTools or null) then msb.guestTools pkgsLinux else [ ];
+  badGuestTools = lib.concatLists (lib.imap1 (i: p: let r = builtins.tryEval (lib.isDerivation p); in
+    lib.optional (r.success && !r.value) "item ${toString i} (${builtins.typeOf p})") guestToolsGiven);
+  unavailable = p: let m = p.meta or { }; in
+    if !(lib.meta.availableOn pkgsLinux.stdenv.hostPlatform p) then "meta.platforms"
+    else if m.broken or false then "meta.broken"
+    else if m.unfree or false then "meta.license: unfree"
+    else if m.insecure or false || (m.knownVulnerabilities or [ ]) != [ ] then "meta.knownVulnerabilities"
+    else null;
+  guestToolEntry = i: p: let
+    name = (builtins.tryEval (lib.getName p)).value or null;
+    available = builtins.tryEval (p.meta.available or true);
+    why = builtins.tryEval (unavailable p);
+    drv = builtins.tryEval (builtins.unsafeDiscardOutputDependency p.drvPath);
+    out = builtins.tryEval (builtins.unsafeDiscardStringContext "${p}");
+    label = if name == null || name == false then "msb.guestTools item ${toString i}" else name;
+    # an unavailable package's drvPath throws: its reason comes first
+  in if !available.success then { name = label; gap = "does not evaluate for ${guestSystem}"; }
+    else if !available.value then { name = label;
+      gap = "not available for ${guestSystem}${lib.optionalString (why.success && why.value != null) " (${why.value})"}"; }
+    else if !(drv.success && out.success) then { name = label; gap = "does not evaluate for ${guestSystem}"; }
+    # out is the default output's path (as tools'), output its name when it is not "out" (curl's is "bin")
+    else { name = label; drv = drv.value; out = out.value; }
+      // lib.optionalAttrs ((p.outputName or "out") != "out") { output = p.outputName; };
+  guestToolEntries = lib.imap1 guestToolEntry guestToolsGiven;
   msbConfigDarwin = pkgs.runCommand "pot-msb.json" {
     nativeBuildInputs = [ python ];
     config = builtins.toJSON {
@@ -328,10 +379,8 @@ let
       guestGit = "${pkgsLinux.gitMinimal}/bin/git";
       guestTar = "${pkgsLinux.gnutar}/bin/tar";
       guestPython = "${pkgsLinux.python3}/bin/python3";
-      guestPackages = lib.mapAttrs (_: p: "${p}") guestStandard;
-      guestStore = "${guestStore}";
       baseClosure = closureOf "pot-msb-base-closure" guestBase;
-      guestClosure = closureOf "pot-msb-guest-closure" guestTools;
+      guestClosure = closureOf "pot-msb-guest-closure" guestUtils;
       netClosure = closureOf "pot-msb-net-closure" guestNet;
       shimClosure = closureOf "pot-msb-shim-closure" guestShim;
       inherit (msb') cpus memory disk maxDuration bundleMax;
@@ -432,8 +481,18 @@ let
       else { bubblewrap = { kind = "bwrap"; program = "${backend}/bin/pot-backend-bwrap"; }; }
         // lib.optionalAttrs (container != null) { container = { kind = "container"; program = "${containerBackend}/bin/pot-backend-container";
           inherit (container) engine; inherit enginePath; }; })
-        // lib.optionalAttrs (msb != null) { msb = { kind = "msb"; program = "${msbBackend}/bin/pot-backend-msb"; }; };
+        // lib.optionalAttrs (msb != null) { msb = { kind = "msb"; program = "${msbBackend}/bin/pot-backend-msb"; }
+          # on macOS a run's packages are the guest's system's, its store built per run from this expression
+          // lib.optionalAttrs darwin { system = guestSystem; guestStoreExpr = "${guestStoreExpr}"; }; };
     defaultBackend = if defaultBackend != null then defaultBackend else if darwin then "seatbelt" else "bubblewrap";
+  } // lib.optionalAttrs (darwin && msb != null) {
+    # the guest's sources for a run whose system is the guest's: the standard set's Linux builds (in order), every
+    # run's closure list, and msb.guestTools' entries ({ name; drv; out; output?; }, or { name; gap; })
+    guest.${guestSystem} = {
+      standard = map toString guestStandard;
+      closure = "${guestClosure}";
+      tools = guestToolEntries;
+    };
   } // lib.optionalAttrs darwin {
     # the startup line names what a Seatbelt run lacks that a Linux one has (design §12.2); explain lists every lack
     usualGuarantees = [ "own-netns" "own-pidns" ];

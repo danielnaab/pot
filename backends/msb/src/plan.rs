@@ -52,21 +52,24 @@ pub struct NetTools {
     pub relay_gaps: Vec<String>,
 }
 
-/// What a macOS config adds (the macOS slice): the guest is aarch64-linux, its store one share of the root's guest
-/// closures, so a darwin store path the policy names is carried out only through its Linux build.
+/// The guest's system on macOS: the msb backend there runs aarch64-linux builds only.
+pub const MACOS_GUEST_SYSTEM: &str = "aarch64-linux";
+
+/// What macOS adds (composition): the guest is aarch64-linux and its `/nix/store` the run's own guest store,
+/// launch.json's `guestStore`, a store path pot built holding exactly the run's closure. A path the policy names is
+/// carried out only when it is in that store.
 #[derive(Debug, Clone, Copy)]
 pub struct Guest<'a> {
-    /// `guestPackages`: each standard package's darwin store path, mapped to its Linux build (lead decision 2).
-    pub packages: &'a BTreeMap<String, String>,
-    /// `guestStore`: the host folder shared as the guest's `/nix/store`.
-    pub store: &'a str,
-    /// The names in it (`HASH-NAME`): a fixed file's source must be one of them (review M5).
-    pub names: &'a BTreeSet<String>,
+    /// The guest store's entries (`HASH-NAME`), as [`store_entries`] read them, or why they can't be; `None` for
+    /// `prepare --print`, which reads the config and its closure files only (prepare reads them).
+    pub entries: Option<&'a Result<BTreeSet<String>, String>>,
 }
 
 pub struct Inputs<'a> {
     /// macOS's guest (None: Linux, where the host's and the guest's store paths are the same).
     pub guest: Option<Guest<'a>>,
+    /// This host's Nix system (`x86_64-linux`): on Linux a policy's `system` must be it, when it names one.
+    pub host_system: &'a str,
     pub policy: &'a Policy,
     pub launch: &'a Launch,
     pub paths: &'a Paths,
@@ -117,8 +120,8 @@ pub struct Plan {
     pub pot_bin: Option<String>,
     /// The guest's `/nix/store`: each store path shared, read-only.
     pub store: Vec<String>,
-    /// macOS: the host folder shared as the guest's whole `/nix/store` (`guestStore`, the root's guest closures), in
-    /// place of [`Plan::store`]'s paths. None on Linux, whose plan.json never has it.
+    /// macOS: the host folder shared as the guest's whole `/nix/store` (launch.json's `guestStore`, the run's own,
+    /// holding exactly its closure), in place of [`Plan::store`]'s paths. None on Linux, whose plan.json never has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_store: Option<String>,
     /// The scripts' PATH: the store folders of env (coreutils), mount, git and tar.
@@ -283,6 +286,166 @@ pub fn under(path: &str, p: &str) -> bool {
     path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
 }
 
+/// P is a store path's top as Nix names it: `/nix/store/`, 32 characters of Nix's base32, `-`, a name of Nix's
+/// characters (not starting with `.`), nothing after.
+#[must_use]
+pub fn store_path(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix("/nix/store/") else {
+        return false;
+    };
+    let (hash, name) = (rest.get(..32), rest.get(33..));
+    let b32 = |c: u8| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&c);
+    let ok = |c: u8| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c);
+    hash.is_some_and(|h| h.bytes().all(b32))
+        && rest.as_bytes().get(32) == Some(&b'-')
+        && name.is_some_and(|n| !n.is_empty() && !n.starts_with('.') && n.bytes().all(ok))
+}
+
+/// The guest store's entries (review M6): STORE a folder (`lstat`, never a link) equal to its real path, read.
+///
+/// # Errors
+///
+/// It is a link, not a folder, not its real path, or can't be read: the message names it.
+pub fn store_entries(store: &std::path::Path) -> Result<BTreeSet<String>, String> {
+    let shown = store.display();
+    let m = std::fs::symlink_metadata(store).map_err(|e| format!("the guest store {shown}: {e}"))?;
+    if m.file_type().is_symlink() {
+        return Err(format!("the guest store {shown} is a link"));
+    }
+    if !m.is_dir() {
+        return Err(format!("the guest store {shown} is not a folder"));
+    }
+    let real = std::fs::canonicalize(store).map_err(|e| format!("the guest store {shown}: {e}"))?;
+    if real != store {
+        return Err(format!(
+            "the guest store {shown} is not its real path ({})",
+            real.display()
+        ));
+    }
+    std::fs::read_dir(store)
+        .map_err(|e| format!("the guest store {shown}: {e}"))?
+        .map(|e| {
+            e.map(|e| e.file_name().to_string_lossy().into_owned())
+                .map_err(|e| format!("the guest store {shown}: {e}"))
+        })
+        .collect()
+}
+
+/// What the guest store holds on macOS, exactly (review M6): the store tops (`HASH-NAME`) of launch.json's closure
+/// and of the config's base, guest, net and shim closures (net and shim always: a run's routes and shims are decided
+/// after core built its store).
+fn guest_union(i: &Inputs) -> BTreeSet<String> {
+    i.launch
+        .closure
+        .iter()
+        .chain(i.base_closure)
+        .chain(i.guest_closure)
+        .chain(&i.net.net_closure)
+        .chain(&i.net.shim_closure)
+        .filter_map(|p| store_top(p)?.strip_prefix("/nix/store/"))
+        .map(String::from)
+        .collect()
+}
+
+/// Whether P is in the run's guest store (its top one of UNION's).
+fn in_union(union: &BTreeSet<String>, p: &str) -> bool {
+    store_top(p)
+        .and_then(|t| t.strip_prefix("/nix/store/"))
+        .is_some_and(|n| union.contains(n))
+}
+
+/// The guest store's gaps on macOS: launch.json names one, a store path; and, when ENTRIES were read (not
+/// `prepare --print`), they are UNION exactly.
+fn guest_store_gaps(
+    l: &Launch,
+    entries: Option<&Result<BTreeSet<String>, String>>,
+    union: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(gs) = l.guest_store.as_deref() else {
+        return vec![
+            "no guest store (launch.json names no guestStore: on macOS pot builds each run's own)".into(),
+        ];
+    };
+    if !store_path(gs) {
+        return vec![format!("a guest store that is not a store path ({gs})")];
+    }
+    match entries {
+        None => vec![],
+        Some(Err(e)) => vec![e.clone()],
+        Some(Ok(have)) => {
+            let missing: Vec<&String> = union.difference(have).collect();
+            let more: Vec<&String> = have.difference(union).collect();
+            if missing.is_empty() && more.is_empty() {
+                return vec![];
+            }
+            let mut said = vec![];
+            if let Some(m) = missing.first() {
+                said.push(format!("{} missing, as {m}", missing.len()));
+            }
+            if let Some(m) = more.first() {
+                said.push(format!("{} more, as {m}", more.len()));
+            }
+            vec![format!(
+                "the guest store {gs} (it does not hold exactly the run's closure: {})",
+                said.join("; ")
+            )]
+        }
+    }
+}
+
+/// The guest's programs the config names on macOS (sh, shell, env, cacert's file, terminfo, tzdir, mount, guestGit,
+/// guestTar, socat, shim, guestPython), each outside UNION, the run's guest store: the guest shares that store alone,
+/// so a program elsewhere (a darwin build, a config of another root) is a gap naming it. Linux shares them by path.
+fn guest_program_gaps(i: &Inputs, union: &BTreeSet<String>) -> Vec<String> {
+    let ps = i.paths;
+    let named = [
+        ("sh", Some(&ps.sh)),
+        ("shell", Some(&ps.shell)),
+        ("env", Some(&ps.env)),
+        ("cacert", Some(&ps.cacert)),
+        ("terminfo", Some(&ps.terminfo)),
+        ("tzdir", Some(&ps.tzdir)),
+        ("mount", Some(&ps.mount)),
+        ("guestGit", Some(&ps.git)),
+        ("guestTar", Some(&ps.tar)),
+        ("socat", i.net.socat.as_ref()),
+        ("shim", i.net.shim.as_ref()),
+        ("guestPython", i.net.guest_python.as_ref()),
+    ];
+    named
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .filter(|(_, v)| !in_union(union, v))
+        .map(|(k, v)| {
+            format!("the guest's {k} ({v}: not in the run's guest store, the closures of launch.json and the config)")
+        })
+        .collect()
+}
+
+/// The run's packages' system (policy.json's `system`): on MAC the guest's, [`MACOS_GUEST_SYSTEM`], named; on Linux
+/// absent or HOST's. And launch.json's guest store, on Linux, refused (its store is the run's closure itself).
+fn system_gaps(p: &Policy, l: &Launch, mac: bool, host: &str) -> Vec<String> {
+    let mut out = vec![];
+    match (mac, p.system.as_deref()) {
+        (true, Some(MACOS_GUEST_SYSTEM)) | (false, None) => {}
+        (true, None) => out.push(format!(
+            "packages built for the host (policy.json names no system: the msb backend on macOS runs packages built \
+             for {MACOS_GUEST_SYSTEM} only)"
+        )),
+        (true, Some(s)) => out.push(format!(
+            "packages built for {s} (the msb backend on macOS runs packages built for {MACOS_GUEST_SYSTEM} only)"
+        )),
+        (false, Some(s)) if s == host => {}
+        (false, Some(s)) => out.push(format!("packages built for {s} (this host is {host})")),
+    }
+    if !mac && l.guest_store.is_some() {
+        out.push(
+            "a guest store (launch.json's guestStore: the msb backend on Linux shares the run's closure itself)".into(),
+        );
+    }
+    out
+}
+
 /// The plan, or every gap.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // one gap per policy rule, in the design's order; p, l, i: bwrap's names
 pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
@@ -297,8 +460,16 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     if p.mode == "clone" && p.access != "write" {
         gaps.push(format!("a clone with access {} (a clone is written)", p.access));
     }
+    let mac = i.guest.is_some();
+    gaps.extend(system_gaps(p, l, mac, i.host_system));
+    // macOS: the run's own guest store, exactly its closure
+    let union = if mac { guest_union(i) } else { BTreeSet::new() };
+    if let Some(g) = i.guest {
+        gaps.extend(guest_store_gaps(l, g.entries, &union));
+        gaps.extend(guest_program_gaps(i, &union));
+    }
     // private-proxy only where the config's proxy programs are there (probe lists it then)
-    let known = crate::probe::known(i.guest.is_some());
+    let known = crate::probe::KNOWN;
     for g in p
         .backend
         .proved
@@ -320,7 +491,6 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
         ));
     }
     let caps: BTreeSet<&str> = p.bindings.iter().map(|b| b.capability.as_str()).collect();
-    let mac = i.guest.is_some();
     for c in &caps {
         gaps.extend(binding_gaps(c, p, l, i.net, mac));
     }
@@ -352,14 +522,13 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     let mut pins = vec![];
     for f in p.effective("file") {
         let fixed_home = f.mode.as_deref() == Some("fixed") && f.value.starts_with("~/");
-        if let (true, Some(g)) = (fixed_home, i.guest) {
-            // macOS: the guest sees the guest store only, so a source elsewhere (a darwin build) is not there
+        if fixed_home && mac {
+            // macOS: the guest sees the run's guest store only, so a source elsewhere (a darwin build) is not there
             let source = f.source.as_deref().unwrap_or_default();
-            let named = store_top(source).and_then(|t| t.strip_prefix("/nix/store/"));
-            if !named.is_some_and(|n| g.names.contains(n)) {
+            if !in_union(&union, source) {
                 gaps.push(format!(
-                    "the fixed file {} (its source {source} is not in the guest's store: on macOS the guest shares \
-                     the root's guest store only)",
+                    "the fixed file {} (its source {source} is not in the run's Linux store: on macOS the guest \
+                     shares the run's guest store only)",
                     f.value
                 ));
                 continue;
@@ -456,16 +625,16 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             key: scion_key(&s.path),
         });
     }
-    if let Some(g) = i.guest {
-        for pk in p.effective("package") {
-            if !g.packages.contains_key(&pk.value) {
-                gaps.push(format!(
-                    "a package built for macOS ({}, from {}): the msb backend on macOS runs the root's standard set \
-                     only, as its Linux builds",
-                    pk.value,
-                    sources_of(pk)
-                ));
-            }
+    // macOS: a package is carried out when it is in the run's store (core put its Linux build there); a darwin build
+    // is not (not checked for a policy of another system, refused above as a whole)
+    if mac && p.system.as_deref() == Some(MACOS_GUEST_SYSTEM) {
+        for pk in p.effective("package").filter(|pk| !in_union(&union, &pk.value)) {
+            gaps.push(format!(
+                "a package built for macOS ({}, from {}): not in the run's Linux store (the msb backend on macOS runs \
+                 packages built for {MACOS_GUEST_SYSTEM} only)",
+                pk.value,
+                sources_of(pk)
+            ));
         }
     }
     if !gaps.is_empty() {
@@ -515,8 +684,8 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             store.insert(t.to_string());
         }
     }
-    // macOS: the guest's store is the guest store, whole (the root's guest closures); no paths of the run's own
-    if i.guest.is_some() {
+    // macOS: the guest's store is the run's guest store, whole (checked above: exactly its closure)
+    if mac {
         store.clear();
     }
     let dir = |f: &str| f.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_string());
@@ -573,7 +742,7 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
             .filter(|_| i.guest.is_none())
             .map(|b| b.trim_end_matches('/').to_string()),
         store: store.into_iter().collect(),
-        guest_store: i.guest.map(|g| g.store.to_string()),
+        guest_store: l.guest_store.clone().filter(|_| mac),
         tools_path,
         pins,
         limits: PlanLimits {
@@ -675,12 +844,8 @@ fn environment(i: &Inputs) -> (Vec<(String, String)>, Vec<String>, BTreeMap<Stri
     let mut path: Vec<String> = vec![];
     let mut tools = None;
     for pk in p.effective("package") {
-        // macOS: the Linux build of the darwin path (the plan refused any other)
-        let value = i
-            .guest
-            .and_then(|g| g.packages.get(&pk.value))
-            .unwrap_or(&pk.value);
-        let b = format!("{value}/bin");
+        // macOS too: the policy names the Linux builds themselves (the plan refused any other)
+        let b = format!("{}/bin", pk.value);
         if pk.tools == Some(true) {
             tools = Some(b.clone());
         }
@@ -907,6 +1072,7 @@ mod tests {
         let p = policy::parse(&v.to_string()).unwrap();
         plan(&Inputs {
             guest: None,
+            host_system: "x86_64-linux",
             policy: &p,
             launch: l,
             paths: &paths(),
@@ -987,24 +1153,21 @@ mod tests {
             .collect()
     }
 
+    /// The macOS plan of V and L: ENTRIES the guest store's, as read (None: `--print`).
     fn mac_plan(
         v: &serde_json::Value,
         l: &Launch,
         net: &NetTools,
-        twins: &BTreeMap<String, String>,
-        names: &BTreeSet<String>,
+        entries: Option<&Result<BTreeSet<String>, String>>,
     ) -> Result<Plan, Vec<String>> {
         let p = policy::parse(&v.to_string()).unwrap();
         plan(&Inputs {
-            guest: Some(Guest {
-                packages: twins,
-                store: "/g/store",
-                names,
-            }),
+            guest: Some(Guest { entries }),
+            host_system: "aarch64-darwin",
             policy: &p,
             launch: l,
             paths: &paths(),
-            base_closure: &["/nix/store/c-coreutils".into()],
+            base_closure: &MAC_BASE.map(String::from),
             guest_closure: &["/nix/store/g-git".into()],
             rundir: "/r",
             limits: crate::config::Config::default().limits().unwrap(),
@@ -1012,45 +1175,87 @@ mod tests {
         })
     }
 
-    /// The macOS slice, lead decisions 2, 3 and 9 and review M5: each package only as its Linux build, named on PATH;
-    /// any other a gap naming it and its source; no guest launcher; the guest store whole; a fixed file's source in
-    /// it; closure-store and nix refused; the shims' python the guest's.
+    /// macOS's base closure: the store paths of the guest's programs ([`paths`]'s: bash, coreutils, cacert, terminfo,
+    /// tzdata, tar, util-linux), the Linux builds a real config's baseClosure holds.
+    const MAC_BASE: [&str; 7] = [
+        "/nix/store/b-bash",
+        "/nix/store/c-coreutils",
+        "/nix/store/d-ca",
+        "/nix/store/e-terminfo",
+        "/nix/store/f-tzdata",
+        "/nix/store/h-tar",
+        "/nix/store/i-util-linux",
+    ];
+
+    /// A guest store's path, as core names it.
+    const GS: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-pot-guest-store";
+
+    /// The fixture made macOS's: the guest's system named, each package a Linux build (`/nix/store/linux-…`), and a
+    /// launch.json whose closure holds them and whose guest store is GS.
+    fn mac_fixture() -> (serde_json::Value, Launch, Vec<(String, serde_json::Value)>) {
+        let mut v = offline(fixture());
+        v["system"] = MACOS_GUEST_SYSTEM.into();
+        v["backend"]["proved"] = serde_json::json!(crate::probe::MACOS_GUARANTEES);
+        for it in v["items"].as_array_mut().unwrap() {
+            if it["kind"] == "package" {
+                it["value"] = it["value"]
+                    .as_str()
+                    .unwrap()
+                    .replace("/nix/store/", "/nix/store/linux-")
+                    .into();
+            }
+        }
+        let all = packages(&v);
+        let mut l = launch();
+        l.closure = all.iter().map(|(p, _)| p.clone()).collect();
+        l.guest_store = Some(GS.into());
+        (v, l, all)
+    }
+
+    /// The guest store's entries for L with NET: exactly the union.
+    fn entries_of(l: &Launch, net: &NetTools) -> BTreeSet<String> {
+        l.closure
+            .iter()
+            .map(String::as_str)
+            .chain(MAC_BASE.iter().copied())
+            .chain(["/nix/store/g-git"])
+            .chain(net.net_closure.iter().map(String::as_str))
+            .chain(net.shim_closure.iter().map(String::as_str))
+            .map(|p| store_top(p).unwrap()["/nix/store/".len()..].to_string())
+            .collect()
+    }
+
+    /// Composition on macOS: the policy names the Linux builds themselves, each carried out when it is in the run's
+    /// own guest store (launch.json's guestStore, shared whole), PATH from the values; any other a gap naming it and
+    /// its source; no guest launcher; a fixed file's source in the store; closure-store proved; nix refused; the
+    /// shims' python the guest's.
     #[test]
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // every macOS gap, then the plan
-    fn the_macos_gaps() {
-        let mut v = offline(fixture());
-        v["backend"]["proved"] = serde_json::json!(crate::probe::MACOS_GUARANTEES);
-        let all = packages(&v);
-        let twin = |d: &str| d.replace("/nix/store/", "/nix/store/linux-");
-        let twins: BTreeMap<String, String> = all.iter().map(|(d, _)| (d.clone(), twin(d))).collect();
-        let names: BTreeSet<String> = ["s-cfg".to_string()].into();
+    fn the_macos_plan() {
+        let (v, l, all) = mac_fixture();
         let mut net = tools();
         net.guest_python = Some("/nix/store/z-linux-python/bin/python3".into());
-        let p = mac_plan(&v, &launch(), &net, &twins, &names).unwrap();
+        net.shim_closure.push("/nix/store/z-linux-python".into());
+        let ok = Ok(entries_of(&l, &net));
+        let p = mac_plan(&v, &l, &net, Some(&ok)).unwrap();
         assert_eq!(p.pot_bin, None);
         assert!(p.store.is_empty());
-        assert_eq!(p.guest_store.as_deref(), Some("/g/store"));
+        assert_eq!(p.guest_store.as_deref(), Some(GS));
         let set: BTreeMap<_, _> = p.set.iter().cloned().collect();
         let path: Vec<&str> = set["PATH"].split(':').collect();
-        let want: Vec<String> = all.iter().map(|(d, _)| format!("{}/bin", twin(d))).collect();
+        let want: Vec<String> = all.iter().map(|(d, _)| format!("{d}/bin")).collect();
         assert_eq!(path, want.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(!set["PATH"].contains("p-pot") && set["POT_TOOLS"].contains("/nix/store/linux-"));
-        // a package with no Linux build: its path and its source
-        let mut short = twins.clone();
-        let (gone, _) = all.last().unwrap().clone();
-        short.remove(&gone);
-        let e = mac_plan(&v, &launch(), &net, &short, &names).unwrap_err();
-        assert_eq!(e.len(), 1, "{e:?}");
+        // --print: the same plan, the store's entries not read
+        assert_eq!(mac_plan(&v, &l, &net, None).unwrap(), p);
+        // closure-store is proved on macOS
         assert!(
-            e[0].starts_with(&format!("a package built for macOS ({gone}, from ")),
-            "{e:?}"
+            v["backend"]["proved"]
+                .as_array()
+                .unwrap()
+                .contains(&"closure-store".into())
         );
-        assert!(
-            e[0].ends_with(
-                "): the msb backend on macOS runs the root's standard set only, as its Linux builds"
-            ),
-            "{e:?}"
-        );
+        // a package not in the run's store (a darwin build): its path and its source
         let mut k = v.clone();
         k["items"]
             .as_array_mut()
@@ -1058,32 +1263,25 @@ mod tests {
             .push(serde_json::json!({ "kind": "package",
             "value": "/nix/store/k-kit-tool", "class": "see", "effective": true,
             "sources": [{ "kit": "repo:x", "file": "kit.json", "as": "see" }, { "flag": "--package" }] }));
-        assert_eq!(
-            mac_plan(&k, &launch(), &net, &twins, &names).unwrap_err(),
-            [
-                "a package built for macOS (/nix/store/k-kit-tool, from kit repo:x, --package): the msb backend on \
-              macOS runs the root's standard set only, as its Linux builds"
-            ]
-        );
-        // closure-store is not proved on macOS; nix is refused
-        let mut cs = v.clone();
-        cs["backend"]["proved"]
-            .as_array_mut()
-            .unwrap()
-            .push("closure-store".into());
-        assert_eq!(
-            mac_plan(&cs, &launch(), &net, &twins, &names).unwrap_err(),
-            ["the closure-store guarantee"]
-        );
-        let mut l = launch();
-        l.host_tools.nix = Some("/nix/store/x-nix/bin/nix".into());
+        let gap = "a package built for macOS (/nix/store/k-kit-tool, from kit repo:x, --package): not in the run's \
+                   Linux store (the msb backend on macOS runs packages built for aarch64-linux only)";
+        assert_eq!(mac_plan(&k, &l, &net, Some(&ok)).unwrap_err(), [gap]);
+        assert_eq!(mac_plan(&k, &l, &net, None).unwrap_err(), [gap]);
+        // a package in the store through another path of its own (its bin/): carried out
+        let mut kl = l.clone();
+        kl.closure.push("/nix/store/k-kit-tool".into());
+        let kok = Ok(entries_of(&kl, &net));
+        assert!(mac_plan(&k, &kl, &net, Some(&kok)).is_ok());
+        // nix is refused
+        let mut nl = l.clone();
+        nl.host_tools.nix = Some("/nix/store/x-nix/bin/nix".into());
         let mut nix = with_bindings(v.clone(), &["nix"]);
         nix["backend"]["proved"] = serde_json::json!(crate::probe::MACOS_GUARANTEES);
         assert_eq!(
-            mac_plan(&nix, &l, &net, &twins, &names).unwrap_err(),
+            mac_plan(&nix, &nl, &net, Some(&ok)).unwrap_err(),
             ["a nix binding (the msb backend on macOS has no nix relay)"]
         );
-        // a fixed file in the home: its source in the guest store, else a gap
+        // a fixed file in the home: its source in the run's store, else a gap
         let file = |src: &str| {
             serde_json::json!({ "kind": "file", "value": "~/.cfg", "class": "see", "effective": true,
                 "sources": [{ "root": "default" }], "source": src, "mode": "fixed" })
@@ -1093,7 +1291,10 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(file("/nix/store/s-cfg/c.json"));
-        let fp = mac_plan(&f, &launch(), &net, &twins, &names).unwrap();
+        let mut fl = l.clone();
+        fl.closure.push("/nix/store/s-cfg".into());
+        let fok = Ok(entries_of(&fl, &net));
+        let fp = mac_plan(&f, &fl, &net, Some(&fok)).unwrap();
         assert!(
             fp.pins
                 .iter()
@@ -1105,16 +1306,26 @@ mod tests {
             .unwrap()
             .push(file("/nix/store/d-darwin-cfg/c.json"));
         assert_eq!(
-            mac_plan(&f, &launch(), &net, &twins, &names).unwrap_err(),
+            mac_plan(&f, &l, &net, Some(&ok)).unwrap_err(),
             [
-                "the fixed file ~/.cfg (its source /nix/store/d-darwin-cfg/c.json is not in the guest's store: on macOS \
-              the guest shares the root's guest store only)"
+                "the fixed file ~/.cfg (its source /nix/store/d-darwin-cfg/c.json is not in the run's Linux store: on \
+                 macOS the guest shares the run's guest store only)"
             ]
         );
         // the network: the shims' python in the guest is guestPython, the proxy's on the host the host's
         let mut nb = with_bindings(fixture(), &["status.relay"]);
+        nb["system"] = MACOS_GUEST_SYSTEM.into();
         nb["backend"]["proved"] = serde_json::json!(crate::probe::MACOS_GUARANTEES);
-        let n = mac_plan(&nb, &launch(), &net, &twins, &names);
+        for it in nb["items"].as_array_mut().unwrap() {
+            if it["kind"] == "package" {
+                it["value"] = it["value"]
+                    .as_str()
+                    .unwrap()
+                    .replace("/nix/store/", "/nix/store/linux-")
+                    .into();
+            }
+        }
+        let n = mac_plan(&nb, &l, &net, Some(&ok));
         let n = n.unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(n.relay_args[4], "/nix/store/z-linux-python/bin/python3");
         assert!(n.helpers.proxy.as_ref().unwrap()[0].ends_with("y-python/bin/python3"));
@@ -1125,6 +1336,302 @@ mod tests {
         // a Linux plan.json has no guest_store
         let linux = try_plan(&offline(fixture()), &launch()).unwrap();
         assert!(!serde_json::to_string(&linux).unwrap().contains("guest_store"));
+    }
+
+    /// Composition: the run's packages' system. macOS: aarch64-linux, named, else refused (an absent one is the
+    /// host's, darwin builds); Linux: absent or the host's. launch.json's guest store: required on macOS, refused on
+    /// Linux.
+    #[test]
+    fn the_system_and_the_guest_store_are_checked() {
+        let (v, l, _) = mac_fixture();
+        let net = tools();
+        let ok = Ok(entries_of(&l, &net));
+        let mut none = v.clone();
+        none.as_object_mut().unwrap().remove("system");
+        assert_eq!(
+            mac_plan(&none, &l, &net, Some(&ok)).unwrap_err(),
+            [
+                "packages built for the host (policy.json names no system: the msb backend on macOS runs packages \
+                 built for aarch64-linux only)"
+            ]
+        );
+        let mut x86 = v.clone();
+        x86["system"] = "x86_64-linux".into();
+        assert_eq!(
+            mac_plan(&x86, &l, &net, Some(&ok)).unwrap_err(),
+            [
+                "packages built for x86_64-linux (the msb backend on macOS runs packages built for aarch64-linux only)"
+            ]
+        );
+        let mut nl = l.clone();
+        nl.guest_store = None;
+        assert_eq!(
+            mac_plan(&v, &nl, &net, None).unwrap_err(),
+            ["no guest store (launch.json names no guestStore: on macOS pot builds each run's own)"]
+        );
+        // Linux: absent or the host's; a guest store refused
+        let lin = offline(fixture());
+        assert!(try_plan(&lin, &launch()).is_ok());
+        let mut own = lin.clone();
+        own["system"] = "x86_64-linux".into();
+        assert!(try_plan(&own, &launch()).is_ok());
+        own["system"] = "aarch64-linux".into();
+        assert_eq!(
+            try_plan(&own, &launch()).unwrap_err(),
+            ["packages built for aarch64-linux (this host is x86_64-linux)"]
+        );
+        let mut gl = launch();
+        gl.guest_store = Some(GS.into());
+        assert_eq!(
+            try_plan(&lin, &gl).unwrap_err(),
+            [
+                "a guest store (launch.json's guestStore: the msb backend on Linux shares the run's closure itself)"
+            ]
+        );
+    }
+
+    /// Review M6: the guest store is a store path, and holds exactly the union of launch.json's closure and the
+    /// config's base, guest, net and shim closures (net and shim always on macOS), in both directions; a link, a
+    /// folder not at its real path or an unreadable one is refused.
+    #[test]
+    fn the_guest_store_holds_exactly_the_runs_closure() {
+        let (v, l, _) = mac_fixture();
+        // the config's net and shim closures, with no route or shim in the policy: still in the union
+        let net = tools();
+        let want = entries_of(&l, &net);
+        assert!(want.contains("n-socat") && want.contains("q-pot") && want.contains("c-coreutils"));
+        assert!(mac_plan(&v, &l, &net, Some(&Ok(want.clone()))).is_ok());
+        let mut missing = want.clone();
+        missing.remove("n-socat");
+        assert_eq!(
+            mac_plan(&v, &l, &net, Some(&Ok(missing))).unwrap_err(),
+            [format!(
+                "the guest store {GS} (it does not hold exactly the run's closure: 1 missing, as n-socat)"
+            )]
+        );
+        let mut more = want.clone();
+        more.insert("x-extra".into());
+        more.insert("y-extra".into());
+        assert_eq!(
+            mac_plan(&v, &l, &net, Some(&Ok(more))).unwrap_err(),
+            [format!(
+                "the guest store {GS} (it does not hold exactly the run's closure: 2 more, as x-extra)"
+            )]
+        );
+        let mut both = want.clone();
+        both.remove("g-git");
+        both.insert("x-extra".into());
+        assert_eq!(
+            mac_plan(&v, &l, &net, Some(&Ok(both))).unwrap_err(),
+            [format!(
+                "the guest store {GS} (it does not hold exactly the run's closure: 1 missing, as g-git; 1 more, as \
+                 x-extra)"
+            )]
+        );
+        let e: Result<BTreeSet<String>, String> = Err(format!("the guest store {GS} is a link"));
+        assert_eq!(
+            mac_plan(&v, &l, &net, Some(&e)).unwrap_err(),
+            [format!("the guest store {GS} is a link")]
+        );
+        // not a store path
+        for bad in [
+            "/tmp/store",
+            "/nix/store/short-x",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-x/sub",
+        ] {
+            let mut bl = l.clone();
+            bl.guest_store = Some(bad.into());
+            assert_eq!(
+                mac_plan(&v, &bl, &net, None).unwrap_err(),
+                [format!("a guest store that is not a store path ({bad})")]
+            );
+        }
+    }
+
+    /// Every guest program the config names (sh, shell, env, cacert's file, terminfo, tzdir, mount, git, tar, socat,
+    /// shim, the shims' python) lies in the run's guest store on macOS, else the run is refused naming it: the store
+    /// is exactly the closures, so a config whose program is outside them would start a guest that can't run it.
+    #[test]
+    fn the_guest_programs_are_in_the_runs_store() {
+        type Set = fn(&mut Paths, &mut NetTools, String);
+        let (v, l, _) = mac_fixture();
+        let mut net = tools();
+        net.guest_python = Some("/nix/store/z-linux-python/bin/python3".into());
+        net.shim_closure.push("/nix/store/z-linux-python".into());
+        assert!(mac_plan(&v, &l, &net, None).is_ok());
+        let p = policy::parse(&v.to_string()).unwrap();
+        let with = |paths: &Paths, net: &NetTools| {
+            plan(&Inputs {
+                guest: Some(Guest { entries: None }),
+                host_system: "aarch64-darwin",
+                policy: &p,
+                launch: &l,
+                paths,
+                base_closure: &MAC_BASE.map(String::from),
+                guest_closure: &["/nix/store/g-git".into()],
+                rundir: "/r",
+                limits: crate::config::Config::default().limits().unwrap(),
+                net,
+            })
+        };
+        let out = "/nix/store/x-darwin";
+        let cases: [(&str, Set); 12] = [
+            ("sh", |p, _, v| p.sh = v),
+            ("shell", |p, _, v| p.shell = v),
+            ("env", |p, _, v| p.env = v),
+            ("cacert", |p, _, v| p.cacert = v),
+            ("terminfo", |p, _, v| p.terminfo = v),
+            ("tzdir", |p, _, v| p.tzdir = v),
+            ("mount", |p, _, v| p.mount = v),
+            ("guestGit", |p, _, v| p.git = v),
+            ("guestTar", |p, _, v| p.tar = v),
+            ("socat", |_, n, v| n.socat = Some(v)),
+            ("shim", |_, n, v| n.shim = Some(v)),
+            ("guestPython", |_, n, v| n.guest_python = Some(v)),
+        ];
+        for (key, set) in cases {
+            let (mut ps, mut n) = (paths(), net.clone());
+            set(&mut ps, &mut n, format!("{out}/bin/{key}"));
+            assert_eq!(
+                with(&ps, &n).unwrap_err(),
+                [format!(
+                    "the guest's {key} ({out}/bin/{key}: not in the run's guest store, the closures of launch.json \
+                     and the config)"
+                )],
+                "{key}"
+            );
+        }
+        // Linux: no such check (the guest's store is the run's paths and these, shared by path)
+        let mut ps = paths();
+        ps.sh = format!("{out}/bin/sh");
+        let lin = offline(fixture());
+        let lp = policy::parse(&lin.to_string()).unwrap();
+        assert!(
+            plan(&Inputs {
+                guest: None,
+                host_system: "x86_64-linux",
+                policy: &lp,
+                launch: &launch(),
+                paths: &ps,
+                base_closure: &["/nix/store/c-coreutils".into()],
+                guest_closure: &["/nix/store/g-git".into()],
+                rundir: "/r",
+                limits: crate::config::Config::default().limits().unwrap(),
+                net: &tools(),
+            })
+            .is_ok()
+        );
+    }
+
+    /// A store path's form: Nix's base32 hash (no e, o, u or t), a name of Nix's characters.
+    #[test]
+    fn a_store_path_is_nixs_form() {
+        assert!(store_path(GS));
+        assert!(store_path(
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a+b_c.d?=-1"
+        ));
+        for bad in [
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-.hidden",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a/b",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a b",
+            "/nix/store/e123456789abcdfghijklmnpqrsvwxyz-a",
+            "/nix/store/0123456789ABCDFGHIJKLMNPQRSVWXYZ-a",
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxy-a",
+            "/nix/store//0123456789abcdfghijklmnpqrsvwxyz-a",
+            "/nix/store/../store/0123456789abcdfghijklmnpqrsvwxyz-a",
+            "/tmp/0123456789abcdfghijklmnpqrsvwxyz-a",
+            "",
+        ] {
+            assert!(!store_path(bad), "{bad}");
+        }
+    }
+
+    /// The guest store as read: a folder at its real path; a link, a file, a folder reached through a link refused.
+    #[test]
+    fn the_guest_store_is_read_as_a_folder_never_a_link() {
+        let d = std::env::temp_dir().join(format!("pot-msb-gstore-{}", std::process::id()));
+        let _ = pot_backend::files::remove_tree(&d);
+        std::fs::create_dir_all(d.join("s/a-one")).unwrap();
+        let d = std::fs::canonicalize(&d).unwrap();
+        std::fs::write(d.join("s/b-two"), "").unwrap();
+        std::os::unix::fs::symlink("a-one", d.join("s/c-three")).unwrap();
+        assert_eq!(
+            store_entries(&d.join("s")).unwrap(),
+            ["a-one", "b-two", "c-three"].map(String::from).into()
+        );
+        std::os::unix::fs::symlink(d.join("s"), d.join("link")).unwrap();
+        assert_eq!(
+            store_entries(&d.join("link")).unwrap_err(),
+            format!("the guest store {}/link is a link", d.display())
+        );
+        assert_eq!(
+            store_entries(&d.join("s/b-two")).unwrap_err(),
+            format!("the guest store {}/s/b-two is not a folder", d.display())
+        );
+        std::os::unix::fs::symlink(&d, d.join("up")).unwrap();
+        assert_eq!(
+            store_entries(&d.join("up/s")).unwrap_err(),
+            format!(
+                "the guest store {}/up/s is not its real path ({}/s)",
+                d.display(),
+                d.display()
+            )
+        );
+        assert!(
+            store_entries(&d.join("gone"))
+                .unwrap_err()
+                .starts_with("the guest store ")
+        );
+        pot_backend::files::remove_tree(&d).unwrap();
+    }
+
+    /// Review L3: Linux's guest store is unchanged by composition: the store tops of launch.json's closure, the base's
+    /// and guest tools', every package and fixed file source and the run's pot; net and shim only with a route or a
+    /// shim.
+    #[test]
+    fn the_linux_store_union_is_unchanged() {
+        let v = offline(fixture());
+        let p = try_plan(&v, &launch()).unwrap();
+        let mut want: BTreeSet<String> = [
+            "/nix/store/k-kits",
+            "/nix/store/c-coreutils",
+            "/nix/store/g-git",
+            "/nix/store/p-pot",
+        ]
+        .map(String::from)
+        .into();
+        want.extend(
+            packages(&v)
+                .into_iter()
+                .map(|(p, _)| store_top(&p).unwrap().to_string()),
+        );
+        for x in paths_tops() {
+            want.insert(x);
+        }
+        assert_eq!(p.store.iter().cloned().collect::<BTreeSet<_>>(), want);
+        assert_eq!(p.guest_store, None);
+        // with status.relay: the shims' and the routes' closures join
+        let nb = with_bindings(fixture(), &["status.relay"]);
+        let n = try_plan_with(&nb, &launch(), &tools()).unwrap();
+        for c in [
+            "/nix/store/n-socat",
+            "/nix/store/w-netwrap",
+            "/nix/store/y-python",
+            "/nix/store/q-pot",
+        ] {
+            assert!(n.store.contains(&c.to_string()), "{c}");
+        }
+    }
+
+    /// The store tops of [`paths`]' store paths.
+    fn paths_tops() -> Vec<String> {
+        let p = paths();
+        [p.sh, p.shell, p.env, p.cacert, p.terminfo, p.tzdir]
+            .iter()
+            .map(|x| store_top(x).unwrap().to_string())
+            .collect()
     }
 
     /// Design §2: the network passes with the proxy's programs there; else its gap names what is missing.

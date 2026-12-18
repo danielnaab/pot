@@ -42,12 +42,32 @@ SECRET_RE = re.compile(r"^(\.env|\.env\..*|.*\.tfstate.*|id_(rsa|dsa|ecdsa|ed255
 PAYLOAD_DIRS = {".venv", "node_modules", "site-packages"}
 
 
-def load(rundir):
+def load(rundir, check=True, backend="bubblewrap"):
+    """policy.json and launch.json. With CHECK, a run for another system than the host's is refused (policy-1's
+    `system`, launch-1's `guestStore`): this backend runs the host's packages only, as the container backend refuses
+    it (review round 1, L3). The refusal's own message reads the files without it (its context)."""
     with open(os.path.join(rundir, "policy.json")) as f:
         policy = json.load(f)
     with open(os.path.join(rundir, "launch.json")) as f:
         launch = json.load(f)
+    if check:
+        other_system(policy, launch, host_system(), backend)
     return policy, launch
+
+
+def host_system():
+    """The host's Nix system (aarch64-darwin, x86_64-linux), as pot_backend::policy::host_system."""
+    import platform
+    arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower())
+    return f"{arch}-{'darwin' if sys.platform == 'darwin' else sys.platform}"
+
+
+def other_system(policy, launch, host, backend):
+    s = policy.get("system")
+    if s is not None and s != host:
+        raise Stop(f"the {backend} backend runs packages built for this host ({host}), not {s}")
+    if launch.get("guestStore") is not None:
+        raise Stop(f"launch.json names a guestStore, which the {backend} backend does not use")
 
 
 def eff(policy, kind):
@@ -1520,7 +1540,7 @@ def main(argv):
     except Stop as e:
         policy = {}
         try:
-            policy, _ = load(rundir)
+            policy, _ = load(rundir, check=False)
         except Exception:
             pass
         print(visible(f"pot ({policy.get('context', 'run')}): {e}"), file=sys.stderr)

@@ -4,7 +4,9 @@
 //! They boot VMs, so they run only when asked: `POT_TEST_MSB` names the pinned msb (`nix build .#msb`) and
 //! `sysctl kern.hv_support` is 1. GitHub's macOS runners can't run nested VMs: these run on a Mac only. The config is
 //! mkRoot's darwin msb config, built once with `nix build` from this checkout, its `msb` the one `POT_TEST_MSB`
-//! names and its `shortDir` a short folder of this test run's own. The guest scripts (`ENTRY`, `KILL`, …) run only
+//! names and its `shortDir` a short folder of this test run's own. Each run's guest store is built as core builds it
+//! (the composition slice): the root's `guestStoreExpr` over the run's closure, the root's `guest."aarch64-linux"`
+//! closure and any packages a test adds (Linux builds from the binary cache: no Linux builder). The guest scripts (`ENTRY`, `KILL`, …) run only
 //! in the VMs, through `msb exec`: nothing here runs one on the host.
 
 #![allow(clippy::many_single_char_names)] // vm.rs's names: s, w, p, l, o, the setup, world, policy, launch, output
@@ -22,7 +24,9 @@ use super::{
 };
 
 /// mkRoot's darwin msb config (nix/root.nix's `msbConfigDarwin`): pot-msb itself is the cargo build's, so the root's
-/// own backend program is never built (`msbFor` names coreutils, unused).
+/// own backend program is never built (`msbFor` names coreutils, unused). Beside it the manifest's parts core reads
+/// for a run on macOS: `guestStoreExpr` and `guest."aarch64-linux"` (standard, closure); and `hello`, pkgsLinux's,
+/// a package outside the standard set (cached for aarch64-linux).
 const CONFIG_NIX: &str = r#"{ pot }:
 let
   nixpkgs = (builtins.getFlake pot).inputs.nixpkgs;
@@ -33,10 +37,16 @@ let
   mkRoot = import (pot + "/nix/root.nix") { inherit potSrc; containerFor = unused; msbFor = unused; };
   root = mkRoot { inherit pkgs; name = "vmtest"; msb = { cpus = 1; memory = "1G"; disk = "2G"; };
     contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
-in pkgs.linkFarm "pot-msb-vmtest" [ { name = "backend"; path = root.passthru.msbBackend; } ]"#;
+  m = root.passthru.root;
+in pkgs.linkFarm "pot-msb-vmtest" [ { name = "backend"; path = root.passthru.msbBackend; }
+  { name = "guest.json"; path = pkgs.writeText "pot-msb-vmtest-guest.json" (builtins.toJSON {
+      inherit (m.backends.msb) guestStoreExpr system; inherit (m.guest."aarch64-linux") standard closure;
+      hello = pkgs.pkgsLinux.hello; }); } ]"#;
 
 pub struct Mac {
     config: serde_json::Value,
+    /// The root manifest's guest parts (`guestStoreExpr`, `standard`, `closure`) and pkgsLinux's `hello`.
+    guest: serde_json::Value,
     msb: String,
     dir: PathBuf,
     /// The test run's short folder (`/private/tmp/pot-msb-vm-UID`: short enough for msb's sockets).
@@ -93,6 +103,8 @@ pub fn mac() -> Option<&'static Mac> {
             .nth(1)
             .unwrap();
         let mut config: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let guest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(farm.join("guest.json")).unwrap()).unwrap();
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vm-macos");
         fs::create_dir_all(&dir).unwrap();
         let me = fs::metadata(&dir).unwrap().uid();
@@ -101,6 +113,7 @@ pub fn mac() -> Option<&'static Mac> {
         config["shortDir"] = short.display().to_string().into();
         Some(Mac {
             config,
+            guest,
             msb,
             dir,
             short,
@@ -121,24 +134,76 @@ fn cfg(s: &Mac, key: &str) -> String {
         .to_string()
 }
 
-/// The darwin store path of the standard package whose name has NAME (`-bash-interactive-`), the key
-/// `guestPackages` maps to its Linux build.
-fn standard(s: &Mac, name: &str) -> String {
-    s.config["guestPackages"]
-        .as_object()
+/// The standard package whose name has NAME (`-bash-interactive-`): its Linux build (the manifest's
+/// `guest."aarch64-linux".standard`), which a run's policy names on macOS.
+fn linux(s: &Mac, name: &str) -> String {
+    s.guest["standard"]
+        .as_array()
         .unwrap()
-        .keys()
+        .iter()
+        .filter_map(|v| v.as_str())
         .find(|k| k.contains(name))
         .unwrap_or_else(|| panic!("no standard package {name}"))
-        .clone()
+        .to_string()
 }
 
-/// Its Linux build, as the guest sees it.
-fn linux(s: &Mac, name: &str) -> String {
-    s.config["guestPackages"][standard(s, name)]
-        .as_str()
+/// The guest's every-run closure (`guest."aarch64-linux".closure`'s lines).
+fn guest_closure(s: &Mac) -> Vec<String> {
+    let f = s.guest["closure"].as_str().unwrap();
+    fs::read_to_string(f)
         .unwrap()
-        .to_string()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The closure of PATHS (`nix path-info -r`), store paths.
+fn closure_of(paths: &[String]) -> Vec<String> {
+    if paths.is_empty() {
+        return vec![];
+    }
+    let out = Command::new("nix")
+        .args(["path-info", "-r"])
+        .args(paths)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "nix path-info: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// A run's guest store as core builds it (core/pot.py's `guest_store`): the root's `guestStoreExpr` over CLOSURE (a
+/// list file in TOP), GC-rooted at `TOP/msb-store`.
+fn guest_store(s: &Mac, top: &Path, closure: &[String]) -> String {
+    let list = top.join("msb-store.list");
+    fs::write(&list, closure.join("\n") + "\n").unwrap();
+    let expr = format!(
+        "import {} {{ list = /. + \"{}\"; }}",
+        s.guest["guestStoreExpr"].as_str().unwrap(),
+        list.display()
+    );
+    let out = Command::new("nix")
+        .args(["build", "--impure", "--print-out-paths", "--out-link"])
+        .arg(top.join("msb-store"))
+        .args(["--expr", &expr])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "nix build (the guest store): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
 #[derive(Default)]
@@ -147,8 +212,10 @@ struct Opts {
     net: Vec<String>,
     /// Bindings (`nix`), as vm.rs's.
     caps: Vec<&'static str>,
-    /// More package items, by store path (a darwin build with no Linux one).
+    /// More package items, by store path (in the run's store, as `--package`'s: its closure added to launch.json's).
     packages: Vec<String>,
+    /// Package items left out of the run's store (a darwin build).
+    outside: Vec<String>,
     /// The config changed: KEY, VALUE.
     config: Vec<(&'static str, serde_json::Value)>,
     /// prepare is expected to refuse: its stderr kept in `World::refused`.
@@ -233,13 +300,15 @@ impl World {
         let w = src.display().to_string();
         p["run"] = id.clone().into();
         p["backend"]["name"] = "msb".into();
+        p["system"] = "aarch64-linux".into();
         p["backend"]["proved"] = serde_json::json!([
             "separate-kernel",
             "own-netns",
             "own-pidns",
             "no-tiocsti",
             "local-listen",
-            "same-path-clone"
+            "same-path-clone",
+            "closure-store"
         ]);
         p["workspace"][0]["path"] = w.clone().into();
         p["workspace"][0]["common"] = format!("{w}/.git").into();
@@ -250,12 +319,18 @@ impl World {
                 "sources": [{ "root": "standard" }], "effective": true })
         };
         let mut items = vec![
-            package(&standard(s, "-bash-interactive-")),
-            package(&standard(s, "-coreutils-")),
-            package(&standard(s, "-git-minimal-")),
-            package(&standard(s, "-curl-")),
+            package(&linux(s, "-bash-interactive-")),
+            package(&linux(s, "-coreutils-")),
+            package(&linux(s, "-git-minimal-")),
+            package(&linux(s, "-curl-")),
         ];
-        items.extend(opts.packages.iter().map(|p| package(p)));
+        items.extend(opts.packages.iter().chain(&opts.outside).map(|p| package(p)));
+        // launch.closure as core writes it for a guest system: the guest's closure and the run's packages' closures
+        let mut closure = guest_closure(s);
+        closure.extend(closure_of(&opts.packages));
+        closure.sort();
+        closure.dedup();
+        let store = guest_store(s, &top, &closure);
         p["items"] = items.into();
         p["children"] = serde_json::json!({});
         p["grants"] = serde_json::json!([]);
@@ -277,7 +352,8 @@ impl World {
         let m = fs::metadata(&run).unwrap();
         let l = serde_json::json!({
             "argv": [cfg(s, "shell"), "-c", script], "cwd": w, "home": top.join("home"),
-            "user": "u", "group": "g", "uid": m.uid(), "gid": m.gid(), "closure": [],
+            "user": "u", "group": "g", "uid": m.uid(), "gid": m.gid(), "closure": closure,
+            "guestStore": store,
             "clone": clone, "potBin": "/nix/store/00000000000000000000000000000000-pot/bin",
             "hostTools": { "nix": "/nix/var/nix/profiles/default/bin/nix" }
         });
@@ -493,12 +569,10 @@ fn macos_the_clone_round_trip() {
     let sb = fs::metadata(w.run.join("msb/msb.sb")).unwrap();
     assert_eq!(sb.mode() & 0o777, 0o600);
     let argv = String::from_utf8_lossy(&fs::read(w.run.join("msb/create.argv")).unwrap()).replace('\0', " ");
-    assert!(
-        argv.contains(&format!("-v {}:/nix/store:ro", cfg(s, "guestStore"))),
-        "{argv}"
-    );
     let launch: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(w.run.join("launch.json")).unwrap()).unwrap();
+    let store = launch["guestStore"].as_str().unwrap();
+    assert!(argv.contains(&format!("-v {store}:/nix/store:ro")), "{argv}");
     assert!(
         launch["notes"].to_string().contains("puts no pot in the VM"),
         "{launch}"
@@ -851,8 +925,8 @@ fn macos_the_short_folder_is_checked() {
     let _ = fs::remove_dir(&open);
 }
 
-/// Refused on macOS before any VM (lead decisions 2 and 9): the nix binding, and a package with no Linux build,
-/// named with its source.
+/// Refused on macOS before any VM (lead decisions 2 and 9; composition): the nix binding, and a package not in the
+/// run's Linux store (a darwin build), named with its source.
 #[test]
 fn macos_nix_and_a_darwin_package_are_refused() {
     let Some(s) = mac() else { return };
@@ -879,17 +953,96 @@ fn macos_nix_and_a_darwin_package_are_refused() {
         "mac-package",
         "true",
         &Opts {
-            packages: vec![top.display().to_string()],
+            outside: vec![top.display().to_string()],
             refused: true,
             ..Opts::default()
         },
     );
     assert!(
         w.refused.contains(&format!(
-            "a package built for macOS ({}, from the root's standard)",
+            "a package built for macOS ({}, from the root's standard): not in the run's Linux store (the msb \
+             backend on macOS runs packages built for aarch64-linux only)",
             top.display()
         )),
         "{}",
         w.refused
     );
+}
+
+/// Composition: a package outside the standard set (pkgsLinux's hello, as `--package hello` gives it) runs in the
+/// guest from the run's own store, which holds exactly the run's closure: no regular file anywhere in it is Mach-O.
+#[test]
+fn macos_a_package_runs_from_the_runs_own_store() {
+    let Some(s) = mac() else { return };
+    let hello = s.guest["hello"].as_str().unwrap().to_string();
+    let w = World::new(
+        s,
+        "mac-package-runs",
+        "hello; command -v hello",
+        &Opts {
+            packages: vec![hello.clone()],
+            ..Opts::default()
+        },
+    );
+    let launch: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(w.run.join("launch.json")).unwrap()).unwrap();
+    let store = PathBuf::from(launch["guestStore"].as_str().unwrap());
+    let top = hello.trim_start_matches("/nix/store/");
+    assert!(store.join(top).is_dir(), "{top} is not in the run's store");
+    // no Mach-O file anywhere in it (as tests/run.sh's no_macho), and programs at least
+    let (files, programs) = no_macho(&store);
+    assert!(files > 0 && programs > 0, "no program in the run's store");
+    let o = w.output("run");
+    assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("Hello, world!"), "{out}");
+    assert!(out.contains(&format!("{hello}/bin/hello")), "{out}");
+    w.gone(s);
+}
+
+/// A test's check of a run's guest store (tests/run.sh's `no_macho`): every regular file under STORE (links skipped,
+/// never followed) is read for its first 8 bytes, and none is Mach-O: 32- or 64-bit magic in either byte order
+/// (feedface, feedfacf, cefaedfe, cffaedfe), or universal (cafebabe, cafebabf) then a count of architectures below 20,
+/// as file(1) tells it from a Java class file's cafebabe and version (45 or more). Returns the files read and those in
+/// a `bin/` folder.
+fn no_macho(store: &Path) -> (usize, usize) {
+    const THIN: [[u8; 4]; 4] = [
+        [0xfe, 0xed, 0xfa, 0xce],
+        [0xfe, 0xed, 0xfa, 0xcf],
+        [0xce, 0xfa, 0xed, 0xfe],
+        [0xcf, 0xfa, 0xed, 0xfe],
+    ];
+    const FAT: [[u8; 4]; 2] = [[0xca, 0xfe, 0xba, 0xbe], [0xca, 0xfe, 0xba, 0xbf]];
+    let (mut files, mut programs) = (0, 0);
+    let mut dirs = vec![store.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let t = e.file_type().unwrap();
+            if t.is_dir() {
+                dirs.push(e.path());
+            } else if t.is_file() {
+                let mut head = Vec::with_capacity(8);
+                std::io::Read::read_to_end(
+                    &mut std::io::Read::take(fs::File::open(e.path()).unwrap(), 8),
+                    &mut head,
+                )
+                .unwrap();
+                let magic: Option<[u8; 4]> = head.get(..4).map(|m| m.try_into().unwrap());
+                let thin = magic.is_some_and(|m| THIN.contains(&m));
+                let fat = magic.is_some_and(|m| FAT.contains(&m))
+                    && head.len() == 8
+                    && u32::from_be_bytes(head[4..8].try_into().unwrap()) < 20;
+                assert!(
+                    !thin && !fat,
+                    "a Mach-O file in the run's store: {}",
+                    e.path().display()
+                );
+                files += 1;
+                if d.file_name().is_some_and(|n| n == "bin") {
+                    programs += 1;
+                }
+            }
+        }
+    }
+    (files, programs)
 }

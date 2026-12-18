@@ -2,4 +2,6 @@
 /clone/
 /darwin-package/
 /nix/
-/closure-store/
+/no-system/
+/no-store/
+/not-a-store/

@@ -245,7 +245,7 @@ def probe(cfg):
 # ---------------------------------------------------------------- prepare
 
 def load(rundir):
-    policy, launch = B.load(rundir)
+    policy, launch = B.load(rundir, backend="Seatbelt")
     policy["mounts"]["run"] = real(rundir)          # the run's /run/pot is its folder
     return policy, launch
 
@@ -970,7 +970,7 @@ def main(argv):
     except Stop as e:
         policy = {}
         try:
-            policy, _ = B.load(rundir)
+            policy, _ = B.load(rundir, check=False)
         except Exception:
             pass
         print(B.visible(f"pot ({policy.get('context', 'run')}): {e}"), file=sys.stderr)
