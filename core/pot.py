@@ -1086,11 +1086,16 @@ def store_x(root, p):
     return os.access(p, os.X_OK)
 
 
-def exported_kit(host, w, rel, ctxname):
+def exported_kit(host, w, rel, ctxname, system=None):
     """Under an exported root, the repository's kits as the export resolved them (built where Nix is, from a commit):
     used only when the flake directory is that commit's tree, unchanged, with every submodule at its commit; else
-    refused. pot never builds them here. Returns (out, "pot-kits"), or (None, None) when that tree has no pot-kits."""
+    refused. pot never builds them here. Returns (out, "pot-kits"), or (None, None) when that tree has no pot-kits.
+    The export's kits are its own system's: a run for another (SYSTEM, a guest's) is refused, never built."""
     fdir = os.path.join(w["top"], rel) if rel else w["top"]
+    if system and system != host.root.get("system"):
+        raise C.Refusal(f"pot ({ctxname}): {C.canon_path(fdir, host.home)}: an exported root's kits are built for "
+                        f"{host.root.get('system')}, not {system}, and pot builds no kit without Nix: run it under a "
+                        "backend that runs the root's own system, or pot host CMD")
     sel = ["--", rel] if rel else []
     tree = run_git(host, w["top"], "rev-parse", "--verify", "--quiet", f"HEAD:{rel}").stdout.strip()
     changed = run_git(host, w["top"], "status", "--porcelain=v1", "-uall", "--ignore-submodules=none", *sel).stdout.strip()
@@ -1129,19 +1134,22 @@ def flake_store_copy(nix, fdir):
     return src if isinstance(src, str) and src.startswith("/") and os.path.isdir(src) else None
 
 
-def repo_kit(host, w, rel, ctxname="work"):
+def repo_kit(host, w, rel, ctxname="work", system=None):
     """The repo kit's bundle: packages.<system>.pot-kits (v2.15.0's graft-kits alone is refused), always built with
-    path:, cached in pot's state by the flake directory's contents and the scions' state. Returns
-    (out, name), or (None, None) when the flake has neither output (no repo kit; cached the same way)."""
+    path:, cached in pot's state by the flake directory's contents and the scions' state. SYSTEM is the run's
+    (ctx_system): the root's when None; another (the msb backend's guest on macOS) is part of the cache's key and of
+    keep_roots' identity, so the host's bundle and the guest's are kept side by side. Returns (out, name), or
+    (None, None) when the flake has neither output (no repo kit; cached the same way)."""
     fdir = os.path.join(w["top"], rel) if rel else w["top"]
     key = tree_hash(host, w["top"], rel)
     w["tree"] = key
     os.makedirs(host.state, exist_ok=True)
     w["source"] = source_tree(host, w["top"], rel, worktree=not w.get("clone"))
+    guest = system if system and system != host.root.get("system") else None
     if host.root.get("export"):
-        return exported_kit(host, w, rel, ctxname)
+        return exported_kit(host, w, rel, ctxname, guest)
     cdir = os.path.join(host.state, "cache", "kits")
-    cfile = os.path.join(cdir, key.replace("/", "_") + ".json")
+    cfile = os.path.join(cdir, key.replace("/", "_") + (f".{guest}" if guest else "") + ".json")
     try:
         with open(cfile) as f:
             c = json.load(f)
@@ -1153,7 +1161,7 @@ def repo_kit(host, w, rel, ctxname="work"):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     nix = host.root.get("nix") or "nix"
-    system = host.root["system"]
+    system = guest or host.root["system"]
     if not os.path.isfile(os.path.join(fdir, "flake.lock")):
         raise C.Refusal(f"pot ({ctxname}): {C.canon_path(fdir, host.home)}/flake.lock is missing, and pot never writes one into a "
                         "workspace: run nix flake lock there, on the host, and commit it")
@@ -1189,10 +1197,12 @@ def repo_kit(host, w, rel, ctxname="work"):
     say(f"pot: building the repo kit ({path_ref(fdir)}#packages.{system}.{bundle}, copied to {src})")
     r = subprocess.run([nix, "build", "--no-link", "--no-write-lock-file", "--print-out-paths", attr], stdout=subprocess.PIPE, text=True)
     if r.returncode != 0:
+        if guest:
+            no_builder(nix, guest, ctxname, f"the repo kit ({path_ref(fdir)}#packages.{guest}.{bundle})")
         raise C.Refusal(f"pot ({ctxname}): the repo kit did not build (nix build {attr}, above), and a path: flake "
                         "directory holds no sockets or other special files; fix it, or run pot host CMD")
     out = r.stdout.strip().splitlines()[-1]
-    keep_roots(nix, host.state, w.get("id") or fdir, src, out)
+    keep_roots(nix, host.state, f"{guest} {w.get('id') or fdir}" if guest else w.get("id") or fdir, src, out)
     with open(cfile, "w") as f:
         json.dump({"out": out, "flake": fdir, "bundle": bundle, "src": src}, f)
     return out, bundle
@@ -1235,9 +1245,10 @@ def read_bundle(host, out, bundle, fdir, ctxname):
     return k
 
 
-def workspace_facts(host, paths, ctx, cache, clones=None):
+def workspace_facts(host, paths, ctx, cache, clones=None, system=None):
     """Each repository's facts. In clone mode (clones: source top -> clone), identity comes from the source
-    (§4.4) and content (the flake directory, its kits, .gitmodules) from the clone at its base (§8)."""
+    (§4.4) and content (the flake directory, its kits, .gitmodules) from the clone at its base (§8). SYSTEM is the
+    run's (ctx_system): each repo kit's bundle is the one built for it (its kit.json can differ by system)."""
     ws = []
     for path in paths:
         r = repo_of(host, path)
@@ -1256,7 +1267,7 @@ def workspace_facts(host, paths, ctx, cache, clones=None):
         kitjson = {}
         out = None
         if rel is not None:
-            out, bundle = repo_kit(host, rc, rel, ctx["name"])
+            out, bundle = repo_kit(host, rc, rel, ctx["name"], system)
             r["tree"], r["source"] = rc.get("tree"), rc.get("source")
             if out is None:
                 no_bundle_warning(host, os.path.join(r["top"], rel) if rel else r["top"], ctx["name"])
@@ -1672,6 +1683,179 @@ def select_backend(host, flags, ctx):
             "context": cn}
 
 
+def ctx_system(root, backend_name):
+    """The system a run under BACKEND_NAME executes, its packages' system: the backend's `system` in the root manifest
+    (the msb backend on macOS: its guest's, aarch64-linux), else the root's. Every source of a run's packages is
+    resolved for it: the repo kit's and the workspace bundle's packages.<system>.pot-kits, --package, the root's
+    guest tools (the composition slice, 2026-12-17)."""
+    return ((root.get("backends") or {}).get(backend_name) or {}).get("system") or root.get("system")
+
+
+def run_system(host, ctx, flags=None):
+    """ctx_system for the backend a run of CTX with FLAGS would choose; the root's when it would be refused (the run's
+    own start refuses it): for the commands that read a workspace's kits for a run (pot grant, doctor, a recipe)."""
+    try:
+        return ctx_system(host.root, select_backend(host, flags or {}, ctx)["name"])
+    except C.Refusal:
+        return host.root.get("system")
+
+
+def guest_of(root, system, ctxname):
+    """The root manifest's packages for a guest SYSTEM (guest.<system>: standard, closure, tools)."""
+    g = (root.get("guest") or {}).get(system)
+    if not isinstance(g, dict) or not g.get("closure"):
+        raise C.Refusal(f"pot ({ctxname}): this root names no packages for {system} (its guest.{system}), which its "
+                        f"runs here execute: rebuild the root with this pot's mkRoot")
+    return g
+
+
+# a Linux builder, as Nix's configuration offers one: each key read alone (`nix config show KEY`), never the whole
+# configuration, which can hold access-tokens (as nix_settings)
+BUILDER_KEYS = ("system", "extra-platforms", "builders", "external-builders")
+
+
+def builder_capability(nix, system):
+    """Whether NIX can build for SYSTEM, from its configuration alone (never a build's error text, whose wording varies
+    by version): {"can": True | False | None, "how": text}. True: `system` or `extra-platforms` names it, a `builders`
+    entry (or a line of an `@file` that exists) lists it, or an `external-builders` entry (Determinate Nix's) does.
+    None: a key nix would not show, or a value pot can't read: unknown, so Nix's own error stands. Doctor shows it."""
+    cfg = {}
+    for k in BUILDER_KEYS:
+        try:
+            r = subprocess.run([nix, "--extra-experimental-features", "nix-command", "config", "show", k],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return {"can": None, "how": f"nix config show {k} failed"}
+        if r.returncode != 0 and k == "external-builders":
+            cfg[k] = ""     # a Nix without the setting (Determinate Nix's alone) has no external builder
+            continue
+        if r.returncode != 0:
+            return {"can": None, "how": f"nix config show {k} failed"}
+        cfg[k] = r.stdout.strip()
+    if cfg["system"] == system:
+        return {"can": True, "how": f"this Nix's system is {system}"}
+    if system in cfg["extra-platforms"].split():
+        return {"can": True, "how": f"extra-platforms names {system}"}
+
+    def machines(text):
+        for line in text.replace(";", "\n").splitlines():
+            f = line.split("#", 1)[0].split()
+            if f:
+                yield f
+    entries = []
+    for f in machines(cfg["builders"]):
+        if f[0].startswith("@"):
+            try:
+                with open(f[0][1:]) as fh:
+                    entries += list(machines(fh.read()))
+            except OSError:
+                pass
+        else:
+            entries.append(f)
+    if any(len(f) > 1 and system in f[1].split(",") for f in entries):
+        return {"can": True, "how": f"a remote builder for {system} (builders)"}
+    ext = cfg["external-builders"]
+    if ext:
+        try:
+            eb = json.loads(ext)
+        except ValueError:
+            return {"can": None, "how": "external-builders is not JSON"}
+        if not isinstance(eb, list):
+            return {"can": None, "how": "external-builders is not a list"}
+        if any(isinstance(e, dict) and system in (e.get("systems") or []) for e in eb):
+            return {"can": True, "how": f"an external builder for {system} (external-builders)"}
+    return {"can": False, "how": f"no builder for {system} (system, extra-platforms, builders, external-builders)"}
+
+
+def no_builder(nix, system, ctxname, what):
+    """After a build for SYSTEM failed: the refusal that says this Nix has no builder for it, when its configuration
+    shows none; else nothing, and Nix's own error (above) stands."""
+    if builder_capability(nix, system)["can"] is False:
+        kind = "Linux" if system.endswith("-linux") else system
+        raise C.Refusal(f"pot{f' ({ctxname})' if ctxname else ''}: {what} needs builds for {system}, and this Nix has no {kind} builder: set one "
+                        "up (docs/guides/linux-builder.md), or run on the host")
+
+
+def guest_tools(host, guest, system, ctxname):
+    """The root's guest tools (guest.<system>.tools, from msb.guestTools), realised for this run: each entry's
+    output (`out`, its default output: `output` when that is not "out"), built from its derivation
+    (`nix build DRV^OUTPUT`) when it is not in the store, and refused unless Nix builds the path the root names. The root's build never
+    builds them (their strings carry no context), so a build for the guest is here. A gap (a package not available
+    for the guest's system) or a failed build refuses the run, naming the tool."""
+    nix = host.root.get("nix") or "nix"
+    outs = []
+    for t in guest.get("tools") or []:
+        name = t.get("name") or "?"
+        if t.get("gap"):
+            raise C.Refusal(f"pot ({ctxname}): the root's guest tool {name} is {t['gap']}: take it out of "
+                            "msb.guestTools, or run on the host")
+        out = t.get("out")
+        if isinstance(out, str) and out.startswith("/") and os.path.exists(out):
+            outs.append(out)
+            continue
+        drv = t.get("drv") or ""
+        output = t.get("output") or "out"
+        if not os.path.exists(drv):
+            raise C.Refusal(f"pot ({ctxname}): msb.guestTools {name}: its derivation ({drv}) is gone, collected since the "
+                            "root was built: rebuild the root")
+        r = subprocess.run([nix, "build", "--no-link", "--print-out-paths", f"{drv}^{output}"], stdout=subprocess.PIPE,
+                           text=True)
+        got = r.stdout.split() if r.returncode == 0 else []
+        if not got:
+            no_builder(nix, system, ctxname, f"the root's guest tool {name}")
+            raise C.Refusal(f"pot ({ctxname}): the root's guest tool {name} did not build (nix build {drv}^{output}, "
+                            "above): fix it, or run on the host")
+        if got != [out]:
+            raise C.Refusal(f"pot ({ctxname}): the root's guest tool {name}: nix built {' '.join(got)}, and the root names "
+                            f"{out}: rebuild the root")
+        outs += got
+    return outs
+
+
+def guest_store(host, root, backend_name, closure, rundir, ctxname):
+    """A guest-system run's store: exactly the closure of CLOSURE (launch.closure), copied into one store folder by the
+    root's guestStoreExpr (a darwin derivation, no nixpkgs), built with --impure from the list written to the run
+    folder; RUNDIR/msb-store is its GC root, gone with the run folder. Cached in pot's state by the closure's digest
+    (and the expression's), as closure_of: a repeat evaluates nothing and only links the run's root. Returns the
+    store path, launch.guestStore."""
+    nix = root.get("nix") or "nix"
+    expr = ((root.get("backends") or {}).get(backend_name) or {}).get("guestStoreExpr")
+    if not isinstance(expr, str) or not re.fullmatch(r"/nix/store/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+", expr):
+        raise C.Refusal(f"pot ({ctxname}): this root names no guest store expression for the {backend_name} backend "
+                        "(its guestStoreExpr): rebuild the root with this pot's mkRoot")
+    paths = sorted(set(closure))
+    digest = hashlib.sha256(("\n".join([expr] + paths)).encode()).hexdigest()[:24]
+    cf = os.path.join(host.state, "cache", "guest-stores", digest)
+    link = os.path.join(rundir, "msb-store")
+    try:
+        with open(cf) as f:
+            out = f.read().strip()
+    except OSError:
+        out = None
+    if out and os.path.isdir(out):
+        r = subprocess.run([nix, "build", "--out-link", link, out], stdout=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return out
+    lst = os.path.join(rundir, "msb-store.list")
+    with open(lst, "w") as f:
+        f.write("\n".join(paths) + "\n")
+    quoted = json.dumps(lst, ensure_ascii=False).replace("${", "\\${")   # a Nix string: \${ is a literal ${
+    r = subprocess.run([nix, "build", "--impure", "--out-link", link, "--print-out-paths", "--expr",
+                        f"import {expr} {{ list = /. + {quoted}; }}"], stdout=subprocess.PIPE, text=True)
+    got = r.stdout.split() if r.returncode == 0 else []
+    if len(got) != 1:
+        raise C.Refusal(f"pot ({ctxname}): the run's guest store did not build (nix build --impure --expr "
+                        f"'import {expr} {{ list = …; }}', above): run it on the host, or pot doctor")
+    try:
+        os.makedirs(os.path.dirname(cf), exist_ok=True)
+        with open(cf + ".tmp", "w") as f:
+            f.write(got[0] + "\n")
+        os.replace(cf + ".tmp", cf)
+    except OSError:
+        pass
+    return got[0]
+
+
 def probe(prog, rundir, host=None, backend=None):
     """The backend's guarantees, probed once per backend build (cached in pot's state by its path). BACKEND (a
     select_backend result) names it in a refusal. A container backend's probe is never cached (container.md): its answer
@@ -1729,6 +1913,8 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
     """Host facts, then compose. Returns (inputs, policy, report)."""
     ctx = C.resolve_context(root, context)
     chosen = select_backend(host, flags, ctx)     # before any host fact: a backend refused is usage
+    # the run's packages' system, from the backend chosen, before any host fact: every bundle and package is its
+    system = ctx_system(root, chosen["name"])
     cwd = os.path.realpath(os.getcwd())
     paths = [cwd] + [os.path.realpath(os.path.expanduser(p) if not p.startswith("~") else C.expand(p, host.home))
                      for p in flags.get("repo") or []]
@@ -1783,7 +1969,8 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
         ws = json.loads(json.dumps(flags["wsFacts"]))
         flags = {k: v for k, v in flags.items() if k != "wsFacts"}
     else:
-        ws = workspace_facts(host, paths, ctx, cache, clones)
+        # (a sibling's: its caller's, gathered under the same backend, so for the same system)
+        ws = workspace_facts(host, paths, ctx, cache, clones, system)
     facts = json.loads(json.dumps(ws))      # as found, before grants narrow them and compose links kits into them
     os.makedirs(os.path.dirname(cache_f), exist_ok=True)
     with open(cache_f, "w") as f:
@@ -1793,7 +1980,14 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
         narrowed(host, w, grants)
     pkgs = []
     for p in flags.get("package") or []:
-        pkgs.append(build_package(host, p))
+        pkgs.append(build_package(host, p, system))
+    run_root = root
+    if system != root.get("system"):
+        # a guest system's run (the msb backend on macOS): the guest's standard set and the root's guest tools stand
+        # for the root's own (built for the host); root kits are unchanged, and what of theirs is the host's is gapped
+        # by the backend (never in the run's store: launch_facts)
+        g = guest_of(root, system, ctx["name"])
+        run_root = dict(root, standard=list(g.get("standard") or []), tools=guest_tools(host, g, system, ctx["name"]))
     fl = dict(flags)
     fl["package"] = [o for outs in pkgs for o in outs]
     fl["packageAttrs"] = {o: a for a, outs in zip(flags.get("package") or [], pkgs) for o in outs}
@@ -1824,7 +2018,7 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
     bname, bprog = chosen["name"], chosen["program"]
     # §11, C1: resource-limits for a run in a user systemd scope whose backend upholds it, missing otherwise
     probed, resources = C.run_resources(probe(bprog, rundir or host.state, host, chosen), scope, bname)
-    inp = {"root": root, "context": ctx["name"], "argv": cmd, "flags": fl, "workspace": ws, "grants": grants,
+    inp = {"root": run_root, "system": system, "context": ctx["name"], "argv": cmd, "flags": fl, "workspace": ws, "grants": grants,
            "machine": host.machine, "run": run_id, "probe": probed, "resources": resources, "backendName": bname,
            "stateDir": host.state, "grantsName": os.path.basename(host.grants_path),
            "host": {"home": host.home, "user": host.user, "env": {n: n in os.environ for n in env_names},
@@ -2081,9 +2275,10 @@ def fixed_dirs(host, root, policy, report, ws=()):
                 report.setdefault("mirrors", []).append([at, label])
 
 
-def build_package(host, name):
+def build_package(host, name, system=None):
     """--package PKG: from the root's nixpkgs attribute set only (a flake reference would evaluate on
-    the host)."""
+    the host). For a run whose SYSTEM is not the root's (the msb backend's guest on macOS), its
+    legacyPackages.<system>.PKG (an overlay of the root's pkgs does not apply, as for the host's)."""
     import re
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", name):
         raise C.Refusal(f"pot: --package {name}: a nixpkgs attribute name (a flake reference is refused)", 2)
@@ -2091,8 +2286,12 @@ def build_package(host, name):
     if not np or not os.path.exists(np):
         raise C.Refusal("pot: --package needs the root's nixpkgs in the Nix store; it is gone (rebuild the root)")
     nix = host.root.get("nix") or "nix"
-    r = subprocess.run([nix, "build", "--no-link", "--print-out-paths", f"{path_ref(np)}#{name}"], stdout=subprocess.PIPE, text=True)
+    guest = system if system and system != host.root.get("system") else None
+    attr = f"legacyPackages.{guest}.{name}" if guest else name
+    r = subprocess.run([nix, "build", "--no-link", "--print-out-paths", f"{path_ref(np)}#{attr}"], stdout=subprocess.PIPE, text=True)
     if r.returncode != 0:
+        if guest:
+            no_builder(nix, guest, None, f"--package {name}")
         raise C.Refusal(f"pot: --package {name}: nix build failed (above)")
     say(f"pot: package {name}, from the root's nixpkgs, for this run")
     return r.stdout.split()
@@ -2670,14 +2869,14 @@ def prepare_clone(host, root, rid, rundir, ctxname, flags):
     return info
 
 
-def recipe_cmd(host, ctxname, cinfo, name):
+def recipe_cmd(host, ctxname, cinfo, name, system=None):
     """pot dispatch --recipe NAME: the recipe's argv, from the clone's bundle (pot-kits/1), built as the run's own start
     builds it (the same cache key, so the run builds nothing twice)."""
     top = cinfo["path"]
     rel = flake_dir(host, top)
     b = None
     if rel is not None:
-        out, bundle = repo_kit(host, {"top": top, "clone": True}, rel, ctxname)
+        out, bundle = repo_kit(host, {"top": top, "clone": True}, rel, ctxname, system)
         if out is not None:
             b = read_bundle(host, out, bundle, os.path.join(top, rel) if rel else top, ctxname)
     return C.recipe_argv(b, name, ctxname)
@@ -2757,7 +2956,7 @@ def run(host, root, context, flags, cmd):
         if flags.get("recipe") is not None:
             # 0.7.0: the recipe's words, from the clone's bundle at the base (the kits this run gets), never the working
             # tree's; a refusal here leaves no clone or run folder (finally, below)
-            cmd = argv0 = recipe_cmd(host, ctx["name"], cinfo, flags["recipe"])
+            cmd = argv0 = recipe_cmd(host, ctx["name"], cinfo, flags["recipe"], run_system(host, ctx, flags))
         clones_map = {cinfo["source"]: cinfo["path"]} if cinfo else (sib or {}).get("clones")
         try:
             inp, policy, report, bprog, ws = gather(host, root, context, flags, argv0, rundir, rid, clones_map, scope)
@@ -2816,6 +3015,9 @@ def run(host, root, context, flags, cmd):
         if report.get("nixGate"):
             raise C.Refusal(nix_gate_text(ctx["name"], report["nixGate"]))
         launch = launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])
+        if policy.get("system"):
+            # a guest system's run: its store, exactly launch.closure's closure (launch.guestStore)
+            launch["guestStore"] = guest_store(host, root, policy["backend"]["name"], launch["closure"], rundir, policy["context"])
         launch["netFix"] = C.permanent_fix("--net", "", report, root)
         launch["pkgFix"] = C.permanent_fix("--package", "", report, root)
         launch["toolsFix"] = "{}tools ({})".format(*C.root_paths(root))
@@ -3541,7 +3743,18 @@ def mirror_lines(host, policy, report, rundir):
 
 def launch_facts(host, root, policy, ws, flags, argv, tools):
     """launch.json's facts. TOOLS is gather's host_tools, the nix the gate read among them (msb network review 6):
-    never found again here."""
+    never found again here. A run for a guest system (policy.system: the msb backend's on macOS) sees Linux builds
+    alone: the guest's closure (its standard set, base, tools, net and shim), the workspace bundles' (built for it), and
+    the closure of the root's guest tools and --package's; nothing of the root's own closure, root kits, kits' files,
+    dir links or argv, which are the host's (the backend gaps them: not in the run's store)."""
+    if policy.get("system"):
+        closure = set(read_lines(guest_of(root, policy["system"], policy.get("context", "?"))["closure"]))
+        for w in ws:
+            closure |= set(read_lines(w.get("closure") or ""))
+        pk = [i["value"] for i in policy["items"] if i["kind"] == "package" and i["effective"]
+              and any("flag" in s or s.get("root") == "tools" for s in i["sources"])]
+        closure |= set(closure_of(sorted(set(pk)), host)) if pk else set()
+        return launch_base(host, policy, ws, argv, tools, closure, root)
     closure = set(read_lines(root["closure"])) if root.get("closure") and not root.get("export") else set()
     for w in ws:
         closure |= set(read_lines(w.get("closure") or ""))
@@ -3561,6 +3774,11 @@ def launch_facts(host, root, policy, ws, flags, argv, tools):
     # /run/current-system is bound in every context (§8), but its closure only where the run sees the
     # whole store (inspect; nix runs, which drop closure-store): ~2000 more read-only binds cost bwrap
     # about 3 s a start
+    return launch_base(host, policy, ws, argv, tools, closure, root)
+
+
+def launch_base(host, policy, ws, argv, tools, closure, root):
+    """launch.json's facts, around a run's CLOSURE."""
     g = {}
     top = ws[0]["top"] if ws else os.getcwd()
     for k in ("name", "email"):
@@ -4059,7 +4277,7 @@ def bundle_command(host, ctx, name):
     rel = flake_dir(host, r["top"]) if r else None
     if rel is None:
         return None
-    out, bundle = repo_kit(host, r, rel, ctx["name"])
+    out, bundle = repo_kit(host, r, rel, ctx["name"])     # the host's system: pot host runs on the host
     if out is None:
         return None
     k = read_bundle(host, out, bundle, os.path.join(r["top"], rel) if rel else r["top"], ctx["name"])
@@ -4161,6 +4379,9 @@ def explain(host, root, context, flags, cmd):
             if report.get("nixGate"):
                 raise C.Refusal(nix_gate_text(ctx["name"], report["nixGate"]))
             launch = launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])
+            if policy.get("system"):
+                # a guest system's run: its store, exactly launch.closure's closure (launch.guestStore)
+                launch["guestStore"] = guest_store(host, root, policy["backend"]["name"], launch["closure"], tmp, policy["context"])
             pins = workspace_pins(host.git, policy)
             if pins is not None:
                 launch["pins"] = pins
@@ -5863,6 +6084,15 @@ def doctor(host, root, rootjson, as_json=False):
             else:
                 ij["selects"] = dflt
                 row("", f"this shell's variables select {b}@{dflt} (the default: no instance matches)" if dflt else "no instance matches this shell")
+    # a guest system's builds (the msb backend on macOS): whether this Nix can build for it, information only (a run
+    # needs a builder only for what no cache has); the same reading a failed build's refusal makes
+    guests = sorted({b.get("system") for b in backends.values() if b.get("system") and b.get("system") != root.get("system")})
+    if sys.platform == "darwin":
+        for gs in guests:
+            cap = builder_capability(root.get("nix") or shutil.which("nix") or "nix", gs)
+            row("builder", f"{gs}: " + ({True: "builds here", False: "none", None: "unknown"}[cap["can"]])
+                + f" ({cap['how']})" + ("; what no cache has can't be built (docs/guides/linux-builder.md)"
+                                        if cap["can"] is False else ""))
     # this workspace
     d["workspace"] = None
     r = repo_of(host, os.path.realpath(os.getcwd()))
@@ -5871,7 +6101,7 @@ def doctor(host, root, rootjson, as_json=False):
         try:
             ctx = C.resolve_context(root, root.get("defaultContext") or "work")
             cache = {}
-            w = workspace_facts(host, [r["top"]], ctx, cache)[0]
+            w = workspace_facts(host, [r["top"]], ctx, cache, system=ctx_system(root, chosen["name"]) if chosen else None)[0]
             kit = (f"repo kit {w['flakeDir'] or '.'} (pot-kits)" if w.get("repoKit") is not None else "no repo kit")
             sc_ = ", ".join(f"{s['name']} {s['tag'] or '(unverified)'}" for s in w["scions"] if s.get("manifest")) or "no submodule kits"
             wj.update(name=C.repo_short_name(w), id=w["id"], repoKit=(w["flakeDir"] or ".") if w.get("repoKit") is not None else None,
@@ -5963,7 +6193,8 @@ def all_kit_status(host, root, context, flags):
         cache = {}
     ctx = C.resolve_context(root, context)
     paths = [p for p in [cwd] + [os.path.realpath(C.expand(r, host.home)) for r in flags.get("repo") or []] if repo_of(host, p)]
-    ws = workspace_facts(host, paths, ctx, cache) if paths else []
+    # the bundles a run of this context gets: built for its backend's system (their requests, and digests, can differ)
+    ws = workspace_facts(host, paths, ctx, cache, system=run_system(host, ctx, flags)) if paths else []
     grants, _ = load_grants(host, lenient=True, quiet=True)
     for w in ws:
         narrowed(host, w, grants)

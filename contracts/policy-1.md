@@ -43,7 +43,7 @@ own contract, [launch.json/1](launch-1.md).
 }
 ```
 
-Every field is always present. **MUST** marks what a backend reads and enforces: getting it wrong, or skipping it,
+Every field is always present, but `system` (below), written only where it applies. **MUST** marks what a backend reads and enforces: getting it wrong, or skipping it,
 changes what the run can reach. **Info** marks what is there for people and for pot's own explanations (`pot
 explain`, `pot why`, the startup line): a backend may show it and must not act on it.
 
@@ -63,6 +63,7 @@ explain`, `pot why`, the startup line): a backend may show it and must not act o
 | `bindings` | list | MUST | Each capability that is in effect and bound, below. |
 | `children` | object | MUST (one bit) | The run's children table, keyed `<kit id>:<command>`, below. A backend reads one bit: whether a row has `how: "sibling"`, which means the run gets its siblings' broker. The rows are for the run's pot and the host's. |
 | `grants` | list | Info | Each kit of the run: `id`, its request set's `digest` (`null` when it requests nothing) and whether its grant `match`ed. |
+| `system` | string, optional | MUST | The system the run's packages are built for (`aarch64-linux`), written only when it is not the root's: the msb backend on macOS, whose guest runs Linux builds (the root manifest's `backends.msb.system`). Absent, the run executes the root's own system, and the policy is byte for byte what it was before the field. A backend that runs another system than the one named (or, absent, its host's) refuses the run; one that does not know the field refuses it as an unknown field, so ignoring it can never run a policy for the wrong system. |
 
 ### `workspace[]`
 
@@ -140,6 +141,10 @@ message the run's pot prints) and `grant: true` (a grant would admit it). Neithe
   meaning, is a new version**, policy.json/2. That includes an item's keys: [run-env/1](run-env-1.md)'s older
   promise that a release "may add an optional key to an item" is narrowed here, because a backend that does not
   know a key that limits the run would run it wider.
+- **`system` (the composition slice).** An optional top-level field added within version 1, as launch.json/1's
+  `pins` was: pot writes it only for the msb backend on macOS, built with this pot, which refuses a policy whose
+  `system` is not its guest's; every other run's policy is unchanged, byte for byte. A backend built apart reads the
+  policy strictly and refuses a field it does not know, so none runs such a policy without knowing it.
 - **Strict schema.** Every object pot builds is closed (`additionalProperties: false`): the producer is pot alone,
   so its test catches a field it adds without a version. Two objects stay open, because pot copies them from the
   root's `bindings` as written: a binding's `from` and `key` (their known keys are typed).
