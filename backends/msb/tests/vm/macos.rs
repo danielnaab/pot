@@ -970,7 +970,7 @@ fn macos_nix_and_a_darwin_package_are_refused() {
 }
 
 /// Composition: a package outside the standard set (pkgsLinux's hello, as `--package hello` gives it) runs in the
-/// guest from the run's own store, which holds exactly the run's closure: no Mach-O file in any `bin/` of it.
+/// guest from the run's own store, which holds exactly the run's closure: no regular file anywhere in it is Mach-O.
 #[test]
 fn macos_a_package_runs_from_the_runs_own_store() {
     let Some(s) = mac() else { return };
@@ -989,37 +989,60 @@ fn macos_a_package_runs_from_the_runs_own_store() {
     let store = PathBuf::from(launch["guestStore"].as_str().unwrap());
     let top = hello.trim_start_matches("/nix/store/");
     assert!(store.join(top).is_dir(), "{top} is not in the run's store");
-    // no Mach-O (64-bit, either order, or universal) among its programs
-    let mut seen = 0;
-    for e in fs::read_dir(&store).unwrap().flatten() {
-        let Ok(bins) = fs::read_dir(e.path().join("bin")) else {
-            continue;
-        };
-        for b in bins.flatten() {
-            let Ok(mut f) = fs::File::open(b.path()) else {
-                continue;
-            };
-            let mut magic = [0u8; 4];
-            if std::io::Read::read_exact(&mut f, &mut magic).is_ok() {
-                seen += 1;
-                assert!(
-                    ![
-                        [0xcf, 0xfa, 0xed, 0xfe],
-                        [0xfe, 0xed, 0xfa, 0xcf],
-                        [0xca, 0xfe, 0xba, 0xbe]
-                    ]
-                    .contains(&magic),
-                    "a Mach-O file in the run's store: {}",
-                    b.path().display()
-                );
-            }
-        }
-    }
-    assert!(seen > 0, "no program in the run's store");
+    // no Mach-O file anywhere in it (as tests/run.sh's no_macho), and programs at least
+    let (files, programs) = no_macho(&store);
+    assert!(files > 0 && programs > 0, "no program in the run's store");
     let o = w.output("run");
     assert_eq!(o.status.code(), Some(0), "{}", lines(&o));
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert!(out.contains("Hello, world!"), "{out}");
     assert!(out.contains(&format!("{hello}/bin/hello")), "{out}");
     w.gone(s);
+}
+
+/// A test's check of a run's guest store (tests/run.sh's `no_macho`): every regular file under STORE (links skipped,
+/// never followed) is read for its first 8 bytes, and none is Mach-O: 32- or 64-bit magic in either byte order
+/// (feedface, feedfacf, cefaedfe, cffaedfe), or universal (cafebabe, cafebabf) then a count of architectures below 20,
+/// as file(1) tells it from a Java class file's cafebabe and version (45 or more). Returns the files read and those in
+/// a `bin/` folder.
+fn no_macho(store: &Path) -> (usize, usize) {
+    const THIN: [[u8; 4]; 4] = [
+        [0xfe, 0xed, 0xfa, 0xce],
+        [0xfe, 0xed, 0xfa, 0xcf],
+        [0xce, 0xfa, 0xed, 0xfe],
+        [0xcf, 0xfa, 0xed, 0xfe],
+    ];
+    const FAT: [[u8; 4]; 2] = [[0xca, 0xfe, 0xba, 0xbe], [0xca, 0xfe, 0xba, 0xbf]];
+    let (mut files, mut programs) = (0, 0);
+    let mut dirs = vec![store.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let t = e.file_type().unwrap();
+            if t.is_dir() {
+                dirs.push(e.path());
+            } else if t.is_file() {
+                let mut head = Vec::with_capacity(8);
+                std::io::Read::read_to_end(
+                    &mut std::io::Read::take(fs::File::open(e.path()).unwrap(), 8),
+                    &mut head,
+                )
+                .unwrap();
+                let magic: Option<[u8; 4]> = head.get(..4).map(|m| m.try_into().unwrap());
+                let thin = magic.is_some_and(|m| THIN.contains(&m));
+                let fat = magic.is_some_and(|m| FAT.contains(&m))
+                    && head.len() == 8
+                    && u32::from_be_bytes(head[4..8].try_into().unwrap()) < 20;
+                assert!(
+                    !thin && !fat,
+                    "a Mach-O file in the run's store: {}",
+                    e.path().display()
+                );
+                files += 1;
+                if d.file_name().is_some_and(|n| n == "bin") {
+                    programs += 1;
+                }
+            }
+        }
+    }
+    (files, programs)
 }
