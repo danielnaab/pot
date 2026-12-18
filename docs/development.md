@@ -55,7 +55,7 @@ canonical grant items and digests of the default root's `claude-code@personal` a
 equal `tests/golden.json` byte for byte; never regenerate it to make the check pass), and checks that roots, the
 kits and the home-manager module build, and that the release tarball holds what it should (`pot-release`, `pot-root`, `pot-root-claude`, `pot-gateway`, `pot-pi`, `pot-root-pi`,
 `pot-removed`, `pot-markers`, `pot-hm`; the msb backend's root on x86_64 Linux and its refusals when a root
-evaluates, `pot-root-msb`, `pot-msb-refused`), and the Rex module's tests under Lua 5.1 (`rex-lua`, `nix/rex-lua.nix`; by
+evaluates, `pot-root-msb`, `pot-msb-refused`; on aarch64-darwin, `pot-root-msb`'s guest table and `pot-guest-store`, a run's guest store built from cached Linux paths with no Linux builder), and the Rex module's tests under Lua 5.1 (`rex-lua`, `nix/rex-lua.nix`; by
 hand, `cd rex && lua test_pot.lua` with dkjson).
 
 On macOS the Rust backends build and their tests pass, but both backends are Linux's: the tests that need Linux

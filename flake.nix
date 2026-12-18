@@ -194,6 +194,8 @@
         in assert m.backends.msb.kind == "msb";
           assert lib.hasSuffix "/bin/pot-backend-msb" m.backends.msb.program;
           assert m.defaultBackend == "bubblewrap";
+          # a Linux guest runs the host's own packages: no guest system, store expression or guest table
+          assert !(m ? guest) && !(m.backends.msb ? system) && !(m.backends.msb ? guestStoreExpr);
           pkgs.runCommand "pot-root-msb" { nativeBuildInputs = [ pkgs.jq ]; } ''
             test -x ${root}/bin/pot
             cfg=$(grep -o -- '--config [^ ]*' ${root.passthru.msbBackend}/bin/pot-backend-msb | cut -d' ' -f2)
@@ -206,16 +208,41 @@
             tar -tf "$(jq -r .image "$cfg")" > /dev/null
             touch $out
           '' else if pkgs.stdenv.hostPlatform.system == "aarch64-darwin" then let
-          # on macOS: the guest's programs are aarch64-linux builds from the cache, the guest store is the union of
-          # their closures, and the config names each path by its side (host darwin, guest Linux), with no Linux-only key
-          root = mkRoot { inherit pkgs; name = "check-msb"; msb = { };
+          # on macOS: the guest's programs are aarch64-linux builds from the cache, and the config names each path by
+          # its side (host darwin, guest Linux), with no Linux-only key. The manifest's msb entry names the guest's
+          # system and the guest store's expression; its guest table the standard set's Linux builds, the guest's
+          # closure list, and msb.guestTools' entries: realised at run time (no context: the root never builds them),
+          # an unavailable package a gap, never an evaluation error
+          pkgsLinux = pkgs.pkgsLinux;
+          unfree = p: p.overrideAttrs (o: { pname = "${o.pname}-unfree"; meta = o.meta // { license = lib.licenses.unfree; }; });
+          root = mkRoot { inherit pkgs; name = "check-msb";
+            msb.guestTools = p: [ p.cowsay (p.hello.overrideAttrs (o: { pname = "hello-mac"; meta = o.meta // { platforms = lib.platforms.darwin; }; }))
+              (unfree p.hello) (throw "no such tool") ];
             contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
           m = root.passthru.root;
+          g = m.guest."aarch64-linux";
+          tool = n: lib.findFirst (t: t.name == n) null g.tools;
         in assert m.backends.msb.kind == "msb";
           assert lib.hasSuffix "/bin/pot-backend-msb" m.backends.msb.program;
           assert m.backends ? seatbelt && m.defaultBackend == "seatbelt";
+          assert m.backends.msb.system == "aarch64-linux" && m.system == "aarch64-darwin";
+          assert lib.hasSuffix "-pot-guest-store.nix" m.backends.msb.guestStoreExpr;
+          assert builtins.attrNames m.guest == [ "aarch64-linux" ];
+          assert g.standard == map (n: "${pkgsLinux.${n}}") [ "bashInteractive" "coreutils" "findutils" "gnugrep" "gnused"
+            "gawk" "diffutils" "less" "gitMinimal" "which" "file" "tree" "ripgrep" "fd" "jq" "curl" "gnutar" "gzip" "unzip"
+            "xz" "gnupatch" "python3" "just" "gh" ];
+          assert lib.hasSuffix "-pot-guest-root-closure" g.closure;
+          assert map (t: t.name) g.tools == [ "cowsay" "hello-mac" "hello-unfree" "msb.guestTools item 4" ];
+          assert tool "cowsay" == { name = "cowsay"; drv = builtins.unsafeDiscardStringContext pkgsLinux.cowsay.drvPath;
+            out = builtins.unsafeDiscardStringContext "${pkgsLinux.cowsay}"; };
+          assert (tool "hello-mac").gap == "not available for aarch64-linux (meta.platforms)";
+          assert (tool "hello-unfree").gap == "not available for aarch64-linux (meta.license: unfree)";
+          assert (tool "msb.guestTools item 4").gap == "does not evaluate for aarch64-linux";
+          # the host's root never builds a guest tool
+          assert !(builtins.hasContext (builtins.toJSON g.tools));
           pkgs.runCommand "pot-root-msb" { nativeBuildInputs = [ pkgs.jq pkgs.file ]; } ''
             test -x ${root}/bin/pot
+            r=${root.passthru.rootJson}
             cfg=$(grep -o -- '--config [^ ]*' ${root.passthru.msbBackend}/bin/pot-backend-msb | cut -d' ' -f2)
             jq -e '.msbVersion == "0.8.5" and .guestKernel == "6.12.118" and .cpus == 2 and .memory == "4G"
               and .msbSigningId == "msb-55554944e6c7309cd30536eaadec7def3171b8a4"
@@ -224,26 +251,39 @@
               and ([has("bwrap", "kvm", "setpriv", "msbClosure")] | any | not)' "$cfg"
             for k in msb image git tar python pins msblook proxy broker; do test -e "$(jq -r ".$k" "$cfg")"; done
             for k in baseClosure guestClosure netClosure shimClosure; do test -s "$(jq -r ".$k" "$cfg")"; done
-            store=$(jq -r .guestStore "$cfg")
-            # the host's programs are darwin's, the guest's aarch64-linux's, and each guest path is in the guest store
+            # the guest's closure list holds the standard set's Linux builds and the config's guest closures; the guest
+            # store's expression is in the store
+            closure=$(jq -r '.guest."aarch64-linux".closure' "$r")
+            test -s "$closure" && test -s "$(jq -r .backends.msb.guestStoreExpr "$r")"
+            test "$(jq '.guest."aarch64-linux".standard | length' "$r")" = 24
+            jq -r '.guest."aarch64-linux".standard[]' "$r" | while read -r p; do grep -qx "$p" "$closure"; done
+            cat $(jq -r '.baseClosure, .guestClosure, .netClosure, .shimClosure' "$cfg") | sort -u > want
+            sort "$closure" > have; comm -23 want have > missing; test ! -s missing
+            # the host's programs are darwin's, the guest's aarch64-linux's, and each guest path is in the guest closure
             for k in msb git tar python; do file -L "$(jq -r ".$k" "$cfg")"; done > host
             ! grep -v Mach-O host
+            file -L "$(jq -r '.guest."aarch64-linux".standard[0]' "$r")/bin/bash" | grep -q 'ELF 64-bit LSB.*ARM aarch64'
             for k in sh shell env mount socat guestGit guestTar guestPython; do
               p=$(jq -r ".$k" "$cfg"); file -L "$p" > kind; grep -q 'ELF 64-bit LSB.*ARM aarch64' kind
-              test -e "$store/''${p#/nix/store/}"
+              grep -qx "$(echo "$p" | cut -d/ -f1-4)" "$closure"
             done
-            for k in cacert terminfo tzdir shim; do p=$(jq -r ".$k" "$cfg"); test -e "$store/''${p#/nix/store/}"; done
-            # every standard package has its Linux build, in the guest store; the guest store holds exactly the closures
-            test "$(jq '.guestPackages | length' "$cfg")" = 24
-            jq -r '.guestPackages[]' "$cfg" | while read -r p; do test -d "$store/''${p#/nix/store/}"; done
-            jq -r '.guestPackages | keys[]' "$cfg" > keys; jq -r '.standard[]' ${root.passthru.rootJson} | sort > std
-            cmp keys std
-            cat $(jq -r '.baseClosure, .guestClosure, .netClosure, .shimClosure' "$cfg") | sort -u > want
-            ls "$store" | sed 's|^|/nix/store/|' | sort > have
-            comm -23 want have > missing; test ! -s missing
+            for k in cacert terminfo tzdir shim; do grep -qx "$(jq -r ".$k" "$cfg" | cut -d/ -f1-4)" "$closure"; done
             tar -tf "$(jq -r .image "$cfg")" > /dev/null
             touch $out
           '' else pkgs.runCommand "pot-root-msb" { } "touch $out";
+        # macOS: the guest store's expression (mkRoot's backends.msb.guestStoreExpr, nix/guest-store.nix) over a list of
+        # cached Linux paths builds on the Mac with no Linux builder, and its output holds exactly their closure
+        pot-guest-store = if pkgs.stdenv.hostPlatform.system == "aarch64-darwin" then let
+          roots = [ pkgs.pkgsLinux.hello pkgs.pkgsLinux.jq ];
+          store = import ./nix/guest-store.nix { inherit (pkgs) bash coreutils; } roots;
+        in assert store.system == "aarch64-darwin" && store.allowSubstitutes == false && store.preferLocalBuild;
+          pkgs.runCommand "pot-guest-store" { } ''
+            ls -A ${store} | sort > have
+            sed 's|^/nix/store/||' ${pkgs.closureInfo { rootPaths = roots; }}/store-paths | sort > want
+            cmp want have
+            test -x ${store}/${baseNameOf "${pkgs.pkgsLinux.hello}"}/bin/hello
+            touch $out
+          '' else pkgs.runCommand "pot-guest-store" { } "touch $out";
         pot-msb-refused = let
           fails = x: !(builtins.tryEval (builtins.deepSeq x true)).success;
           root = system: args: (mkRoot ({ pkgs = nixpkgs.legacyPackages.${system}; } // args)).drvPath;
@@ -261,6 +301,13 @@
           assert fails (root "x86_64-linux" { msb = { cpus = 0; }; });
           assert fails (root "x86_64-linux" { contexts.vm = vm; });
           assert !fails (root "x86_64-linux" { msb = { cpus = 4; memory = "8G"; }; contexts.vm = vm; });
+          # msb.guestTools: macOS's (a function of the guest's package set); a Linux guest runs the host's tools
+          assert fails (root "x86_64-linux" { msb = { guestTools = p: [ p.hello ]; }; contexts.vm = vm; });
+          assert fails (root "aarch64-darwin" { msb = { guestTools = [ ]; }; contexts.vm = vm; });
+          assert fails (root "aarch64-darwin" { msb = { guestTools = p: p.hello; }; contexts.vm = vm; });
+          assert fails (root "aarch64-darwin" { msb = { guestTools = p: [ "${p.hello}" ]; }; contexts.vm = vm; });
+          assert !fails (root "aarch64-darwin" { msb = { guestTools = p: [ p.hello ]; }; contexts.vm = vm; });
+          assert !((mkRoot { pkgs = nixpkgs.legacyPackages.x86_64-linux; msb = { }; contexts.vm = vm; }).passthru.root ? guest);
           pkgs.runCommand "pot-msb-refused" { } "touch $out";
         # 0.6.0: a root naming release signers carries the file and ssh-keygen; one that names none, neither
         pot-root-release = let
