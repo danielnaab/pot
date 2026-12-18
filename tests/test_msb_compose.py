@@ -553,10 +553,6 @@ class Callers(Tmp):
         self.assertEqual(seen, [None])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SourceRecord(Tmp):
     """Review round 1, L1: the repo kit's as-built record is keyed by its tree and, for a guest system, that system,
     so Seatbelt and msb runs of one repository keep a record each (a Linux root's key, the tree alone, unchanged)."""
@@ -636,3 +632,86 @@ class PythonBackendsSystem(Tmp):
         # the refusal's own message reads the policy without the check (its context)
         self.write(system=other)
         self.assertEqual(B.load(self.tmp, check=False)[0]["context"], "work")
+
+
+class DarwinPackages(Tmp):
+    """Review round 2, L2: a darwin build that reaches a guest-system run's closure (a producer's kit.json naming it, a
+    bundle's closure) would be in the run's store, so pot-msb's gap never fires and it fails in the VM. Core reads the
+    first bytes of each `package` item's bin/ entries (links followed within the store only) before building the store:
+    a Mach-O file refuses the run with the backend's gap. Nothing here is executed."""
+    def pkg(self, store, name, files):
+        d = os.path.join(store, name)
+        os.makedirs(os.path.join(d, "bin"))
+        for f, head in files.items():
+            with open(os.path.join(d, "bin", f), "wb") as h:
+                h.write(head)
+        return d
+
+    def policy(self, *items):
+        return {"context": "vm", "system": LINUX, "backend": {"name": "msb"},
+                "items": [{"kind": "package", "value": v, "effective": eff, "sources": src} for v, src, eff in items]}
+
+    def test_macho_magic(self):
+        for m in ("feedface", "feedfacf", "cefaedfe", "cffaedfe"):
+            self.assertTrue(pot.is_macho(bytes.fromhex(m) + b"\0\0\0\0"), m)
+        self.assertTrue(pot.is_macho(bytes.fromhex("cafebabe00000002")))
+        self.assertTrue(pot.is_macho(bytes.fromhex("cafebabf00000001")))
+        # a Java class file: cafebabe, then its version (45 or more)
+        self.assertFalse(pot.is_macho(bytes.fromhex("cafebabe00000034")))
+        self.assertFalse(pot.is_macho(bytes.fromhex("cafebabe")))
+        self.assertFalse(pot.is_macho(b"\x7fELF\x02\x01\x01\x00"))
+        self.assertFalse(pot.is_macho(b"#!/bin/sh\n"))
+        self.assertFalse(pot.is_macho(b""))
+
+    def test_a_darwin_program_refuses_the_run(self):
+        store = os.path.join(self.tmp, "store")
+        elf = b"\x7fELF\x02\x01\x01\x00rest"
+        linux = self.pkg(store, "hello-linux", {"hello": elf, "script": b"#!/bin/sh\n"})
+        mac = self.pkg(store, "tool-darwin", {"a-script": b"#!/bin/sh\n", "tool": bytes.fromhex("cffaedfe0c000001")})
+        fat = self.pkg(store, "fat-darwin", {"tool": bytes.fromhex("cafebabe00000002")})
+        java = self.pkg(store, "java-linux", {"Main.class": bytes.fromhex("cafebabe00000034")})
+        kit = [{"kit": "repo:x", "file": "kit.json", "as": "see"}, {"flag": "--package"}]
+        # Linux builds, a Java class file, a non-effective darwin item: nothing refused
+        pot.refuse_darwin_packages(self.policy((linux, kit, True), (java, kit, True), (mac, kit, False)), store=store)
+        with self.assertRaises(C.Refusal) as e:
+            pot.refuse_darwin_packages(self.policy((linux, kit, True), (mac, kit, True),
+                                                   (fat, [{"root": "tools"}], True)), store=store)
+        tail = "not in the run's Linux store (the msb backend on macOS runs packages built for aarch64-linux only)"
+        self.assertEqual(e.exception.message,
+                         f"pot (vm): the msb backend does not carry out yet: a package built for macOS ({mac}, from kit "
+                         f"repo:x, --package): {tail}; a package built for macOS ({fat}, from the root's tools): {tail}")
+        self.assertEqual(e.exception.status, 1)
+
+    def test_links_followed_within_the_store_only(self):
+        store = os.path.join(self.tmp, "store")
+        out = os.path.join(self.tmp, "outside")
+        os.makedirs(out)
+        with open(os.path.join(out, "tool"), "wb") as h:
+            h.write(bytes.fromhex("cffaedfe0c000001"))
+        target = self.pkg(store, "tool-darwin", {"tool": bytes.fromhex("cffaedfe0c000001")})
+        env = os.path.join(store, "env")
+        os.makedirs(os.path.join(env, "bin"))
+        os.symlink(os.path.join(out, "tool"), os.path.join(env, "bin", "outside"))
+        os.symlink(os.path.join(env, "bin", "gone"), os.path.join(env, "bin", "dangling"))
+        src = [{"kit": "repo:x"}]
+        pot.refuse_darwin_packages(self.policy((env, src, True)), store=store)
+        os.symlink(os.path.join(target, "bin", "tool"), os.path.join(env, "bin", "tool"))
+        with self.assertRaises(C.Refusal) as e:
+            pot.refuse_darwin_packages(self.policy((env, src, True)), store=store)
+        self.assertIn(f"a package built for macOS ({env}, from kit repo:x)", e.exception.message)
+        # a bin/ that is a link out of the store is not read
+        env2 = os.path.join(store, "env2")
+        os.makedirs(env2)
+        os.symlink(out, os.path.join(env2, "bin"))
+        pot.refuse_darwin_packages(self.policy((env2, src, True)), store=store)
+
+    def test_a_host_run_is_not_checked(self):
+        store = os.path.join(self.tmp, "store")
+        mac = self.pkg(store, "tool-darwin", {"tool": bytes.fromhex("cffaedfe0c000001")})
+        p = self.policy((mac, [{"kit": "root:k"}], True))
+        del p["system"]
+        pot.refuse_darwin_packages(p, store=store)
+
+
+if __name__ == "__main__":
+    unittest.main()

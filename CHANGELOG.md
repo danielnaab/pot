@@ -14,14 +14,16 @@ v2.14.0's `sandbox` on).
   (`backends.msb.system`): the standard set's Linux builds, `--package NAME` from `legacyPackages.aarch64-linux`,
   each repository's `packages.aarch64-linux.pot-kits`, and the root's **`msb.guestTools = pkgs: [ … ]`** (new: a
   function of the guest's package set, in place of `tools` in a VM run; a tool with no aarch64-linux build, unfree or
-  broken is a named gap, never an evaluation error of the root; the root's closure keeps each one's `.drv`, and a
-  tool whose `.drv` is gone is fetched by its output path). The policy names the system (policy-1's optional
+  broken is a named gap, never an evaluation error of the root; the root package's runtime closure (root.json's, not
+  the Seatbelt-readable `closure`) keeps each one's `.drv`, adding the tools' build graph, about 1.5 MB for hello, to
+  the generation, and a tool whose `.drv` is gone is fetched by its output path). The policy names the system (policy-1's optional
   `system`, which bubblewrap, Seatbelt and the container backend refuse); launch.json's closure is Linux builds alone, and core builds the run's own guest store from it
   (launch-1's optional `guestStore`: one folder holding exactly that closure, cloned on APFS; about 9 to 12 s for a
   package set not seen before, about 1 s after), which pot-msb checks exactly and shares as the VM's `/nix/store`.
   Anything the binary cache lacks, every kits bundle among it, needs a Linux builder: without one the run is refused
   naming [the new guide](docs/guides/linux-builder.md), and `pot doctor` shows a `builder` row; pot never configures
-  one. Known gaps: root kits' darwin packages and files, kit commands in the VM (no launcher there: exit 126), nix,
+  one. Known gaps: root kits' darwin packages and files (a package whose `bin/` holds a Mach-O program is refused
+  before the run's store is built, wherever it came from), kit commands in the VM (no launcher there: exit 126), nix,
   and darwin's case-hack file names in the guest store. [Composition on
   macOS](docs/reference/msb.md#composition-on-macos).
 - **The msb backend runs on Apple-silicon macOS** (dispatch clones, offline or with the network, `status.relay` and

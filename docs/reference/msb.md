@@ -804,7 +804,7 @@ source for that system ([pot: Which backend](pot.md#which-backend)):
 | Source | In a run on macOS |
 |---|---|
 | The standard set | `guest."aarch64-linux".standard` |
-| The root's tools | `msb.guestTools = pkgs: [ … ]`, a function of the guest's package set, in place of `tools` (the Mac's); each realised when a run needs it (its `.drv`, which the root's closure keeps, built for its output; when that `.drv` is gone or its build fails, the output by its path from a binary cache; else a refusal naming it); one with no aarch64-linux build, unfree or broken is a refusal naming it (`the root's guest tool NAME is not available for aarch64-linux (meta.platforms): take it out of msb.guestTools, or run on the host`) |
+| The root's tools | `msb.guestTools = pkgs: [ … ]`, a function of the guest's package set, in place of `tools` (the Mac's); each realised when a run needs it (its `.drv`, which the root package's runtime closure keeps, root.json's and not `closure`, the root closure Seatbelt reads, adding the tools' build graph, `.drv` files and small sources, about 1.5 MB for hello, to the generation; built for its output; when that `.drv` is gone or its build fails, the output by its path from a binary cache; else a refusal naming it); one with no aarch64-linux build, unfree or broken is a refusal naming it (`the root's guest tool NAME is not available for aarch64-linux (meta.platforms): take it out of msb.guestTools, or run on the host`) |
 | `--package NAME` | the root's nixpkgs' `legacyPackages.aarch64-linux.NAME` |
 | A repo kit and its submodule kits | the flake directory's one bundle, `packages.aarch64-linux.pot-kits` (kitsFor's, as on Linux; the submodule kits are inside it); its packages and files' sources named by plain store-path strings have their closures added, as on Linux |
 | The root's `repoKits` | gaps: their packages and files are the root's darwin builds, merged into the repo kit (below) |
@@ -869,7 +869,12 @@ Beside [Linux's](#refusals), in the gaps' words ([transcripts](msb/macos.md#refu
   packages built for aarch64-linux only)`: a `package` item is carried out when it is in the run's store, on `PATH`
   and in `POT_TOOLS` as the policy names it. In practice this is a **root kit's** tool, a darwin build (root kits
   are not resolved for the guest's system in this release). SOURCE names the item's sources: `kit root:K`, `the
-  root's tools`, `--package`.
+  root's tools`, `--package`. A darwin build can reach the run's closure, and so its store, too (a producer's
+  `kit.json` naming it, a bundle's closure), where pot-msb's check would pass: so core, before it builds the run's
+  store, reads the first bytes of each `package` item's `bin/` entries (a link followed only within `/nix/store`;
+  nothing run) and refuses the run with this gap on a Mach-O file (thin or universal magic; a Java class file's
+  `cafebabe` is told apart, as file(1) does). It looks at packages' `bin/` only: a darwin library or other file
+  elsewhere is not refused, and fails in the guest (an exec format error).
 - `the guest's KEY (PATH: not in the run's guest store, the closures of launch.json and the config)`: a guest
   program the config names (`sh`, `shell`, `env`, `cacert`, `terminfo`, `tzdir`, `mount`, `guestGit`, `guestTar`,
   `socat`, `shim`, `guestPython`) outside the run's store: the guest could not run it.

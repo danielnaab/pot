@@ -1837,6 +1837,72 @@ def guest_tools(host, guest, system, ctxname):
     return outs
 
 
+MACHO_THIN = {bytes.fromhex(m) for m in ("feedface", "feedfacf", "cefaedfe", "cffaedfe")}
+MACHO_FAT = {bytes.fromhex(m) for m in ("cafebabe", "cafebabf")}
+
+
+def is_macho(head):
+    """HEAD, a file's first 8 bytes, begins a Mach-O file: 32- or 64-bit magic in either byte order, or universal
+    (cafebabe or cafebabf) then a count of architectures below 20, as file(1) tells it from a Java class file's
+    cafebabe and version (45 or more)."""
+    return head[:4] in MACHO_THIN or (head[:4] in MACHO_FAT and len(head) >= 8
+                                      and int.from_bytes(head[4:8], "big") < 20)
+
+
+def item_sources(it):
+    """An item's sources as pot-msb's gaps name them: `the root's K`, `kit K`, a flag, `the context`."""
+    named = []
+    for s in it.get("sources") or []:
+        if s.get("root"):
+            named.append(f"the root's {s['root']}")
+        elif s.get("kit"):
+            named.append(f"kit {s['kit']}")
+        elif s.get("flag"):
+            named.append(s["flag"])
+        elif "context" in s:
+            named.append("the context")
+        else:
+            named.append("an unnamed source")
+    return ", ".join(named) or "no source"
+
+
+def refuse_darwin_packages(policy, store=None):
+    """A guest-system run (policy.system) whose `package` items hold a Mach-O program is refused before its store is
+    built, with pot-msb's gap (review round 2, L2): a darwin build that reaches launch.closure (a producer's kit.json
+    naming it, a bundle's closure) would be in the run's store, so the backend's own check would pass and the program
+    fail in the VM. Only each item's bin/ entries are read (their first 8 bytes; a link followed only when it resolves
+    under STORE; nothing executed): a darwin library elsewhere is not seen and fails in the guest. STORE: a test's."""
+    system = policy.get("system")
+    if not system:
+        return
+    inside = os.path.realpath(store or NIX_STORE) + "/"
+    gaps = []
+    for it in policy["items"]:
+        if it["kind"] != "package" or not it["effective"]:
+            continue
+        b = os.path.realpath(os.path.join(it["value"], "bin"))
+        if not b.startswith(inside) or not os.path.isdir(b):
+            continue
+        hit = False
+        for name in sorted(os.listdir(b)):
+            f = os.path.realpath(os.path.join(b, name))
+            if not f.startswith(inside) or not os.path.isfile(f):
+                continue
+            try:
+                with open(f, "rb") as h:
+                    hit = is_macho(h.read(8))
+            except OSError:
+                continue
+            if hit:
+                break
+        if hit:
+            gaps.append(f"a package built for macOS ({it['value']}, from {item_sources(it)}): not in the run's Linux "
+                        f"store (the {policy['backend']['name']} backend on macOS runs packages built for {system} only)")
+    if gaps:
+        raise C.Refusal(f"pot ({policy['context']}): the {policy['backend']['name']} backend does not carry out yet: "
+                        + "; ".join(gaps))
+
+
 def guest_store(host, root, backend_name, closure, rundir, ctxname):
     """A guest-system run's store: exactly the closure of CLOSURE (launch.closure), copied into one store folder by the
     root's guestStoreExpr (a darwin derivation, no nixpkgs), built with --impure from the list written to the run
@@ -3042,6 +3108,7 @@ def run(host, root, context, flags, cmd):
         launch = launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])
         if policy.get("system"):
             # a guest system's run: its store, exactly launch.closure's closure (launch.guestStore)
+            refuse_darwin_packages(policy)
             launch["guestStore"] = guest_store(host, root, policy["backend"]["name"], launch["closure"], rundir, policy["context"])
         launch["netFix"] = C.permanent_fix("--net", "", report, root)
         launch["pkgFix"] = C.permanent_fix("--package", "", report, root)
@@ -4423,6 +4490,7 @@ def explain(host, root, context, flags, cmd):
             launch = launch_facts(host, root, policy, ws, flags, report["argv"], report["hostTools"])
             if policy.get("system"):
                 # a guest system's run: its store, exactly launch.closure's closure (launch.guestStore)
+                refuse_darwin_packages(policy)
                 launch["guestStore"] = guest_store(host, root, policy["backend"]["name"], launch["closure"], tmp, policy["context"])
             pins = workspace_pins(host.git, policy)
             if pins is not None:
