@@ -9,7 +9,8 @@ only (`backends/msb/tests/transcripts.rs` skips them elsewhere, and skips the Li
 boots VMs is tested by `backends/msb/tests/vm/macos.rs` instead.
 
 They run in `macos.in/`. `config.json` is a darwin root's: host paths (darwin) and guest paths (Linux) named apart,
-and `bin/msb` probe's stand-in (`--version` only). The run folders are the [refusals](refusals.md)' clone policy,
+the guest's programs in its own base, guest and shim closures (each guest program must be in the run's store), and
+`bin/msb` probe's stand-in (`--version` only). The run folders are the [refusals](refusals.md)' clone policy,
 made macOS's (`system` `aarch64-linux`, each package a Linux build, `closure-store` proved), and a launch.json whose
 closure holds those packages and whose `guestStore` names the run's own guest store, written by the test before the
 pages run. No store path named here exists: `prepare --print` checks the guest store's path, not what it holds,
@@ -37,7 +38,8 @@ $ pot-msb --config config.json probe .
 A run's packages are aarch64-linux builds, which pot names in the policy (`system`) and puts in the run's own guest
 store. A package not in that store (here a kit's darwin build), the nix binding, a policy naming no system (its
 packages are the host's), and a launch.json naming no guest store, or one that is not a store path, are refused
-before anything is placed:
+before anything is placed (so is a guest program the config names outside the run's store, `the guest's KEY (…)`:
+[msb.md](../msb.md#refusals-on-macos)):
 
 ```console
 $ pot-msb --config config.json prepare --print darwin-package

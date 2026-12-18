@@ -1453,6 +1453,7 @@ mod tests {
     /// is exactly the closures, so a config whose program is outside them would start a guest that can't run it.
     #[test]
     fn the_guest_programs_are_in_the_runs_store() {
+        type Set = fn(&mut Paths, &mut NetTools, String);
         let (v, l, _) = mac_fixture();
         let mut net = tools();
         net.guest_python = Some("/nix/store/z-linux-python/bin/python3".into());
@@ -1474,7 +1475,7 @@ mod tests {
             })
         };
         let out = "/nix/store/x-darwin";
-        let cases: [(&str, fn(&mut Paths, &mut NetTools, String)); 12] = [
+        let cases: [(&str, Set); 12] = [
             ("sh", |p, _, v| p.sh = v),
             ("shell", |p, _, v| p.shell = v),
             ("env", |p, _, v| p.env = v),
