@@ -3745,7 +3745,7 @@ def launch_facts(host, root, policy, ws, flags, argv, tools):
     """launch.json's facts. TOOLS is gather's host_tools, the nix the gate read among them (msb network review 6):
     never found again here. A run for a guest system (policy.system: the msb backend's on macOS) sees Linux builds
     alone: the guest's closure (its standard set, base, tools, net and shim), the workspace bundles' (built for it), and
-    the closure of the root's guest tools and --package's; nothing of the root's own closure, root kits, kits' files,
+    the closure of the bundles themselves, the root's guest tools and --package's; nothing of the root's own closure, root kits, kits' files,
     dir links or argv, which are the host's (the backend gaps them: not in the run's store)."""
     if policy.get("system"):
         closure = set(read_lines(guest_of(root, policy["system"], policy.get("context", "?"))["closure"]))
@@ -3753,6 +3753,8 @@ def launch_facts(host, root, policy, ws, flags, argv, tools):
             closure |= set(read_lines(w.get("closure") or ""))
         pk = [i["value"] for i in policy["items"] if i["kind"] == "package" and i["effective"]
               and any("flag" in s or s.get("root") == "tools" for s in i["sources"])]
+        # each bundle itself (its bin/ and wrappers, a package of the run): its closure file lists its tools' alone
+        pk += [w["tools"] for w in ws if w.get("tools")]
         closure |= set(closure_of(sorted(set(pk)), host)) if pk else set()
         return launch_base(host, policy, ws, argv, tools, closure, root)
     closure = set(read_lines(root["closure"])) if root.get("closure") and not root.get("export") else set()

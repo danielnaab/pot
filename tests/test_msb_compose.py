@@ -330,7 +330,8 @@ class LaunchClosure(Tmp):
         bclosure = os.path.join(self.tmp, "bundle-closure")
         with open(bclosure, "w") as f:
             f.write(sp("kits-linux", "q") + "\n")
-        ws = [{"top": self.tmp, "closure": bclosure}]
+        # the bundle itself (its bin/, the wrappers): a package item of its own, outside its closure file
+        ws = [{"top": self.tmp, "closure": bclosure, "tools": sp("pot-kits-linux", "t")}]
         h = host_of(r)
         asked = []
 
@@ -346,10 +347,11 @@ class LaunchClosure(Tmp):
         launch, asked = self.facts(r, self.policy(LINUX), argv=["x", sp("argv-darwin", "r")])
         want = {sp("bash-linux", "b"), sp("guest-base", "c"), sp("kits-linux", "q"),
                 sp("ripgrep-linux", "h"), sp("ripgrep-linux", "h") + "-dep",
-                sp("hello-linux", "p"), sp("hello-linux", "p") + "-dep"}
+                sp("hello-linux", "p"), sp("hello-linux", "p") + "-dep",
+                sp("pot-kits-linux", "t"), sp("pot-kits-linux", "t") + "-dep"}
         self.assertEqual(set(launch["closure"]), want)
         self.assertFalse([p for p in launch["closure"] if "darwin" in p])
-        self.assertEqual(asked, [sorted([sp("ripgrep-linux", "h"), sp("hello-linux", "p")])])
+        self.assertEqual(asked, [sorted([sp("ripgrep-linux", "h"), sp("hello-linux", "p"), sp("pot-kits-linux", "t")])])
 
     def test_host_system_unchanged(self):
         # the root's closure, the bundles', --package's, and the kits' files and links, as before
