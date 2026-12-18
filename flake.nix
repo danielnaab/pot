@@ -480,6 +480,18 @@
           assert fails (root { defaultInstance.claude-code = "nope"; });
           assert fails (root { defaultInstance.claud-code = "w"; });
           pkgs.runCommand "pot-removed" { } "touch $out";
+        # composition (review M1, its answer 4): kits.just is the same text whatever system a bundle is built for, so
+        # a producer's copy, and pot's reading of it, hold for the msb guest's aarch64-linux bundle on a Mac too:
+        # kitsJust evaluated for three systems, nix eval only (nothing built)
+        pot-kits-just = let
+          just = system: let p = nixpkgs.legacyPackages.${system}; in (kitsFor { pkgs = p;
+            self = { file = "f"; kit = { tools = [ p.hello ]; commands.greet.program = "${p.hello}/bin/hello";
+              recipes.hi = { run = "greet --all"; description = "say hi"; }; }; };
+            recipes.chk = "hello -v"; }).passthru.kitsJust;
+        in assert just "aarch64-darwin" == just "aarch64-linux";
+          assert just "x86_64-linux" == just "aarch64-linux";
+          assert lib.hasInfix "\nhi *args:\n" (just "aarch64-linux") && lib.hasInfix "\nchk *args:\n" (just "aarch64-darwin");
+          pkgs.runCommand "pot-kits-just" { } "touch $out";
         # the agent-marker floor is root data (C3): a root with no agent kit still knows CLAUDECODE and CODEX_SANDBOX
         pot-markers = let r = (mkRoot { inherit pkgs; }).passthru.root; in
           assert lib.all (m: lib.elem m r.baseAgentMarkers) [ "CODEX_SANDBOX" "CLAUDECODE" ];
