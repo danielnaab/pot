@@ -393,6 +393,35 @@ fn guest_store_gaps(
     }
 }
 
+/// The guest's programs the config names on macOS (sh, shell, env, cacert's file, terminfo, tzdir, mount, guestGit,
+/// guestTar, socat, shim, guestPython), each outside UNION, the run's guest store: the guest shares that store alone,
+/// so a program elsewhere (a darwin build, a config of another root) is a gap naming it. Linux shares them by path.
+fn guest_program_gaps(i: &Inputs, union: &BTreeSet<String>) -> Vec<String> {
+    let ps = i.paths;
+    let named = [
+        ("sh", Some(&ps.sh)),
+        ("shell", Some(&ps.shell)),
+        ("env", Some(&ps.env)),
+        ("cacert", Some(&ps.cacert)),
+        ("terminfo", Some(&ps.terminfo)),
+        ("tzdir", Some(&ps.tzdir)),
+        ("mount", Some(&ps.mount)),
+        ("guestGit", Some(&ps.git)),
+        ("guestTar", Some(&ps.tar)),
+        ("socat", i.net.socat.as_ref()),
+        ("shim", i.net.shim.as_ref()),
+        ("guestPython", i.net.guest_python.as_ref()),
+    ];
+    named
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .filter(|(_, v)| !in_union(union, v))
+        .map(|(k, v)| {
+            format!("the guest's {k} ({v}: not in the run's guest store, the closures of launch.json and the config)")
+        })
+        .collect()
+}
+
 /// The run's packages' system (policy.json's `system`): on MAC the guest's, [`MACOS_GUEST_SYSTEM`], named; on Linux
 /// absent or HOST's. And launch.json's guest store, on Linux, refused (its store is the run's closure itself).
 fn system_gaps(p: &Policy, l: &Launch, mac: bool, host: &str) -> Vec<String> {
@@ -437,6 +466,7 @@ pub fn plan(i: &Inputs) -> Result<Plan, Vec<String>> {
     let union = if mac { guest_union(i) } else { BTreeSet::new() };
     if let Some(g) = i.guest {
         gaps.extend(guest_store_gaps(l, g.entries, &union));
+        gaps.extend(guest_program_gaps(i, &union));
     }
     // private-proxy only where the config's proxy programs are there (probe lists it then)
     let known = crate::probe::KNOWN;
@@ -1137,13 +1167,25 @@ mod tests {
             policy: &p,
             launch: l,
             paths: &paths(),
-            base_closure: &["/nix/store/c-coreutils".into()],
+            base_closure: &MAC_BASE.map(String::from),
             guest_closure: &["/nix/store/g-git".into()],
             rundir: "/r",
             limits: crate::config::Config::default().limits().unwrap(),
             net,
         })
     }
+
+    /// macOS's base closure: the store paths of the guest's programs ([`paths`]'s: bash, coreutils, cacert, terminfo,
+    /// tzdata, tar, util-linux), the Linux builds a real config's baseClosure holds.
+    const MAC_BASE: [&str; 7] = [
+        "/nix/store/b-bash",
+        "/nix/store/c-coreutils",
+        "/nix/store/d-ca",
+        "/nix/store/e-terminfo",
+        "/nix/store/f-tzdata",
+        "/nix/store/h-tar",
+        "/nix/store/i-util-linux",
+    ];
 
     /// A guest store's path, as core names it.
     const GS: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-pot-guest-store";
@@ -1175,7 +1217,8 @@ mod tests {
         l.closure
             .iter()
             .map(String::as_str)
-            .chain(["/nix/store/c-coreutils", "/nix/store/g-git"])
+            .chain(MAC_BASE.iter().copied())
+            .chain(["/nix/store/g-git"])
             .chain(net.net_closure.iter().map(String::as_str))
             .chain(net.shim_closure.iter().map(String::as_str))
             .map(|p| store_top(p).unwrap()["/nix/store/".len()..].to_string())
@@ -1192,6 +1235,7 @@ mod tests {
         let (v, l, all) = mac_fixture();
         let mut net = tools();
         net.guest_python = Some("/nix/store/z-linux-python/bin/python3".into());
+        net.shim_closure.push("/nix/store/z-linux-python".into());
         let ok = Ok(entries_of(&l, &net));
         let p = mac_plan(&v, &l, &net, Some(&ok)).unwrap();
         assert_eq!(p.pot_bin, None);
@@ -1402,6 +1446,80 @@ mod tests {
                 [format!("a guest store that is not a store path ({bad})")]
             );
         }
+    }
+
+    /// Every guest program the config names (sh, shell, env, cacert's file, terminfo, tzdir, mount, git, tar, socat,
+    /// shim, the shims' python) lies in the run's guest store on macOS, else the run is refused naming it: the store
+    /// is exactly the closures, so a config whose program is outside them would start a guest that can't run it.
+    #[test]
+    fn the_guest_programs_are_in_the_runs_store() {
+        let (v, l, _) = mac_fixture();
+        let mut net = tools();
+        net.guest_python = Some("/nix/store/z-linux-python/bin/python3".into());
+        net.shim_closure.push("/nix/store/z-linux-python".into());
+        assert!(mac_plan(&v, &l, &net, None).is_ok());
+        let p = policy::parse(&v.to_string()).unwrap();
+        let with = |paths: &Paths, net: &NetTools| {
+            plan(&Inputs {
+                guest: Some(Guest { entries: None }),
+                host_system: "aarch64-darwin",
+                policy: &p,
+                launch: &l,
+                paths,
+                base_closure: &MAC_BASE.map(String::from),
+                guest_closure: &["/nix/store/g-git".into()],
+                rundir: "/r",
+                limits: crate::config::Config::default().limits().unwrap(),
+                net,
+            })
+        };
+        let out = "/nix/store/x-darwin";
+        let cases: [(&str, fn(&mut Paths, &mut NetTools, String)); 12] = [
+            ("sh", |p, _, v| p.sh = v),
+            ("shell", |p, _, v| p.shell = v),
+            ("env", |p, _, v| p.env = v),
+            ("cacert", |p, _, v| p.cacert = v),
+            ("terminfo", |p, _, v| p.terminfo = v),
+            ("tzdir", |p, _, v| p.tzdir = v),
+            ("mount", |p, _, v| p.mount = v),
+            ("guestGit", |p, _, v| p.git = v),
+            ("guestTar", |p, _, v| p.tar = v),
+            ("socat", |_, n, v| n.socat = Some(v)),
+            ("shim", |_, n, v| n.shim = Some(v)),
+            ("guestPython", |_, n, v| n.guest_python = Some(v)),
+        ];
+        for (key, set) in cases {
+            let (mut ps, mut n) = (paths(), net.clone());
+            set(&mut ps, &mut n, format!("{out}/bin/{key}"));
+            assert_eq!(
+                with(&ps, &n).unwrap_err(),
+                [format!(
+                    "the guest's {key} ({out}/bin/{key}: not in the run's guest store, the closures of launch.json \
+                     and the config)"
+                )],
+                "{key}"
+            );
+        }
+        // Linux: no such check (the guest's store is the run's paths and these, shared by path)
+        let mut ps = paths();
+        ps.sh = format!("{out}/bin/sh");
+        let lin = offline(fixture());
+        let lp = policy::parse(&lin.to_string()).unwrap();
+        assert!(
+            plan(&Inputs {
+                guest: None,
+                host_system: "x86_64-linux",
+                policy: &lp,
+                launch: &launch(),
+                paths: &ps,
+                base_closure: &["/nix/store/c-coreutils".into()],
+                guest_closure: &["/nix/store/g-git".into()],
+                rundir: "/r",
+                limits: crate::config::Config::default().limits().unwrap(),
+                net: &tools(),
+            })
+            .is_ok()
+        );
     }
 
     /// A store path's form: Nix's base32 hash (no e, o, u or t), a name of Nix's characters.
