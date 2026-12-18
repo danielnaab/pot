@@ -4032,7 +4032,7 @@ EOF
     echo "# mk" > README.md
     by_hand smb && commit init && quiet nix flake lock && commit lock
     ran "msb: pot doctor's builder row" doctor_
-    local row; row=$(grep -o 'aarch64-linux: [a-z ]*' <<<"$out" | head -1)
+    local row; row=$(grep -o 'aarch64-linux: [a-z ]*[a-z]' <<<"$out" | head -1)
     if out=$(ml vm sh -c 'hello' 2>&1); then
       pass "msb: a real kitsFor bundle for aarch64-linux runs (this Nix built it; doctor's row: ${row:-?})"
       expect "its tool runs in the guest" has "Hello, world!"
