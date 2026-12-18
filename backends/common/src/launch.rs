@@ -5,7 +5,7 @@
 
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
     /// The command, run in the container.
@@ -58,6 +58,11 @@ pub struct Launch {
     /// `clone_after` reads the same). Read leniently, as the rest of launch.json.
     #[serde(default)]
     pub clone: Option<CloneFacts>,
+    /// The run's own guest store (`/nix/store/HASH-pot-guest-store`): a store path holding exactly the run's closure,
+    /// written only for a run whose policy names a `system` (the msb backend on macOS, which shares it as the guest's
+    /// `/nix/store` and checks it). A backend that does not use it refuses a run that names it.
+    #[serde(default, rename = "guestStore")]
+    pub guest_store: Option<String>,
 }
 
 /// launch.json's `clone`: the commit the clone was made at, and each first-level submodule's git directory name,
@@ -138,7 +143,7 @@ pub struct PinRefusal {
 
 /// launch.json's `hostTools`: the host programs the helpers run, never the run: `tmux` (the proxy's notices), `ssh`
 /// (git.fetch's broker), `workmux` (status.relay's broker) and `nix` (the nix relay, and its bin/ on the run's `PATH`).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct HostTools {
     #[serde(default)]
     pub tmux: Option<String>,

@@ -225,21 +225,53 @@ fn refusal_dirs() {
     );
 }
 
-/// macOS's run folders (`macos.in/`): the clone policy with macOS's guarantees (no closure-store), then a darwin
-/// package with no Linux build, the nix binding, closure-store proved.
+/// The guest store a macOS launch.json names: a store path (core's per-run one), never read by `prepare --print`.
+const GUEST_STORE: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-pot-guest-store";
+
+/// macOS's run folders (`macos.in/`): the clone policy made macOS's (`system` aarch64-linux, each package a Linux
+/// build, closure-store proved) and a launch.json whose closure holds the packages and names the run's guest store;
+/// then a package not in that store (a kit's darwin build), the nix binding, a policy naming no system, a launch
+/// naming no guest store or one that is not a store path.
 fn macos_dirs() {
     let d = docs().join("macos.in");
     let launch = docs().join("refusals.in/launch.json");
     let mac = |mut p: Value| {
-        p["backend"]["proved"] = json!(
-            PROVED
-                .iter()
-                .filter(|g| **g != "closure-store")
-                .collect::<Vec<_>>()
-        );
+        p["system"] = json!("aarch64-linux");
+        for it in p["items"].as_array_mut().unwrap() {
+            if it["kind"] == "package" {
+                let v = it["value"].as_str().unwrap();
+                let (_, rest) = v["/nix/store/".len()..].split_at(32);
+                it["value"] = json!(format!("/nix/store/{}{rest}", "m".repeat(32)));
+            }
+        }
         p
     };
-    run_dir(&d.join("clone"), mac(msb_clone_policy()), &launch, true);
+    // launch.json for POLICY: its packages in the closure, GUEST_STORE (or STORE) named
+    let mac_launch = |dir: &Path, policy: &Value, store: Option<&str>| {
+        let mut l = read_json(&launch);
+        let closure: Vec<Value> = policy["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "package" && i["value"].as_str().unwrap().contains("mmmmmmmm"))
+            .map(|i| i["value"].clone())
+            .collect();
+        l["closure"] = json!(closure);
+        match store {
+            Some(s) => l["guestStore"] = json!(s),
+            None => {
+                l.as_object_mut().unwrap().remove("guestStore");
+            }
+        }
+        let p = dir.join("launch.json");
+        let _ = fs::remove_file(&p);
+        fs::write(&p, format!("{l:#}\n")).unwrap();
+    };
+    let case = |name: &str, policy: Value, store: Option<&str>| {
+        run_dir(&d.join(name), policy.clone(), &launch, true);
+        mac_launch(&d.join(name), &policy, store);
+    };
+    case("clone", mac(msb_clone_policy()), Some(GUEST_STORE));
     let mut pkg = mac(msb_clone_policy());
     pkg["items"]
         .as_array_mut()
@@ -247,14 +279,21 @@ fn macos_dirs() {
         .push(json!({ "kind": "package",
         "value": "/nix/store/k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0k0-kit-tool", "class": "see", "effective": true,
         "sources": [{ "kit": "repo:/tmp/pot-test/nc", "file": "kit.json", "as": "see" }] }));
-    run_dir(&d.join("darwin-package"), pkg, &launch, true);
-    run_dir(
-        &d.join("nix"),
+    case("darwin-package", pkg, Some(GUEST_STORE));
+    case(
+        "nix",
         mac(with_bindings(msb_clone_policy(), &["nix"])),
-        &launch,
-        true,
+        Some(GUEST_STORE),
     );
-    run_dir(&d.join("closure-store"), msb_clone_policy(), &launch, true);
+    let mut none = mac(msb_clone_policy());
+    none.as_object_mut().unwrap().remove("system");
+    case("no-system", none, Some(GUEST_STORE));
+    case("no-store", mac(msb_clone_policy()), None);
+    case(
+        "not-a-store",
+        mac(msb_clone_policy()),
+        Some("/tmp/pot-test/guest-store"),
+    );
 }
 
 #[test]

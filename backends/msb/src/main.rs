@@ -337,31 +337,19 @@ fn make_plan(cfg: &Config, rundir: &Path, print: bool) -> Result<(Policy, Launch
     let abs = fs::canonicalize(rundir)
         .map_err(|e| refuse(format!("the run directory {}: {e}", rundir.display())))?;
     let limits = cfg.limits().map_err(refuse)?;
-    // macOS: the guest's packages are the Linux builds the config maps, its store the guest store (its names read)
-    let empty = std::collections::BTreeMap::new();
-    let (packages, store, names) = if probe::MACOS {
-        let store = cfg.guest_store.clone().ok_or_else(|| {
-            refuse("the backend's --config names no guestStore (the guest's /nix/store)".into())
-        })?;
-        let names: std::collections::BTreeSet<String> = fs::read_dir(&store)
-            .map_err(|e| refuse(format!("the guest store {store}: {e}")))?
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        let packages = cfg
-            .guest_packages
-            .as_ref()
-            .ok_or_else(|| refuse("the backend's --config names no guestPackages".into()))?;
-        (packages, store, names)
-    } else {
-        (&empty, String::new(), std::collections::BTreeSet::new())
-    };
+    // macOS: the run's own guest store (launch.json's guestStore), its entries read unless --print (a store path only:
+    // plan.rs says why another is refused)
+    let entries = l
+        .guest_store
+        .as_deref()
+        .filter(|s| probe::MACOS && !print && plan::store_path(s))
+        .map(|s| plan::store_entries(Path::new(s)));
+    let host = pot_backend::policy::host_system();
     let plan = plan::plan(&plan::Inputs {
         guest: probe::MACOS.then_some(plan::Guest {
-            packages,
-            store: &store,
-            names: &names,
+            entries: entries.as_ref(),
         }),
+        host_system: &host,
         policy: &p,
         launch: &l,
         paths: &paths,
@@ -641,7 +629,14 @@ fn prepare(cfg: &Config, rundir: &Path, print: bool) -> Result<(), Refusal> {
             let _ = darwin::unlink(&old.home, &dir.join("home"));
             let _ = darwin::unlink(&old.vsock, &dir.join("vsock"));
         }
-        let sb = jail::Seatbelt::new(cfg, &dir, &name, !plan.routes.is_empty()).map_err(refuse)?;
+        let sb = jail::Seatbelt::new(
+            cfg,
+            &dir,
+            &name,
+            plan.guest_store.as_deref(),
+            !plan.routes.is_empty(),
+        )
+        .map_err(refuse)?;
         sb.short.vsock.to_string_lossy().into_owned()
     };
     #[cfg(not(target_os = "macos"))]
@@ -1498,7 +1493,13 @@ fn vm_for(cfg: &Config, f: &Files, plan: Plan, fresh: bool) -> Result<Vm, String
     {
         let _ = fresh;
         let dir = fs::canonicalize(&f.dir).map_err(|e| format!("{}: {e}", f.dir.display()))?;
-        let s = jail::Seatbelt::new(cfg, &dir, &name, !plan.routes.is_empty())?;
+        let s = jail::Seatbelt::new(
+            cfg,
+            &dir,
+            &name,
+            plan.guest_store.as_deref(),
+            !plan.routes.is_empty(),
+        )?;
         return Ok(Vm {
             jail: Jail::Seatbelt(s),
             name,

@@ -54,15 +54,22 @@ fn real(p: &str, what: &str) -> Result<PathBuf, String> {
 }
 
 impl Seatbelt {
-    /// The run's msb under Seatbelt: DIR is `RUNDIR/msb` (its real path), NAME the VM's. The short folder is made
+    /// The run's msb under Seatbelt: DIR is `RUNDIR/msb` (its real path), NAME the VM's, STORE the run's guest store
+    /// (the plan's: launch.json's `guestStore`, which prepare checked), the profile's `STORE`. The short folder is made
     /// (0700) when it is not there and checked (the caller's alone), the profile placed, the links checked or made
     /// (the routes' only with ROUTES).
     ///
     /// # Errors
     ///
-    /// The config names no sandbox-exec, msb, short folder, guest store or signing identifier; the short folder is
-    /// not the caller's alone; a link of another's is in the way.
-    pub fn new(cfg: &Config, dir: &Path, name: &str, routes: bool) -> Result<Seatbelt, String> {
+    /// The config names no sandbox-exec, msb, short folder or signing identifier; the plan no guest store; the short
+    /// folder is not the caller's alone; a link of another's is in the way.
+    pub fn new(
+        cfg: &Config,
+        dir: &Path,
+        name: &str,
+        store: Option<&str>,
+        routes: bool,
+    ) -> Result<Seatbelt, String> {
         let sandbox = cfg.sandbox_exec()?.to_string();
         let msb = real(cfg.msb()?, "msb")?;
         let short_dir = cfg.short_dir()?;
@@ -70,10 +77,7 @@ impl Seatbelt {
         let short_dir = real(&short_dir.to_string_lossy(), "the msb backend's short folder")?;
         let short =
             Short::new(&short_dir, name).ok_or("msb/name is not a name pot-msb made (run prepare first)")?;
-        let store = cfg
-            .guest_store
-            .as_deref()
-            .ok_or("the backend's --config names no guestStore (the guest's /nix/store)")?;
+        let store = store.ok_or("the run's plan names no guest store (launch.json's guestStore)")?;
         let msb_id = cfg
             .msb_signing_id
             .clone()
@@ -269,7 +273,8 @@ pub fn pids(ps: &[crate::machine::Proc]) -> String {
 }
 
 /// `msb --version` under the profile (probe): the profile written into DIR (a private folder of probe's), every
-/// parameter a path there but msb's own and those the config names; within 30 s.
+/// parameter a path there (the guest store too: a probe has no run's) but msb's own and those the config names;
+/// within 30 s.
 ///
 /// # Errors
 ///
@@ -291,7 +296,8 @@ pub fn probe_seatbelt(cfg: &Config, msb: &str, sandbox: &str, dir: &Path) -> Res
         msb_pkg: pkg,
         msb_home: home.clone(),
         image: or_dir(&cfg.image),
-        store: or_dir(&cfg.guest_store),
+        // msb --version reads no store
+        store: dir.clone(),
         vsock: dir.join("vsock"),
         vsock_link: dir.clone(),
         link_home: dir.join("l"),
