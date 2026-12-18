@@ -3770,8 +3770,9 @@ def launch_facts(host, root, policy, ws, flags, argv, tools):
     """launch.json's facts. TOOLS is gather's host_tools, the nix the gate read among them (msb network review 6):
     never found again here. A run for a guest system (policy.system: the msb backend's on macOS) sees Linux builds
     alone: the guest's closure (its standard set, base, tools, net and shim), the workspace bundles' (built for it), and
-    the closure of the bundles themselves, the root's guest tools and --package's; nothing of the root's own closure, root kits, kits' files,
-    dir links or argv, which are the host's (the backend gaps them: not in the run's store)."""
+    the closure of the bundles themselves, the root's guest tools, --package's and the store paths a bundle's kit.json
+    names; nothing of the root's own closure, root kits, the root's repoKits, other files, dir links or argv, which
+    are the host's (the backend gaps them: not in the run's store)."""
     if policy.get("system"):
         closure = set(read_lines(guest_of(root, policy["system"], policy.get("context", "?"))["closure"]))
         for w in ws:
@@ -3780,6 +3781,20 @@ def launch_facts(host, root, policy, ws, flags, argv, tools):
               and any("flag" in s or s.get("root") == "tools" for s in i["sources"])]
         # each bundle itself (its bin/ and wrappers, a package of the run): its closure file lists its tools' alone
         pk += [w["tools"] for w in ws if w.get("tools")]
+        # a kit's packages and files' sources that a bundle's kit.json names by plain store-path strings: kitsFor
+        # leaves their closure to pot (lib/kit.nix), as on Linux (review round 1, L2). Only paths the guest bundles
+        # name: the root's repoKits, merged into the repo kit, are darwin builds and stay out (the backend gaps them)
+        named = set()
+        for w in ws:
+            if w.get("closure"):
+                try:
+                    with open(os.path.join(os.path.dirname(w["closure"]), "kit.json")) as f:
+                        named |= {store_root(m) for m in re.findall(r"/nix/store/[^\s\"\\]+", f.read())}
+                except OSError:
+                    pass
+        kitpk = [i.get("source") if i["kind"] == "file" else i["value"] for i in policy["items"]
+                 if i["kind"] in ("package", "file") and i["effective"] and any("kit" in s for s in i["sources"])]
+        pk += [store_root(p) for p in kitpk if isinstance(p, str) and store_root(p) in named]
         closure |= set(closure_of(sorted(set(pk)), host)) if pk else set()
         return launch_base(host, policy, ws, argv, tools, closure, root)
     closure = set(read_lines(root["closure"])) if root.get("closure") and not root.get("export") else set()

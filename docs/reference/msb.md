@@ -806,13 +806,15 @@ source for that system ([pot: Which backend](pot.md#which-backend)):
 | The standard set | `guest."aarch64-linux".standard` |
 | The root's tools | `msb.guestTools = pkgs: [ … ]`, a function of the guest's package set, in place of `tools` (the Mac's); each realised when a run needs it (its `.drv`, which the root's closure keeps, built for its output; when that `.drv` is gone or its build fails, the output by its path from a binary cache; else a refusal naming it); one with no aarch64-linux build, unfree or broken is a refusal naming it (`the root's guest tool NAME is not available for aarch64-linux (meta.platforms): take it out of msb.guestTools, or run on the host`) |
 | `--package NAME` | the root's nixpkgs' `legacyPackages.aarch64-linux.NAME` |
-| A repo kit, a submodule kit | each bundle's `packages.aarch64-linux.pot-kits` (kitsFor's, as on Linux) |
+| A repo kit and its submodule kits | the flake directory's one bundle, `packages.aarch64-linux.pot-kits` (kitsFor's, as on Linux; the submodule kits are inside it); its packages and files' sources named by plain store-path strings have their closures added, as on Linux |
+| The root's `repoKits` | gaps: their packages and files are the root's darwin builds, merged into the repo kit (below) |
 | Root kits | unchanged: their packages and files are darwin builds, gaps (below) |
 
 The policy names the system (`"system": "aarch64-linux"`, [policy-1](../../contracts/policy-1.md); a policy whose
 packages are the root's own system names none). launch.json's `closure` is Linux builds alone: the guest's closure,
-each bundle's closure and the bundles themselves, and the closures of the guest tools and `--package`; nothing of
-the root's darwin closure, root kits, files, folder links or argv. Core then builds the run's guest store from it,
+each bundle's closure and the bundles themselves, and the closures of the guest tools, `--package` and the store
+paths a bundle's `kit.json` names; nothing of the root's darwin closure, root kits, the root's `repoKits`, other
+files, folder links or argv. Core then builds the run's guest store from it,
 `nix build --impure --out-link RUNDIR/msb-store --expr 'import EXPR { list = FILE; }'` with the root's
 `guestStoreExpr`: a darwin derivation that clones each path of the closure into one folder (`cp -a --reflink=auto`:
 APFS clones, about 5 MB of disk), named in launch.json's `guestStore` ([launch-1](../../contracts/launch-1.md)).
@@ -948,7 +950,8 @@ the user's processes in the guest, before the collect); `after` and `cleanup` en
 ### Known limits on macOS
 
 - **No guest launcher** (above): kit commands exit 126 in the VM; **no nix**.
-- **Root kits are not composed for the guest:** their packages and files are darwin builds, refused (above).
+- **Root kits and the root's `repoKits` are not composed for the guest:** their packages and files are darwin
+  builds, refused (above).
 - **Only `msb.guestTools` reach the guest** from the root: a root's `tools` list is the Mac's and is not used in a VM
   run.
 - **A Linux builder for anything uncached,** every kits bundle among it ([A Linux builder](../guides/linux-builder.md)).

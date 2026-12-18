@@ -383,6 +383,27 @@ class LaunchClosure(Tmp):
         self.assertFalse([p for p in launch["closure"] if "darwin" in p])
         self.assertEqual(asked, [sorted([sp("ripgrep-linux", "h"), sp("hello-linux", "p"), sp("pot-kits-linux", "t")])])
 
+    def test_guest_bundle_store_strings_closed_over(self):
+        # review round 1, L2: a guest bundle's kit names a package and a file's source by plain store-path strings
+        # (kitsFor leaves their closure to pot, lib/kit.nix): their closures are in the run's, as on Linux. A kit
+        # path the bundle's kit.json does not name (the root's repoKits, darwin builds merged into the repo kit)
+        # stays out: gapped by the backend
+        r = mac_root(self.tmp)
+        kpkg, kfile, dar = sp("kitpkg-linux", "u"), sp("kitfile-linux", "v"), sp("repokits-darwin", "w")
+        with open(os.path.join(self.tmp, "kit.json"), "w") as f:
+            json.dump({"self": {"packages": [kpkg], "files": {"~/.x": {"source": kfile + "/etc/x"}}}}, f)
+        p = self.policy(LINUX)
+        p["items"] += [
+            {"kind": "package", "value": kpkg, "effective": True, "sources": [{"kit": "repo:x", "file": "f", "as": "see"}]},
+            {"kind": "file", "value": "~/.x", "source": kfile + "/etc/x", "effective": True,
+             "sources": [{"kit": "repo:x", "file": "f", "as": "see"}]},
+            {"kind": "package", "value": dar, "effective": True, "sources": [{"kit": "repo:x", "file": "f", "as": "see"}]},
+        ]
+        launch, asked = self.facts(r, p)
+        for q in (kpkg, kpkg + "-dep", kfile, kfile + "-dep"):
+            self.assertIn(q, launch["closure"])
+        self.assertFalse([q for q in launch["closure"] if "darwin" in q])
+
     def test_host_system_unchanged(self):
         # the root's closure, the bundles', --package's, and the kits' files and links, as before
         r = mac_root(self.tmp)
