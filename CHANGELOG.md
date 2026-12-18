@@ -16,8 +16,9 @@ v2.14.0's `sandbox` on).
   function of the guest's package set, in place of `tools` in a VM run; a tool with no aarch64-linux build, unfree or
   broken is a named gap, never an evaluation error of the root; the root package's runtime closure (root.json's, not
   the Seatbelt-readable `closure`) keeps each one's `.drv`, adding the tools' build graph, about 1.5 MB for hello, to
-  the generation, and a tool whose `.drv` is gone is fetched by its output path). The policy names the system (policy-1's optional
-  `system`, which bubblewrap, Seatbelt and the container backend refuse); launch.json's closure is Linux builds alone, and core builds the run's own guest store from it
+  the generation, and a tool whose `.drv` is gone is fetched by its output path). The policy names the system
+  (policy-1's optional `system`, which bubblewrap, Seatbelt and the container backend refuse); launch.json's closure
+  is Linux builds alone, and core builds the run's own guest store from it
   (launch-1's optional `guestStore`: one folder holding exactly that closure, cloned on APFS; about 9 to 12 s for a
   package set not seen before, about 1 s after), which pot-msb checks exactly and shares as the VM's `/nix/store`.
   Anything the binary cache lacks, every kits bundle among it, needs a Linux builder: without one the run is refused
@@ -29,7 +30,8 @@ v2.14.0's `sandbox` on).
 - **The msb backend runs on Apple-silicon macOS** (dispatch clones, offline or with the network, `status.relay` and
   `git.fetch` over vsock). pot-msb reads the darwin root's config (and refuses the other OS's keys, each way); probe
   checks msb's signature and hypervisor entitlement, Hypervisor.framework and msb under Seatbelt, and lists
-  `closure-store` there too (each run's own guest store); every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP;
+  `closure-store` there too (each run's own guest store); every msb runs under a deny-by-default Seatbelt profile
+  pot-msb writes at `prepare` (no IP;
   no other process's arguments or environment, though its name, uid and parent can be read; no reads of the caller's
   files beyond the run's own and the names in each folder above it: a guest that escapes into msb's VMM can list `~`
   and the other runs' folders); msb's sockets reach the run folder through short links in `STATEDIR/m`; the helpers

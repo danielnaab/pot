@@ -874,7 +874,9 @@ Beside [Linux's](#refusals), in the gaps' words ([transcripts](msb/macos.md#refu
   store, reads the first bytes of each `package` item's `bin/` entries (a link followed only within `/nix/store`;
   nothing run) and refuses the run with this gap on a Mach-O file (thin or universal magic; a Java class file's
   `cafebabe` is told apart, as file(1) does). It looks at packages' `bin/` only: a darwin library or other file
-  elsewhere is not refused, and fails in the guest (an exec format error).
+  elsewhere is not refused, and fails in the guest (an exec format error). A package not in the host's store, or
+  whose `bin/` can't be listed, is refused as well (`a package not in this host's store (PATH, from SOURCE)`, `a
+  package whose bin/ could not be read (PATH, from SOURCE)`), never passed unread.
 - `the guest's KEY (PATH: not in the run's guest store, the closures of launch.json and the config)`: a guest
   program the config names (`sh`, `shell`, `env`, `cacert`, `terminfo`, `tzdir`, `mount`, `guestGit`, `guestTar`,
   `socat`, `shim`, `guestPython`) outside the run's store: the guest could not run it.

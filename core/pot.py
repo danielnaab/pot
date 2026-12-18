@@ -1871,7 +1871,8 @@ def refuse_darwin_packages(policy, store=None):
     built, with pot-msb's gap (review round 2, L2): a darwin build that reaches launch.closure (a producer's kit.json
     naming it, a bundle's closure) would be in the run's store, so the backend's own check would pass and the program
     fail in the VM. Only each item's bin/ entries are read (their first 8 bytes; a link followed only when it resolves
-    under STORE; nothing executed): a darwin library elsewhere is not seen and fails in the guest. STORE: a test's."""
+    under STORE; nothing executed): a darwin library elsewhere is not seen and fails in the guest. A package not on
+    the host, or a bin/ that can't be listed, refuses too (never skipped). STORE: a test's."""
     system = policy.get("system")
     if not system:
         return
@@ -1880,11 +1881,20 @@ def refuse_darwin_packages(policy, store=None):
     for it in policy["items"]:
         if it["kind"] != "package" or not it["effective"]:
             continue
+        if not os.path.lexists(it["value"]):
+            # never skipped: a darwin build could pass unseen (review round 3)
+            gaps.append(f"a package not in this host's store ({it['value']}, from {item_sources(it)})")
+            continue
         b = os.path.realpath(os.path.join(it["value"], "bin"))
         if not b.startswith(inside) or not os.path.isdir(b):
             continue
+        try:
+            names = sorted(os.listdir(b))
+        except OSError:
+            gaps.append(f"a package whose bin/ could not be read ({it['value']}, from {item_sources(it)})")
+            continue
         hit = False
-        for name in sorted(os.listdir(b)):
+        for name in names:
             f = os.path.realpath(os.path.join(b, name))
             if not f.startswith(inside) or not os.path.isfile(f):
                 continue

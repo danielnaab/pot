@@ -682,6 +682,27 @@ class DarwinPackages(Tmp):
                          f"repo:x, --package): {tail}; a package built for macOS ({fat}, from the root's tools): {tail}")
         self.assertEqual(e.exception.status, 1)
 
+    def test_an_unreadable_bin_or_a_missing_package_refuses(self):
+        """Review round 3: a bin/ that can't be listed, or a package not in this host's store, is refused naming it,
+        never skipped (a darwin build could pass unseen) and never a traceback."""
+        store = os.path.join(self.tmp, "store")
+        shut = self.pkg(store, "shut", {"tool": b"#!/bin/sh\n"})
+        src = [{"kit": "repo:x"}]
+        os.chmod(os.path.join(shut, "bin"), 0)
+        try:
+            with self.assertRaises(C.Refusal) as e:
+                pot.refuse_darwin_packages(self.policy((shut, src, True)), store=store)
+        finally:
+            os.chmod(os.path.join(shut, "bin"), 0o755)
+        self.assertIn(f"a package whose bin/ could not be read ({shut}, from kit repo:x)", e.exception.message)
+        gone = os.path.join(store, "gone")
+        with self.assertRaises(C.Refusal) as e:
+            pot.refuse_darwin_packages(self.policy((gone, src, True)), store=store)
+        self.assertIn(f"a package not in this host's store ({gone}, from kit repo:x)", e.exception.message)
+        # a package with no bin/ at all is fine
+        os.makedirs(os.path.join(store, "data", "share"))
+        pot.refuse_darwin_packages(self.policy((os.path.join(store, "data"), src, True)), store=store)
+
     def test_links_followed_within_the_store_only(self):
         store = os.path.join(self.tmp, "store")
         out = os.path.join(self.tmp, "outside")
