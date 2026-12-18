@@ -376,14 +376,6 @@ let
       guestGit = "${pkgsLinux.gitMinimal}/bin/git";
       guestTar = "${pkgsLinux.gnutar}/bin/tar";
       guestPython = "${pkgsLinux.python3}/bin/python3";
-      # removed with WP3 (the backend on this branch still reads them): the root-wide guest store and the standard
-      # set's darwin-to-Linux map; a run's store is core's (guestStoreExpr)
-      guestPackages = lib.listToAttrs (lib.zipListsWith (h: l: { name = builtins.unsafeDiscardStringContext "${h}"; value = "${l}"; })
-        standard guestStandard);
-      guestStore = "${pkgs.runCommand "pot-msb-guest-store-${name}" { } ''
-        mkdir $out
-        while read -r p; do cp -a --reflink=auto "$p" "$out/"; done < ${guestClosure}
-      ''}";
       baseClosure = closureOf "pot-msb-base-closure" guestBase;
       guestClosure = closureOf "pot-msb-guest-closure" guestUtils;
       netClosure = closureOf "pot-msb-net-closure" guestNet;
