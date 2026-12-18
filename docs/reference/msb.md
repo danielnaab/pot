@@ -804,7 +804,7 @@ source for that system ([pot: Which backend](pot.md#which-backend)):
 | Source | In a run on macOS |
 |---|---|
 | The standard set | `guest."aarch64-linux".standard` |
-| The root's tools | `msb.guestTools = pkgs: [ … ]`, a function of the guest's package set, in place of `tools` (the Mac's); each realised when a run needs it; one with no aarch64-linux build, unfree or broken is a refusal naming it (`the root's guest tool NAME is not available for aarch64-linux (meta.platforms): take it out of msb.guestTools, or run on the host`) |
+| The root's tools | `msb.guestTools = pkgs: [ … ]`, a function of the guest's package set, in place of `tools` (the Mac's); each realised when a run needs it (its `.drv`, which the root's closure keeps, built for its output; when that `.drv` is gone or its build fails, the output by its path from a binary cache; else a refusal naming it); one with no aarch64-linux build, unfree or broken is a refusal naming it (`the root's guest tool NAME is not available for aarch64-linux (meta.platforms): take it out of msb.guestTools, or run on the host`) |
 | `--package NAME` | the root's nixpkgs' `legacyPackages.aarch64-linux.NAME` |
 | A repo kit, a submodule kit | each bundle's `packages.aarch64-linux.pot-kits` (kitsFor's, as on Linux) |
 | Root kits | unchanged: their packages and files are darwin builds, gaps (below) |

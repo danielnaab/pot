@@ -281,13 +281,43 @@ class GuestTools(Tmp):
                 pot.guest_tools(h, g, LINUX, "work")
         self.assertEqual(e.exception.message, f"pot (work): the root's guest tool libiconv is not available for {LINUX} "
                          "(meta.platforms): take it out of msb.guestTools, or run on the host")
+        # the derivation gone and its output in no binary cache: refused once substitution by path fails
         gone = sp("ripgrep.drv", "g")
-        g = {"tools": [{"name": "ripgrep", "drv": gone, "out": sp("ripgrep-linux", "h")}]}
-        with mock.patch.object(pot.subprocess, "run", side_effect=AssertionError("built")):
+        out = sp("ripgrep-linux", "h")
+        g = {"tools": [{"name": "ripgrep", "drv": gone, "out": out}]}
+        run, calls = fake_run([])
+        with mock.patch.object(pot.subprocess, "run", run):
             with self.assertRaises(C.Refusal) as e:
                 pot.guest_tools(h, g, LINUX, "work")
-        self.assertEqual(e.exception.message, f"pot (work): msb.guestTools ripgrep: its derivation ({gone}) is gone, "
-                         "collected since the root was built: rebuild the root")
+        self.assertEqual(calls, [["nix", "build", "--no-link", "--print-out-paths", out]])
+        self.assertEqual(e.exception.message, f"pot (work): msb.guestTools ripgrep: its derivation ({gone}) is gone and "
+                         f"its output ({out}) is in no binary cache: evaluate the root again, which writes it (nix build "
+                         "--no-eval-cache, or home-manager switch after a configuration change), or take the tool out of "
+                         "msb.guestTools")
+
+    def test_gone_derivation_substituted(self):
+        # review round 1, M1: the .drv collected, the output in a binary cache: substituted by its path, not refused
+        h = host_of(mac_root(self.tmp))
+        out = sp("ripgrep-linux", "h")
+        g = {"tools": [{"name": "ripgrep", "drv": sp("ripgrep.drv", "g"), "out": out}]}
+        run, calls = fake_run([(lambda a: a[-1] == out, (0, out + "\n"))])
+        with mock.patch.object(pot.subprocess, "run", run):
+            self.assertEqual(pot.guest_tools(h, g, LINUX, "work"), [out])
+        self.assertEqual(calls, [["nix", "build", "--no-link", "--print-out-paths", out]])
+        # another path from substitution is no match: refused
+        run, _ = fake_run([(lambda a: a[-1] == out, (0, sp("other") + "\n"))])
+        with mock.patch.object(pot.subprocess, "run", run):
+            with self.assertRaises(C.Refusal):
+                pot.guest_tools(h, g, LINUX, "work")
+
+    def test_failed_build_then_substituted(self):
+        # the derivation's build fails (an input's .drv collected, say), its output substitutes by path: taken
+        h = host_of(mac_root(self.tmp))
+        g, t = self.guest()
+        run, calls = fake_run([(lambda a: a[-1] == t["out"], (0, t["out"] + "\n"))])
+        with mock.patch.object(pot.subprocess, "run", run):
+            self.assertEqual(pot.guest_tools(h, g, LINUX, "work"), [t["out"]])
+        self.assertEqual([c[-1] for c in calls], [t["drv"] + "^out", t["out"]])
 
     def test_failed_build(self):
         h = host_of(mac_root(self.tmp))
@@ -504,3 +534,44 @@ class Callers(Tmp):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SourceRecord(Tmp):
+    """Review round 1, L1: the repo kit's as-built record is keyed by its tree and, for a guest system, that system,
+    so Seatbelt and msb runs of one repository keep a record each (a Linux root's key, the tree alone, unchanged)."""
+    def test_keyed_by_system(self):
+        r = mac_root(self.tmp)
+        h = host_of(r)
+
+        def ws(manifest):
+            return [{"id": "repo:x", "source": "tree1", "repoKit": {"manifest": manifest}}]
+        report = {"kits": [{"kit": "repo:x", "status": "match", "entry": {"source": {"tree": "tree1"}}}]}
+        pot.record_sources(h, ws({"a": 1}), report)
+        pot.record_sources(h, ws({"b": 2}), report, system=LINUX)
+        pot.record_sources(h, ws({"a": 1}), report, system=DARWIN)     # the root's own system: the tree alone
+        got = pot.read_sources(h, "repo:x")
+        self.assertEqual(got, {"tree1": pot.manifest_sha({"a": 1}), f"tree1 {LINUX}": pot.manifest_sha({"b": 2})})
+
+    def test_narrowed_reads_its_systems_record(self):
+        r = mac_root(self.tmp)
+        h = host_of(r)
+        h.machine = "m"
+        pot.record_source(h, "repo:x", "old", pot.manifest_sha({"a": 1}))
+        pot.record_source(h, "repo:x", f"old {LINUX}", pot.manifest_sha({"b": 2}))
+        seen = []
+
+        def why(system, manifest):
+            w = {"id": "repo:x", "top": self.tmp, "source": "new", "repoKit": {"manifest": manifest}}
+            with mock.patch.object(pot, "scion_accepts"), \
+                    mock.patch.object(C, "grant_entry", return_value=({"source": {"tree": "old"}}, None)), \
+                    mock.patch.object(pot, "object_env", return_value={}), \
+                    mock.patch.object(pot, "releases_of", return_value=None), \
+                    mock.patch.object(pot, "edge_pairs", return_value=None), \
+                    mock.patch.object(pot.subprocess, "run",
+                                      lambda a, **kw: subprocess.CompletedProcess(a, 0, "", "")):
+                pot.narrowed(h, w, {}, system=system)
+            seen.append(w["sourceAccepts"])
+        why(None, {"a": 1})
+        why(LINUX, {"b": 2})
+        why(LINUX, {"a": 1})        # the host's bundle as the guest's: a changed kit, asked again
+        self.assertEqual(seen, [[{"tree": "old"}], [{"tree": "old"}], []])

@@ -489,10 +489,17 @@ def record_source(host, ident, tree, sha):
     os.replace(tmp, f)
 
 
-def narrowed(host, w, grants):
+def source_key(host, tree, system):
+    """The as-built record's key: the grant's tree, and for a run whose system is not the root's (the msb backend's
+    guest on macOS) that system too, so the host's bundle and the guest's are recorded apart (review round 1, L1)."""
+    return f"{tree} {system}" if system and system != host.root.get("system") else tree
+
+
+def narrowed(host, w, grants, system=None):
     """Ruling 1, the narrowed comparison: a repo kit's stored source {tree: OLD} (grants/1, as v2.16 wrote it)
     still holds for the current tree when OLD's and the current flake.nix and flake.lock are the same, and the
-    kit as built equals what this machine recorded under OLD. Sets w["sourceAccepts"] and w["sourceWhy"]."""
+    kit as built equals what this machine recorded under OLD (for SYSTEM, the run's: source_key). Sets
+    w["sourceAccepts"] and w["sourceWhy"]."""
     w["sourceAccepts"], w["sourceWhy"], w["releaseMoves"], w["releaseGenerated"] = [], None, [], []
     scion_accepts(host, w, grants)
     if not w.get("source") or w.get("repoKit") is None:
@@ -509,7 +516,7 @@ def narrowed(host, w, grants):
     d = subprocess.run(g + ["diff-tree", "-r", "--name-only", old, w["source"], "--"] + list(DEFINING),
                        capture_output=True, text=True, env=env)
     defining = d.returncode != 0 or bool(d.stdout.strip())
-    rec = read_sources(host, w["id"]).get(old)
+    rec = read_sources(host, w["id"]).get(source_key(host, old, system))
     kit_changed = rec is not None and rec != manifest_sha(w["repoKit"]["manifest"])
     w["sourceWhy"] = {"defining": defining, "kitChanged": kit_changed, "recorded": rec is not None}
     if not defining and rec is not None and not kit_changed:
@@ -1050,14 +1057,15 @@ def scion_accepts(host, w, grants):
                               "signer": got["signer"]}]
 
 
-def record_sources(host, ws, report):
-    """After composing: for each repo kit whose grant matched its tree exactly, record the kit as built."""
+def record_sources(host, ws, report, system=None):
+    """After composing: for each repo kit whose grant matched its tree exactly, record the kit as built (for SYSTEM,
+    the run's: source_key)."""
     for w in ws:
         st = next((k for k in report.get("kits") or [] if k["kit"] == w["id"]), None)
         e = (st or {}).get("entry") or {}
         if st and st["status"] == "match" and w.get("source") and w.get("repoKit") is not None \
                 and isinstance(e.get("source"), dict) and e["source"].get("tree") == w["source"]:
-            record_source(host, w["id"], w["source"], manifest_sha(w["repoKit"]["manifest"]))
+            record_source(host, w["id"], source_key(host, w["source"], system), manifest_sha(w["repoKit"]["manifest"]))
 
 
 # ---------------------------------------------------------------- an exported root (phase 2, step 7: release.md)
@@ -1780,8 +1788,11 @@ def guest_tools(host, guest, system, ctxname):
     """The root's guest tools (guest.<system>.tools, from msb.guestTools), realised for this run: each entry's
     output (`out`, its default output: `output` when that is not "out"), built from its derivation
     (`nix build DRV^OUTPUT`) when it is not in the store, and refused unless Nix builds the path the root names. The root's build never
-    builds them (their strings carry no context), so a build for the guest is here. A gap (a package not available
-    for the guest's system) or a failed build refuses the run, naming the tool."""
+    builds them (their drv strings carry only the .drv's own context, which roots the .drv files and builds nothing), so a
+    build for the guest is here. When the .drv is gone (a root built before it was rooted, then collected) or its build
+    fails, the output is asked for by its path (`nix build OUT`, which substitutes it from a binary cache) and taken
+    when Nix gives exactly that path. A gap (a package not available for the guest's system) or a failed build
+    refuses the run, naming the tool."""
     nix = host.root.get("nix") or "nix"
     outs = []
     for t in guest.get("tools") or []:
@@ -1795,12 +1806,26 @@ def guest_tools(host, guest, system, ctxname):
             continue
         drv = t.get("drv") or ""
         output = t.get("output") or "out"
+
+        def by_path():
+            # the output by its path: substituted from a binary cache, no .drv needed; exactly OUT, or nothing
+            if not (isinstance(out, str) and out.startswith("/")):
+                return False
+            s = subprocess.run([nix, "build", "--no-link", "--print-out-paths", out], stdout=subprocess.PIPE, text=True)
+            return s.returncode == 0 and s.stdout.split() == [out]
         if not os.path.exists(drv):
-            raise C.Refusal(f"pot ({ctxname}): msb.guestTools {name}: its derivation ({drv}) is gone, collected since the "
-                            "root was built: rebuild the root")
+            if by_path():
+                outs.append(out)
+                continue
+            raise C.Refusal(f"pot ({ctxname}): msb.guestTools {name}: its derivation ({drv}) is gone and its output "
+                            f"({out}) is in no binary cache: evaluate the root again, which writes it (nix build "
+                            "--no-eval-cache, or home-manager switch after a configuration change), or take the tool out "
+                            "of msb.guestTools")
         r = subprocess.run([nix, "build", "--no-link", "--print-out-paths", f"{drv}^{output}"], stdout=subprocess.PIPE,
                            text=True)
         got = r.stdout.split() if r.returncode == 0 else []
+        if not got and by_path():
+            got = [out]
         if not got:
             no_builder(nix, system, ctxname, f"the root's guest tool {name}")
             raise C.Refusal(f"pot ({ctxname}): the root's guest tool {name} did not build (nix build {drv}^{output}, "
@@ -1977,7 +2002,7 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
         json.dump(cache, f)
     grants, text = load_grants(host)
     for w in ws:
-        narrowed(host, w, grants)
+        narrowed(host, w, grants, system)
     pkgs = []
     for p in flags.get("package") or []:
         pkgs.append(build_package(host, p, system))
@@ -2034,7 +2059,7 @@ def gather(host, root, context, flags, cmd, rundir=None, run_id="0000", clones=N
     # §10 (v2.18.0): the commands this run may start, each composed here with its kit's own grant
     policy["children"], report["childPolicies"] = C.children_table(inp, policy, report)
     root_writes(host, root, ctx, policy, cmd, flags)
-    record_sources(host, ws, report)
+    record_sources(host, ws, report, system)
     report["scope"] = scope or {}
     report["wsFacts"] = facts
     if scope and scope.get("note"):
@@ -6196,10 +6221,11 @@ def all_kit_status(host, root, context, flags):
     ctx = C.resolve_context(root, context)
     paths = [p for p in [cwd] + [os.path.realpath(C.expand(r, host.home)) for r in flags.get("repo") or []] if repo_of(host, p)]
     # the bundles a run of this context gets: built for its backend's system (their requests, and digests, can differ)
-    ws = workspace_facts(host, paths, ctx, cache, system=run_system(host, ctx, flags)) if paths else []
+    system = run_system(host, ctx, flags)
+    ws = workspace_facts(host, paths, ctx, cache, system=system) if paths else []
     grants, _ = load_grants(host, lenient=True, quiet=True)
     for w in ws:
-        narrowed(host, w, grants)
+        narrowed(host, w, grants, system)
     out = []
     kits = [(f"root:{n}", "root", m, None, True, n) for n, m in sorted((root.get("kits") or {}).items())]
     for w in ws:

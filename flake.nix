@@ -211,13 +211,13 @@
           # on macOS: the guest's programs are aarch64-linux builds from the cache, and the config names each path by
           # its side (host darwin, guest Linux), with no Linux-only key. The manifest's msb entry names the guest's
           # system and the guest store's expression; its guest table the standard set's Linux builds, the guest's
-          # closure list, and msb.guestTools' entries: realised at run time (no context: the root never builds them),
+          # closure list, and msb.guestTools' entries: realised at run time (the root keeps their .drv files and never builds them),
           # an unavailable package a gap, never an evaluation error
           pkgsLinux = pkgs.pkgsLinux;
           unfree = p: p.overrideAttrs (o: { pname = "${o.pname}-unfree"; meta = o.meta // { license = lib.licenses.unfree; }; });
           root = mkRoot { inherit pkgs; name = "check-msb";
             msb.guestTools = p: [ p.cowsay p.curl (p.hello.overrideAttrs (o: { pname = "hello-mac"; meta = o.meta // { platforms = lib.platforms.darwin; }; }))
-              (unfree p.hello) (throw "no such tool") ];
+              (unfree p.hello) (throw "no such tool") (p.hello.overrideAttrs (o: { pname = "hello-uncached"; })) ];
             contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
           m = root.passthru.root;
           g = m.guest."aarch64-linux";
@@ -232,7 +232,7 @@
             "gawk" "diffutils" "less" "gitMinimal" "which" "file" "tree" "ripgrep" "fd" "jq" "curl" "gnutar" "gzip" "unzip"
             "xz" "gnupatch" "python3" "just" "gh" ];
           assert lib.hasSuffix "-pot-guest-root-closure" g.closure;
-          assert map (t: t.name) g.tools == [ "cowsay" "curl" "hello-mac" "hello-unfree" "msb.guestTools item 5" ];
+          assert map (t: t.name) g.tools == [ "cowsay" "curl" "hello-mac" "hello-unfree" "msb.guestTools item 5" "hello-uncached" ];
           assert tool "cowsay" == { name = "cowsay"; drv = builtins.unsafeDiscardStringContext pkgsLinux.cowsay.drvPath;
             out = builtins.unsafeDiscardStringContext "${pkgsLinux.cowsay}"; };
           # a multi-output package: its default output (as tools'), named when it is not out
@@ -241,8 +241,11 @@
           assert (tool "hello-mac").gap == "not available for aarch64-linux (meta.platforms)";
           assert (tool "hello-unfree").gap == "not available for aarch64-linux (meta.license: unfree)";
           assert (tool "msb.guestTools item 5").gap == "does not evaluate for aarch64-linux";
-          # the host's root never builds a guest tool
-          assert !(builtins.hasContext (builtins.toJSON g.tools));
+          # the host's root never builds a guest tool (hello-uncached is in no binary cache: built for it, this check
+          # would need a Linux builder): out carries no context, drv only its .drv file's own, so the root's closure keeps
+          # the .drv files from a GC (review round 1, M1)
+          assert lib.all (t: !(builtins.hasContext (t.out or ""))
+            && (!(t ? drv) || builtins.getContext t.drv == { ${builtins.unsafeDiscardStringContext t.drv} = { path = true; }; })) g.tools;
           pkgs.runCommand "pot-root-msb" { nativeBuildInputs = [ pkgs.jq pkgs.file ]; } ''
             test -x ${root}/bin/pot
             r=${root.passthru.rootJson}
@@ -258,6 +261,8 @@
             # store's expression is in the store
             closure=$(jq -r '.guest."aarch64-linux".closure' "$r")
             test -s "$closure" && test -s "$(jq -r .backends.msb.guestStoreExpr "$r")"
+            # each guest tool's .drv is an input of the root's manifest (its closure keeps it), no output of one
+            for d in $(jq -r '.guest."aarch64-linux".tools[] | .drv // empty' "$r"); do test -f "$d"; done
             test "$(jq '.guest."aarch64-linux".standard | length' "$r")" = 24
             jq -r '.guest."aarch64-linux".standard[]' "$r" | while read -r p; do grep -qx "$p" "$closure"; done
             cat $(jq -r '.baseClosure, .guestClosure, .netClosure, .shimClosure' "$cfg") | sort -u > want

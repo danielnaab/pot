@@ -317,8 +317,9 @@ let
     } (map builtins.storePath (builtins.filter (l: builtins.isString l && l != "") (builtins.split "\n" (builtins.readFile list))))
   '';
   # msb.guestTools, called with the guest's package set: each entry is realised by core when a run needs it, so the
-  # root never builds one (drv and out carry no context); one with no aarch64-linux build, or that does not evaluate
-  # for it, is a gap entry and never fails the root
+  # root never builds one: out carries no context, and drv only its .drv file's own (unsafeDiscardOutputDependency),
+  # which makes the .drv files part of the root's closure, kept from a GC, and builds nothing (review round 1, M1);
+  # one with no aarch64-linux build, or that does not evaluate for it, is a gap entry and never fails the root
   guestToolsGiven = if darwin && builtins.isFunction (msb.guestTools or null) then msb.guestTools pkgsLinux else [ ];
   badGuestTools = lib.concatLists (lib.imap1 (i: p: let r = builtins.tryEval (lib.isDerivation p); in
     lib.optional (r.success && !r.value) "item ${toString i} (${builtins.typeOf p})") guestToolsGiven);
@@ -332,7 +333,7 @@ let
     name = (builtins.tryEval (lib.getName p)).value or null;
     available = builtins.tryEval (p.meta.available or true);
     why = builtins.tryEval (unavailable p);
-    drv = builtins.tryEval (builtins.unsafeDiscardStringContext p.drvPath);
+    drv = builtins.tryEval (builtins.unsafeDiscardOutputDependency p.drvPath);
     out = builtins.tryEval (builtins.unsafeDiscardStringContext "${p}");
     label = if name == null || name == false then "msb.guestTools item ${toString i}" else name;
     # an unavailable package's drvPath throws: its reason comes first
