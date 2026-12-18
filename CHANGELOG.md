@@ -9,16 +9,31 @@ v2.14.0's `sandbox` on).
 
 ### Added
 
+- **Composition for the msb backend on macOS: a run's packages are built for the guest.** A run under the msb
+  backend on Apple-silicon macOS resolves every package for the VM's system, aarch64-linux, named by the root
+  (`backends.msb.system`): the standard set's Linux builds, `--package NAME` from `legacyPackages.aarch64-linux`,
+  each repository's `packages.aarch64-linux.pot-kits`, and the root's **`msb.guestTools = pkgs: [ … ]`** (new: a
+  function of the guest's package set, in place of `tools` in a VM run; a tool with no aarch64-linux build, unfree or
+  broken is a named gap, never an evaluation error of the root). The policy names the system (policy-1's optional
+  `system`); launch.json's closure is Linux builds alone, and core builds the run's own guest store from it
+  (launch-1's optional `guestStore`: one folder holding exactly that closure, cloned on APFS; about 9 to 12 s for a
+  package set not seen before, about 1 s after), which pot-msb checks exactly and shares as the VM's `/nix/store`.
+  Anything the binary cache lacks, every kits bundle among it, needs a Linux builder: without one the run is refused
+  naming [the new guide](docs/guides/linux-builder.md), and `pot doctor` shows a `builder` row; pot never configures
+  one. Known gaps: root kits' darwin packages and files, kit commands in the VM (no launcher there: exit 126), nix,
+  and darwin's case-hack file names in the guest store. [Composition on
+  macOS](docs/reference/msb.md#composition-on-macos).
 - **The msb backend runs on Apple-silicon macOS** (dispatch clones, offline or with the network, `status.relay` and
   `git.fetch` over vsock). pot-msb reads the darwin root's config (and refuses the other OS's keys, each way); probe
-  checks msb's signature and hypervisor entitlement, Hypervisor.framework and msb under Seatbelt, and lists no
-  `closure-store` there; every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP;
+  checks msb's signature and hypervisor entitlement, Hypervisor.framework and msb under Seatbelt, and lists
+  `closure-store` there too (each run's own guest store); every msb runs under a deny-by-default Seatbelt profile pot-msb writes at `prepare` (no IP;
   no other process's arguments or environment, though its name, uid and parent can be read; no reads of the caller's
   files beyond the run's own and the names in each folder above it: a guest that escapes into msb's VMM can list `~`
   and the other runs' folders); msb's sockets reach the run folder through short links in `STATEDIR/m`; the helpers
   and the run's msb clients run under the helpers' supervisor, and the VM's machine is found by its command line.
-  Refused there: packages with no Linux build (only the standard set's Linux builds run), the nix binding,
-  `closure-store`, fixed files outside the guest store; the run's pot is not placed in the VM. pot doctor's msb row
+  Refused there: a package, fixed file or guest program outside the run's Linux store (a root kit's darwin tools
+  and files), a policy not for aarch64-linux, a guest store that does not hold exactly the run's closure, the nix
+  binding; the run's pot is not placed in the VM, so a kit's command exits 126 there. pot doctor's msb row
   there says `Hypervisor.framework and msb work`. At `after`, the host look (`msblook.py`) hands git its own copy of
   each bundle: on macOS `/dev/fd/N` shares pot's file offset, and git opens a bundle more than once. Linux is
   unchanged. [macOS](docs/reference/msb.md#macos).
@@ -27,11 +42,11 @@ v2.14.0's `sandbox` on).
   aarch64-darwin only`). `nix/msb.nix` pins msb 0.8.5's darwin tarball by the release's sha256, installed as shipped
   so its ad-hoc signature holds; the build checks the files against the tarball's, the hypervisor entitlement and
   the signing identifier (`passthru.signingId`). The guest is aarch64-linux: its programs are the root's nixpkgs'
-  Linux builds from the binary cache (no Linux builder), and the Mac builds the image, the closure lists and the
-  guest store, one folder of exactly those closures (cloned on APFS). The config names host paths (darwin) and guest
-  paths (Linux) apart, maps the standard set's darwin paths to their Linux builds (`guestPackages`), and has no
-  bubblewrap, KVM or setpriv. Seatbelt stays the default backend, and msb is never one. Nothing changes on Linux
-  (every Linux check's derivation is the same). [msb's inputs](docs/reference/msb.md#inputs).
+  Linux builds from the binary cache (no Linux builder), and the Mac builds the image and the closure lists. The
+  config names host paths (darwin) and guest paths (Linux) apart, and has no bubblewrap, KVM or setpriv; the root's
+  manifest names the guest's system, its packages (`guest."aarch64-linux"`) and the expression a run's guest store
+  is built from (composition, above). Seatbelt stays the default backend, and msb is never one. Nothing changes on
+  Linux (every Linux check's derivation is the same). [msb's inputs](docs/reference/msb.md#inputs).
 - **The msb backend's helpers' supervisor and machine finder for macOS** (`run`, `after` and `cleanup` use them
   there). `pot-msb supervise` leads the host helpers' session, records it and each helper's pid and start time in
   `msb/helpers-session` and ends everything in it, also from its record once the supervisor was killed, but only

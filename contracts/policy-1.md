@@ -201,6 +201,7 @@ name as `test-host` and the tests' work folder as `/tmp/pot-test`. Readers test 
 | `inspect.json` | `inspect`: the `view` item, read access, `closure-store` dropped |
 | `git-fetch.json` | a `git.fetch` binding (`key.agent`) |
 | `nix.json` | a `nix` binding: `closure-store` dropped |
+| `darwin-msb.json` | the msb backend on macOS: `system` `aarch64-linux` (the guest's), `backend.name` `msb` and its macOS proved set, `closure-store` among it. Derived from `dispatch-clone.json` by hand (its packages' paths stand for the Linux builds), since `tests/run.sh msb` runs on a Mac, where it validates every policy its runs write. |
 | `seatbelt.json` | Seatbelt: `backend.name` `seatbelt` and its proved set, a clone without `same-path-clone` (it runs at its own path). Composed by `compose()` from the unit tests' inputs, since the test host is not a Mac; `tests/run.sh pot` on macOS validates what Seatbelt runs write. |
 
 `invalid/` holds documents a reader must reject: each breaks one rule above.

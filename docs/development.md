@@ -34,7 +34,7 @@ cargo-deny.
 nix flake check                  # bash -n and shellcheck, the unit tests, the golden grant test, roots and kits build
 nix flake check ./dev            # the docs check
 tests/run.sh                     # contracts kits pot pi dispatch sibling msb, against throwaway repositories and roots
-POT_TEST_MSB=1 tests/run.sh msb  # the msb backend's microVMs (x86_64 Linux, a /dev/kvm you can open; else skipped)
+POT_TEST_MSB=1 tests/run.sh msb  # the msb backend's microVMs (x86_64 Linux with a /dev/kvm you can open, or an Apple-silicon Mac; else skipped)
 POT_TEST_MSB=$(nix build --print-out-paths .#msb)/bin/msb cargo test -p pot-msb  # its tests/vm.rs (boots VMs)
 tests/run.sh kits pot            # some sections only
 tests/run.sh rollback            # graft v2.21.0's pot on this pot's state (a release check; fetches graft)
@@ -55,7 +55,7 @@ canonical grant items and digests of the default root's `claude-code@personal` a
 equal `tests/golden.json` byte for byte; never regenerate it to make the check pass), and checks that roots, the
 kits and the home-manager module build, and that the release tarball holds what it should (`pot-release`, `pot-root`, `pot-root-claude`, `pot-gateway`, `pot-pi`, `pot-root-pi`,
 `pot-removed`, `pot-markers`, `pot-hm`; the msb backend's root on x86_64 Linux and its refusals when a root
-evaluates, `pot-root-msb`, `pot-msb-refused`; on aarch64-darwin, `pot-root-msb`'s guest table and `pot-guest-store`, a run's guest store built from cached Linux paths with no Linux builder), and the Rex module's tests under Lua 5.1 (`rex-lua`, `nix/rex-lua.nix`; by
+evaluates, `pot-root-msb`, `pot-msb-refused`; on aarch64-darwin, `pot-root-msb`'s guest table and `pot-guest-store`, a run's guest store built from cached Linux paths with no Linux builder; `pot-kits-just`, kitsFor's `kitsJust` equal across systems), and the Rex module's tests under Lua 5.1 (`rex-lua`, `nix/rex-lua.nix`; by
 hand, `cd rex && lua test_pot.lua` with dkjson).
 
 On macOS the Rust backends build and their tests pass, but both backends are Linux's: the tests that need Linux
@@ -67,6 +67,14 @@ The unit tests (`pot-unit`, `pot-unit-python311`) pass on macOS too: those that 
 Linux and ask `ps` elsewhere, and the broker's `PR_SET_PDEATHSIG` test is skipped off Linux (there a SIGKILLed
 broker leaves its workers running). Under `pot-unit-python311` on macOS, whose Python 3.11 has no `os.waitid`, the
 tests that start the broker or run `msblook.py` are skipped, saying so, and the refusal both give is tested instead.
+
+On an Apple-silicon Mac, `POT_TEST_MSB=1 tests/run.sh msb` also tests composition: `--package hello`, a root's
+`msb.guestTools` and a repo kit's tool run in the guest from the run's own store (no Mach-O file in it), a root kit's
+darwin tool and a kit command (exit 126) are gaps. Its repo kit is a builder-free fixture: kitsFor's own bundle for
+`packages.aarch64-linux.pot-kits`, called with the darwin package set whose `bash`, `coreutils` and `gnugrep` are
+the Linux ones and with Linux tools, so the bundle is a darwin build of cached Linux paths. A real kitsFor bundle for
+aarch64-linux needs a [Linux builder](guides/linux-builder.md): without one the section checks the refusal and says
+it skipped the run.
 
 **A test-only fault point.** `POT_TEST_FAULT=after` (an error in the host's look at a clone) and
 `POT_TEST_FAULT=after-exit` (a backend that prints no `after` event) let `tests/run.sh dispatch` check that such a
