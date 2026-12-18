@@ -596,3 +596,43 @@ class SourceRecord(Tmp):
         why(LINUX, {"b": 2})
         why(LINUX, {"a": 1})        # the host's bundle as the guest's: a changed kit, asked again
         self.assertEqual(seen, [[{"tree": "old"}], [{"tree": "old"}], []])
+
+
+class PythonBackendsSystem(Tmp):
+    """Review round 1, L3: bubblewrap and Seatbelt (core/bwrap.py, core/seatbelt.py) run the host's packages only: a
+    policy naming another system, or a launch naming a guest store, is refused at load, as the container backend
+    refuses it (policy-1: a backend that runs another system than the one named refuses the run)."""
+    def write(self, system=None, guest_store=None):
+        p = {"context": "work", "items": [], "mounts": {"run": "/run/pot"}}
+        if system:
+            p["system"] = system
+        lj = {"argv": ["a"]}
+        if guest_store:
+            lj["guestStore"] = guest_store
+        with open(os.path.join(self.tmp, "policy.json"), "w") as f:
+            json.dump(p, f)
+        with open(os.path.join(self.tmp, "launch.json"), "w") as f:
+            json.dump(lj, f)
+
+    def test_refused(self):
+        import bwrap as B
+        import seatbelt as SB
+        host = B.host_system()
+        self.assertRegex(host, r"^(aarch64|x86_64)-(linux|darwin)$")
+        other = "riscv64-linux"
+        for load, name in ((B.load, "bubblewrap"), (SB.load, "Seatbelt")):
+            self.write()
+            load(self.tmp)
+            self.write(system=host)
+            load(self.tmp)
+            self.write(system=other)
+            with self.assertRaises(B.Stop) as e:
+                load(self.tmp)
+            self.assertEqual(str(e.exception), f"the {name} backend runs packages built for this host ({host}), not {other}")
+            self.write(guest_store=sp("pot-guest-store"))
+            with self.assertRaises(B.Stop) as e:
+                load(self.tmp)
+            self.assertEqual(str(e.exception), f"launch.json names a guestStore, which the {name} backend does not use")
+        # the refusal's own message reads the policy without the check (its context)
+        self.write(system=other)
+        self.assertEqual(B.load(self.tmp, check=False)[0]["context"], "work")
