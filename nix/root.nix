@@ -318,7 +318,9 @@ let
   '';
   # msb.guestTools, called with the guest's package set: each entry is realised by core when a run needs it, so the
   # root never builds one: out carries no context, and drv only its .drv file's own (unsafeDiscardOutputDependency),
-  # which makes the .drv files part of the root's closure, kept from a GC, and builds nothing (review round 1, M1);
+  # which makes the .drv files part of the root package's runtime closure (root.json's, not closure, the root closure
+  # Seatbelt reads), kept from a GC, and builds nothing (review round 1, M1); it adds the guest tools' build graph
+  # (.drv files and small sources, about 1.5 MB for hello) to the generation;
   # one with no aarch64-linux build, or that does not evaluate for it, is a gap entry and never fails the root
   guestToolsGiven = if darwin && builtins.isFunction (msb.guestTools or null) then msb.guestTools pkgsLinux else [ ];
   badGuestTools = lib.concatLists (lib.imap1 (i: p: let r = builtins.tryEval (lib.isDerivation p); in
