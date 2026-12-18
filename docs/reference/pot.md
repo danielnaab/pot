@@ -1496,7 +1496,7 @@ and the exit line names each one's permanent form. `--flag=value` works too.
 
 | Flag | Mirrors | Meaning |
 |---|---|---|
-| `--package PKG` | `packages` | Adds a package from the root's nixpkgs, by attribute name, and says so: `pot: package ripgrep, from the root's nixpkgs, for this run`. A flake reference is refused: it would evaluate on the host. |
+| `--package PKG` | `packages` | Adds a package from the root's nixpkgs, by attribute name, and says so: `pot: package ripgrep, from the root's nixpkgs, for this run`. A flake reference is refused: it would evaluate on the host. For a run whose backend runs another system (the msb backend on macOS: `aarch64-linux`), it is that system's build, `legacyPackages.<system>.PKG` (the root's overlays do not apply, as for the host's). |
 | `--read PATH` | `requests.read` | Reads a host path. |
 | `--write PATH` | `requests.write` | Writes a host path. |
 | `--net HOST[:PORT]` | `requests.network` | Reaches a host, on port 443 by default. |
@@ -2113,7 +2113,13 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
   fix `trustDaemon = true on the binding, if you trust the daemon with the runs' builds (pot.md: the nix capability)`.
 - `instances`: each agent kit's instances, and which one this shell's variables select; `none (no kit of this root
   has instances)`.
-- `workspace` appears only inside a repository (it builds the repo kit, cached): its name and identity, its repo
+- `builder` (macOS, a root whose msb backend runs its guest's system): whether this Nix can build for that system,
+  information only, never marked: `aarch64-linux: builds here (…)`, `none (…); what no cache has can't be built
+  (docs/guides/linux-builder.md)` or `unknown (…)`. It reads Nix's `system`, `extra-platforms`, `builders` (an
+  `@file` too) and `external-builders`, each alone, never the whole configuration; a run's failed build for the guest
+  reads the same to say `… needs builds for aarch64-linux, and this Nix has no Linux builder`. Not in `--json`.
+- `workspace` appears only inside a repository (it builds the repo kit, cached, for the system the default context's
+  backend runs): its name and identity, its repo
   kit's folder or `no repo kit`, and its submodule kits with their releases, or `no submodule kits`.
 - `state`: runs by state (`1 run`, `N runs`), and the clones' size against `clones.maxSize`; over the cap, `! … over clones.maxSize; the
   oldest still in review: pot review ID --discard`.
@@ -2601,7 +2607,8 @@ The message says why. `pot` never runs the command with a weaker policy, a weake
 | `runs/<id>/output.log` | A `--detach` run's output. |
 | `trees/<id>/slot-N` | The siblings' slots of the tree whose top run is `<id>` (16 files, each held with `flock` by a sibling's broker while it runs); removed when that run ends. |
 | `state/<hash>/<name>` | A `state` request's directory, one per kit, workspace (or `none`) and context; or per kit for `shared`. |
-| `cache/kits/` | The built `pot-kits`, or that the flake has none, by the flake directory's tree hash. The hash covers each submodule's files by their inode, mode, size and change times, so a bundle built from other bytes in a submodule (which `git status` shows only as modified) is never reused for these; a file pot can't read makes the hash one no other start gets. Each entry also names the store copy of the flake directory the bundle was built from, which a move is judged on; an entry whose copy is gone (collected) is built again. `cache/kits/roots/` holds indirect garbage-collector roots for each repository's latest copy and bundle (`<key>-src`, `<key>-out`); safe to delete. |
+| `cache/kits/` | The built `pot-kits`, or that the flake has none, by the flake directory's tree hash. The hash covers each submodule's files by their inode, mode, size and change times, so a bundle built from other bytes in a submodule (which `git status` shows only as modified) is never reused for these; a file pot can't read makes the hash one no other start gets. Each entry also names the store copy of the flake directory the bundle was built from, which a move is judged on; an entry whose copy is gone (collected) is built again. `cache/kits/roots/` holds indirect garbage-collector roots for each repository's latest copy and bundle (`<key>-src`, `<key>-out`); safe to delete. A bundle built for a backend's guest system (the msb backend on macOS) is kept beside the host's: its entry's name and its roots' key carry the system. |
+| `cache/guest-stores/` | A guest-system run's store (the msb backend on macOS), by its closure's digest: a repeat of the same packages builds nothing, and links the run's `runs/<id>/msb-store` (its garbage-collector root, gone with the run folder). Safe to delete. |
 | `cache/releases/` | 0.6.0: the release tags fetched to check [release moves](#release-moves), one bare repository per URL. Safe to delete: the next check fetches again. |
 | `cache/edges/` | 0.8.0: the branches fetched to check [edge moves](#edge-moves), one bare repository per URL. Safe to delete: the next check fetches again. |
 | `cache/sources/` | For each repo kit, the hash of the kit as built for each granted tree: what lets a grant hold across a change outside the kit's defining files ([The grants file](#the-grants-file)). |

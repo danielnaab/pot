@@ -1731,6 +1731,9 @@ def compose(inp):
         "access": access,
         "backend": {"name": inp.get("backendName", "bubblewrap"), "requires": requires, "proved": proved,
                     **({"resources": inp["resources"]} if inp.get("resources") else {})},
+        # the run's packages' system, only where it is not the root's (the msb backend's guest on macOS): a run for
+        # the root's own system has the policy it always had, byte for byte
+        **({"system": inp["system"]} if inp.get("system") and inp["system"] != root.get("system") else {}),
         "workspace": workspace,
         "items": items,
         # launcher: the in-run pointer the host binds (v2.18.0); a wrapper that finds it named here, and not in the
