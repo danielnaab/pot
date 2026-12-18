@@ -216,7 +216,7 @@
           pkgsLinux = pkgs.pkgsLinux;
           unfree = p: p.overrideAttrs (o: { pname = "${o.pname}-unfree"; meta = o.meta // { license = lib.licenses.unfree; }; });
           root = mkRoot { inherit pkgs; name = "check-msb";
-            msb.guestTools = p: [ p.cowsay (p.hello.overrideAttrs (o: { pname = "hello-mac"; meta = o.meta // { platforms = lib.platforms.darwin; }; }))
+            msb.guestTools = p: [ p.cowsay p.curl (p.hello.overrideAttrs (o: { pname = "hello-mac"; meta = o.meta // { platforms = lib.platforms.darwin; }; }))
               (unfree p.hello) (throw "no such tool") ];
             contexts.vm = { extends = "dispatch"; backend = "msb"; network = "none"; }; };
           m = root.passthru.root;
@@ -232,12 +232,15 @@
             "gawk" "diffutils" "less" "gitMinimal" "which" "file" "tree" "ripgrep" "fd" "jq" "curl" "gnutar" "gzip" "unzip"
             "xz" "gnupatch" "python3" "just" "gh" ];
           assert lib.hasSuffix "-pot-guest-root-closure" g.closure;
-          assert map (t: t.name) g.tools == [ "cowsay" "hello-mac" "hello-unfree" "msb.guestTools item 4" ];
+          assert map (t: t.name) g.tools == [ "cowsay" "curl" "hello-mac" "hello-unfree" "msb.guestTools item 5" ];
           assert tool "cowsay" == { name = "cowsay"; drv = builtins.unsafeDiscardStringContext pkgsLinux.cowsay.drvPath;
             out = builtins.unsafeDiscardStringContext "${pkgsLinux.cowsay}"; };
+          # a multi-output package: its default output (as tools'), named when it is not out
+          assert (tool "curl").output == "bin" && lib.hasSuffix "-bin" (tool "curl").out
+            && (tool "curl").out == builtins.unsafeDiscardStringContext "${pkgsLinux.curl}";
           assert (tool "hello-mac").gap == "not available for aarch64-linux (meta.platforms)";
           assert (tool "hello-unfree").gap == "not available for aarch64-linux (meta.license: unfree)";
-          assert (tool "msb.guestTools item 4").gap == "does not evaluate for aarch64-linux";
+          assert (tool "msb.guestTools item 5").gap == "does not evaluate for aarch64-linux";
           # the host's root never builds a guest tool
           assert !(builtins.hasContext (builtins.toJSON g.tools));
           pkgs.runCommand "pot-root-msb" { nativeBuildInputs = [ pkgs.jq pkgs.file ]; } ''

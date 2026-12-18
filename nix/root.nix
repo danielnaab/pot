@@ -340,7 +340,9 @@ let
     else if !available.value then { name = label;
       gap = "not available for ${guestSystem}${lib.optionalString (why.success && why.value != null) " (${why.value})"}"; }
     else if !(drv.success && out.success) then { name = label; gap = "does not evaluate for ${guestSystem}"; }
-    else { name = label; drv = drv.value; out = out.value; };
+    # out is the default output's path (as tools'), output its name when it is not "out" (curl's is "bin")
+    else { name = label; drv = drv.value; out = out.value; }
+      // lib.optionalAttrs ((p.outputName or "out") != "out") { output = p.outputName; };
   guestToolEntries = lib.imap1 guestToolEntry guestToolsGiven;
   msbConfigDarwin = pkgs.runCommand "pot-msb.json" {
     nativeBuildInputs = [ python ];
@@ -490,7 +492,7 @@ let
     defaultBackend = if defaultBackend != null then defaultBackend else if darwin then "seatbelt" else "bubblewrap";
   } // lib.optionalAttrs (darwin && msb != null) {
     # the guest's sources for a run whose system is the guest's: the standard set's Linux builds (in order), every
-    # run's closure list, and msb.guestTools' entries ({ name; drv; out; }, or { name; gap; })
+    # run's closure list, and msb.guestTools' entries ({ name; drv; out; output?; }, or { name; gap; })
     guest.${guestSystem} = {
       standard = map toString guestStandard;
       closure = "${guestClosure}";
