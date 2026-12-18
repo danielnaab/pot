@@ -3699,13 +3699,15 @@ msb_reap() {
 }
 
 # no_macho STORE: no regular file anywhere under STORE is a Mach-O file (its first 4 bytes 32- or 64-bit magic, either
-# byte order, or universal: feedface, feedfacf, cefaedfe, cffaedfe, cafebabe), and it holds programs at least (a run's
-# guest store on macOS, its out-link RUNDIR/msb-store). One python pass reads 4 bytes of each file (some 20000);
-# cafebabe is also a Java class file's magic, which a guest store of Linux builds does not hold here
+# byte order: feedface, feedfacf, cefaedfe, cffaedfe; or universal, cafebabe or cafebabf then a count of
+# architectures below 20, as file(1) tells it from a Java class file's cafebabe and version, 45 or more), and it holds
+# programs at least (a run's guest store on macOS, its out-link RUNDIR/msb-store). One python pass reads 8 bytes of
+# each file (some 20000)
 no_macho() {
   py -c '
 import os, sys
-magic = {bytes.fromhex(m) for m in ("feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe")}
+thin = {bytes.fromhex(m) for m in ("feedface", "feedfacf", "cefaedfe", "cffaedfe")}
+fat = {bytes.fromhex(m) for m in ("cafebabe", "cafebabf")}
 n = bins = 0
 for d, dirs, files in os.walk(os.path.realpath(sys.argv[1])):
     for f in files:
@@ -3713,7 +3715,8 @@ for d, dirs, files in os.walk(os.path.realpath(sys.argv[1])):
         if os.path.islink(p) or not os.path.isfile(p):
             continue
         with open(p, "rb") as h:
-            if h.read(4) in magic:
+            b = h.read(8)
+            if b[:4] in thin or b[:4] in fat and len(b) == 8 and int.from_bytes(b[4:], "big") < 20:
                 sys.exit(f"a Mach-O file in the run'"'"'s store: {p}")
         n += 1
         bins += os.path.basename(d) == "bin"
