@@ -14,8 +14,9 @@ v2.14.0's `sandbox` on).
   (`backends.msb.system`): the standard set's Linux builds, `--package NAME` from `legacyPackages.aarch64-linux`,
   each repository's `packages.aarch64-linux.pot-kits`, and the root's **`msb.guestTools = pkgs: [ … ]`** (new: a
   function of the guest's package set, in place of `tools` in a VM run; a tool with no aarch64-linux build, unfree or
-  broken is a named gap, never an evaluation error of the root). The policy names the system (policy-1's optional
-  `system`); launch.json's closure is Linux builds alone, and core builds the run's own guest store from it
+  broken is a named gap, never an evaluation error of the root; the root's closure keeps each one's `.drv`, and a
+  tool whose `.drv` is gone is fetched by its output path). The policy names the system (policy-1's optional
+  `system`, which bubblewrap, Seatbelt and the container backend refuse); launch.json's closure is Linux builds alone, and core builds the run's own guest store from it
   (launch-1's optional `guestStore`: one folder holding exactly that closure, cloned on APFS; about 9 to 12 s for a
   package set not seen before, about 1 s after), which pot-msb checks exactly and shares as the VM's `/nix/store`.
   Anything the binary cache lacks, every kits bundle among it, needs a Linux builder: without one the run is refused
