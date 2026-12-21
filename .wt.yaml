@@ -1,0 +1,7 @@
+# `wt check` runs this (sh -c, in the worktree): the local equivalent of CI
+# (.github/workflows/ci.yml). tests/run.sh takes minutes: don't run two at once.
+check: |
+  set -e
+  nix flake check
+  nix flake check ./dev
+  env --default-signal=PIPE tests/run.sh
