@@ -71,8 +71,10 @@ class Relay:
     from here), and pot keeps waiting instead of dying, so the run's exit and after events are written. A signal that
     arrives before the command started is passed on when it starts; one after it was reaped is only recorded (bar the
     few bytecodes between the reap and returncode being set). A repeat is not passed on again: a command that ignores
-    the first keeps pot waiting, and only SIGKILL ends pot then (the run reads lost). When the command shares pot's
-    group (off a terminal) and the whole group was signalled, it gets the signal twice. Off a
+    the first keeps pot waiting, and only SIGKILL ends pot then (the run reads lost). The command can get a signal
+    twice: at a terminal, a closed pane hangs it up directly and pot passes the shell's hang-up on; off one, it shares
+    pot's group, which may be signalled whole. A command that handles the first and not the repeat may die of it
+    (exit 129, not its own 0). Off a
     terminal the command is in pot's group, so only its own pid is signalled (signalling the group would reach pot
     again). The previous handlers come back at the end; pot then exits with the command's status, as for ^C."""
 

@@ -19,7 +19,8 @@ import runs as R
 from test_v2210 import GIT, Env, git
 
 # the command: writes its pid, then sleeps; HUP and TERM at their defaults, or trapped (an agent ending on its own,
-# deaf to the repeats a closed pane sends: the terminal's, the shell's through pot)
+# deaf to the repeats a closed pane sends: the terminal's, then the shell's through pot's relay; one that is not may
+# die of the repeat and log 129, which made this test flaky)
 SLEEPER = ("import os, signal, sys, time\n"
            "def end(*_):\n"
            "    signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
