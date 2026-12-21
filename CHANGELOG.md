@@ -5,6 +5,19 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **A closed terminal pane no longer leaves a run `lost`.** pot had no handler for `SIGHUP` or `SIGTERM`, so a pot
+  host or sandboxed run whose pane closed (the shell hangs up its jobs) died before it logged `exit` and the after
+  look, and a command in its own process group outlived it when only pot was signalled. pot now passes each on to the
+  command once (its group at a terminal, its pid off one; a sandboxed run's through the backend, and bubblewrap's
+  backend on to bwrap), waits for it, logs its exit with the command's status and the after event, then exits with
+  that status. A message to a terminal that is gone (EIO, EPIPE) is dropped, so the log is still written. `kill -9`,
+  a reboot or an OOM kill still leave a run `lost`. Seatbelt's backend and pot-msb's are unchanged
+  ([pot host](docs/reference/pot.md), [runs/2](contracts/runs-2.md)).
+
 ## v0.14.0 - 2026-12-18
 
 ### Added

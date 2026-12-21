@@ -1054,12 +1054,18 @@ def run(cfg, rundir):
     # --default-signal), so ^C reaches the command alone, and the after event survives it. At a terminal, bwrap is
     # its own process group in the terminal's foreground (fg.py), named after the command (its argv[0]), so tmux
     # names the window after the command, not pot's python3 or bwrap
+    # HUP and TERM (a closed terminal pane; pot passing its own on) go to bwrap's group at a terminal, which holds the
+    # command, and to bwrap off one (it ends, and --die-with-parent ends the sandbox); the backend stays to stop the
+    # helpers and write the status. A sibling's TERM is stop_signals' (its broker signals the whole session)
     fg = F.in_foreground()
+    relay = None if launch.get("siblingOf") else F.Relay().__enter__()
     old = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         p = subprocess.Popen([window_name(launch)] + cmd[1:], executable=cfg["bwrap"], env={},
                              pass_fds=(closure, r, bpf), close_fds=True, process_group=F.popen_group(fg))
         os.close(r)
+        if relay:
+            relay.attach(p, fg)
         status = F.wait(p, fg)
     finally:
         signal.signal(signal.SIGINT, old)
@@ -1074,6 +1080,8 @@ def run(cfg, rundir):
         status = 128 - status
     with open(os.path.join(rundir, "status"), "w") as f:
         f.write(str(status))
+    if relay:
+        relay.__exit__(None, None, None)
     return status
 
 
