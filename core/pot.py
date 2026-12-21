@@ -98,7 +98,12 @@ def visible(s, lines=True):
 
 
 def err(msg):
-    print(visible(msg), file=sys.stderr)
+    try:
+        print(visible(msg), file=sys.stderr)
+    except OSError:
+        # the terminal is gone (EIO on a hung-up pty, EPIPE): the message has nowhere to go, and what follows it (a
+        # run's exit and after events) must still be written; later messages and the exit's flush go nowhere too
+        sys.stderr = open(os.devnull, "w")
 
 
 def quiet():
@@ -1657,6 +1662,7 @@ def backend_cmd(host, name):
 
 # pot phase 2: every backend pot has (policy.json/1's backend.name)
 BACKENDS = ("bubblewrap", "container", "msb", "seatbelt")
+RELAYING_BACKENDS = ("bubblewrap",)    # backends whose run passes HUP and TERM on to the command (fg.Relay)
 
 
 def select_backend(host, flags, ctx):
@@ -3050,6 +3056,7 @@ def run(host, root, context, flags, cmd):
     background = False
     cinfo = None
     bprog = used_fd = None
+    relay = None        # HUP and TERM while the backend runs and pot logs its end (fg.Relay)
     try:
         scope = scope_for(host, root, ctx, flags, detach)
         if clone:
@@ -3234,10 +3241,19 @@ def run(host, root, context, flags, cmd):
             runargv = (scope.get("argv") or []) + [bprog, "run", rundir]
             # pot ignores INT while the run goes, as its backend does: ^C at the terminal reaches the command alone, and
             # the exit and after events survive it (v2.20.0: v2.19.2 said so, and only the backend did)
+            # HUP and TERM (a closed terminal pane), under a backend that passes them on to the command (bubblewrap's):
+            # pot passes them to the backend and stays until the run's exit and after events are logged; the handlers
+            # are pot's again at the end. Another backend (Seatbelt, msb, the container) or a sibling's keeps pot's
+            # defaults: pot ends at once and its backend goes on supervising the run, which then reads lost
             import signal
+            if policy["backend"]["name"] in RELAYING_BACKENDS and not sib:
+                relay = F.Relay().__enter__()
             was = signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
-                status = subprocess.run(runargv, env=scope.get("env")).returncode
+                bp = subprocess.Popen(runargv, env=scope.get("env"))
+                if relay:
+                    relay.attach(bp, False)
+                status = bp.wait()
             finally:
                 signal.signal(signal.SIGINT, was)
             if status < 0:
@@ -3329,6 +3345,8 @@ def run(host, root, context, flags, cmd):
                     CL.remove_run_dir(host.state, rundir)
                 except CL.CloneError:
                     pass
+        if relay:
+            relay.__exit__(None, None, None)
 
 
 # ---------------------------------------------------------------- wrapped kit commands (D4, v2.18.0)
@@ -4144,36 +4162,40 @@ def host_run(host, root, ctx, flags, cmd, quiet_line=False, shows=None):
         shows = not (flags.get("wrapped") or flags.get("hook"))
     if shows:
         ST.emit("working", title=os.path.basename(cmd[0]), msg=f"run {rid} · host")
-    try:
-        status = host_wait(cmd, {**os.environ, "POT_RUN": rid})
-    except FileNotFoundError:
-        err(f"pot: {cmd[0]}: not found")
-        log(rundir, {"ev": "exit", "by": "host", "status": 127, "time": now_iso()})
+    # HUP and TERM (a closed terminal pane) go on to CMD, and pot stays until its exit and after events are logged
+    with F.Relay() as relay:
+        try:
+            status = host_wait(cmd, {**os.environ, "POT_RUN": rid}, relay)
+        except FileNotFoundError:
+            err(f"pot: {cmd[0]}: not found")
+            log(rundir, {"ev": "exit", "by": "host", "status": 127, "time": now_iso()})
+            if shows:
+                ST.emit("error", title=os.path.basename(cmd[0]), msg=f"run {rid} · host · not found")
+            return 127
+        if status < 0:
+            status = 128 - status
+        log(rundir, {"ev": "exit", "by": "host", "status": status, "time": now_iso()})
         if shows:
-            ST.emit("error", title=os.path.basename(cmd[0]), msg=f"run {rid} · host · not found")
-        return 127
-    if status < 0:
-        status = 128 - status
-    log(rundir, {"ev": "exit", "by": "host", "status": status, "time": now_iso()})
-    if shows:
-        end, why = ST.ending(status)
-        ST.emit(end, title=os.path.basename(cmd[0]), msg=f"run {rid} · host" + (f" · {why}" if why else ""))
-    if before:
-        ev = host_look_after(host, before)
-        log(rundir, ev)
-        for line in host_after_lines(rid, ev):
-            err(line)
+            end, why = ST.ending(status)
+            ST.emit(end, title=os.path.basename(cmd[0]), msg=f"run {rid} · host" + (f" · {why}" if why else ""))
+        if before:
+            ev = host_look_after(host, before)
+            log(rundir, ev)
+            for line in host_after_lines(rid, ev):
+                err(line)
     return status
 
 
-def host_wait(cmd, env):
+def host_wait(cmd, env, relay=None):
     """Start pot host's CMD and wait for it: its exit code (negative: the signal that ended it). At a terminal, CMD
     is its own process group in the terminal's foreground (fg.py: tmux names the window after CMD, not python3; ^Z
     and fg work); off one, it runs in pot's group. ^C is the command's (an agent's interrupt): pot waits for it and
-    logs its end, rather than dying with it."""
+    logs its end, rather than dying with it. RELAY (fg.Relay), when given, passes HUP and TERM on to CMD."""
     import signal
     fg = F.in_foreground()
     proc = subprocess.Popen(cmd, env=env, process_group=F.popen_group(fg))
+    if relay:
+        relay.attach(proc, fg)
     was = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         return F.wait(proc, fg)

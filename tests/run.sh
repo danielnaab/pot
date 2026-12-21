@@ -1685,8 +1685,9 @@ except OSError as e:
   ran "pot (seatbelt): the caller's run ends" sb_ --net api.sbk.example bash -c 'sbk-tool sleep 3202 & sleep 5; echo leaving'
   sleep 6
   expect "stops the sibling with it" test "$(pgrep -f 'sleep 3202' | wc -l | tr -d ' ')" = 0
-  # v2.20.1 (the v2.20.0 Mac log): a host pot killed by SIGTERM; the next start, once its backend has ended, clears
-  # its children.sock (its only socket here: Seatbelt's proxy is TCP) and its tree's slots
+  # v2.20.1 (the v2.20.0 Mac log): a host pot killed by SIGTERM (Seatbelt's backend does not relay it, so pot still
+  # ends at once); the next start, once its backend has ended, clears its children.sock (its only socket here:
+  # Seatbelt's proxy is TCP) and its tree's slots
   sb_ --net api.sbk.example bash -c 'sbk-tool >/dev/null; sleep 3204; true' >/dev/null 2>&1 &
   local kbg=$! krd="" kid="" kpid="" d
   for _ in $(seq 60); do
@@ -1980,6 +1981,27 @@ EOF
   kill -9 -- "-$lp" 2>/dev/null || true
   wait "$lp" 2>/dev/null || true
   expect "killed: exited, lost" test "$(rec "$lid" '"\(.state) \(.lost) \(.exit)"')" = "exited true null"
+
+  # a run whose pot alone is hung up or terminated (a closed pane): pot passes it on through the backend, the command
+  # ends, and the run logs its exit and after events: exited, not lost, and nothing of it left running
+  local sig hp hid
+  for sig in HUP TERM; do
+    rm -f -- .hangup-ready
+    setsid env -u CLAUDECODE -u CODEX_SANDBOX -u POT POT_QUIET=1 "$work/dr/bin/pot" bash -c 'touch .hangup-ready; sleep 301' </dev/null >/dev/null 2>&1 &
+    hp=$! hid=
+    for _ in $(seq 1 100); do [ -e .hangup-ready ] && break; sleep 0.2; done
+    hid=$(grep -l "\"pid\":$hp," "$st"/*/log.jsonl 2>/dev/null | head -1)
+    hid=$(basename "$(dirname "$hid")")
+    kill -"$sig" "$hp"
+    for _ in $(seq 1 100); do kill -0 "$hp" 2>/dev/null || break; sleep 0.2; done
+    expect "$sig to pot: the run ended" test "$(rec "$hid" '"\(.state) \(.lost)"')" = "exited false"
+    expect "$sig to pot: exit and after logged" test "$(jq -rs '[.[].ev | select(. == "exit" or . == "after")] | join(" ")' "$st/$hid/log.jsonl")" = "exit after"
+    expect "$sig to pot: the command is gone" test -z "$(pgrep -f -- 'sleep 301' || true)"
+    expect "$sig to pot: its backend wrote the status" test -e "$st/$hid/status"
+    kill -9 -- "-$hp" 2>/dev/null || true
+    wait "$hp" 2>/dev/null || true
+  done
+  rm -f -- .hangup-ready
 
   # R3: a host-run file under a non-ASCII folder, changed by a run's commit, is flagged (git paths read with -z)
   mkdir -p "dossier-é" && echo "x:" > "dossier-é/justfile" && commit "a justfile under dossier-é"
@@ -2838,8 +2860,9 @@ EOF
   ran "sibling: the caller's run ends" nb_ agent -c 'nk-chk sleep 3104 & sleep 3; echo leaving'
   sleep 4
   expect "stops the sibling with it" test "$(pgrep -fc 'sleep 3104' || true)" = 0
-  # v2.20.1: a host pot killed by SIGTERM (outside a sibling) skips its backend's cleanup; the next start clears the
-  # run's children.sock and its tree's slots, once its backend has ended (not while it still runs)
+  # v2.20.1: a host pot killed (outside a sibling; SIGTERM then, SIGKILL since pot passes TERM on to its backend and
+  # logs the end) skips its backend's cleanup; the next start clears the run's children.sock and its tree's slots,
+  # once its backend has ended (not while it still runs)
   nb_ agent -c 'nk-chk k >/dev/null; sleep 3106; true' >/dev/null 2>&1 &
   local kbg=$! krd="" kid="" kpid="" d
   for _ in $(seq 60); do
@@ -2850,8 +2873,8 @@ EOF
   done
   kid=$(basename "${krd:-none}") && kpid=$(jq -r 'select(.ev == "start") | .pid' "$krd/log.jsonl" 2>/dev/null || true)
   expect "sibling: a run with a sibling has its socket and its tree's slots" test -n "$kpid"
-  kill -TERM "$kpid" && { wait "$kbg" 2>/dev/null || true; }
-  ran "sibling: its host pot killed by SIGTERM, another run starts while its command runs" nb_ agent -c true
+  kill -KILL "$kpid" && { wait "$kbg" 2>/dev/null || true; }
+  ran "sibling: its host pot killed, another run starts while its command runs" nb_ agent -c true
   expect "which leaves the live run's socket" test -S "$krd/children.sock"
   pkill -f 'sleep 3106' || true
   for _ in $(seq 30); do [ -e "$krd/status" ] && break; sleep 0.5; done
