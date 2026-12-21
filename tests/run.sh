@@ -1685,8 +1685,8 @@ except OSError as e:
   ran "pot (seatbelt): the caller's run ends" sb_ --net api.sbk.example bash -c 'sbk-tool sleep 3202 & sleep 5; echo leaving'
   sleep 6
   expect "stops the sibling with it" test "$(pgrep -f 'sleep 3202' | wc -l | tr -d ' ')" = 0
-  # v2.20.1 (the v2.20.0 Mac log): a host pot killed (SIGTERM then; since pot passes TERM on to its backend and logs
-  # the end, SIGKILL); the next start, once its backend has ended, clears its children.sock (its only socket here:
+  # v2.20.1 (the v2.20.0 Mac log): a host pot killed by SIGTERM (Seatbelt's backend does not relay it, so pot still
+  # ends at once); the next start, once its backend has ended, clears its children.sock (its only socket here:
   # Seatbelt's proxy is TCP) and its tree's slots
   sb_ --net api.sbk.example bash -c 'sbk-tool >/dev/null; sleep 3204; true' >/dev/null 2>&1 &
   local kbg=$! krd="" kid="" kpid="" d
@@ -1698,8 +1698,8 @@ except OSError as e:
   done
   kid=$(basename "${krd:-none}") && kpid=$(jq -r 'select(.ev == "start") | .pid' "$krd/log.jsonl" 2>/dev/null || true)
   expect "pot (seatbelt): a run with a sibling has its socket and its tree's slots" test -n "$kpid"
-  kill -KILL "$kpid" && { wait "$kbg" 2>/dev/null || true; }
-  ran "pot (seatbelt): its host pot killed, another run starts while its command runs" sb_ true
+  kill -TERM "$kpid" && { wait "$kbg" 2>/dev/null || true; }
+  ran "pot (seatbelt): its host pot killed by SIGTERM, another run starts while its command runs" sb_ true
   expect "which leaves the live run's socket" test -S "$krd/children.sock"
   pkill -f 'sleep 3204' || true
   for _ in $(seq 30); do [ -e "$krd/status" ] && break; sleep 0.5; done
@@ -1997,6 +1997,7 @@ EOF
     expect "$sig to pot: the run ended" test "$(rec "$hid" '"\(.state) \(.lost)"')" = "exited false"
     expect "$sig to pot: exit and after logged" test "$(jq -rs '[.[].ev | select(. == "exit" or . == "after")] | join(" ")' "$st/$hid/log.jsonl")" = "exit after"
     expect "$sig to pot: the command is gone" test -z "$(pgrep -f -- 'sleep 301' || true)"
+    expect "$sig to pot: its backend wrote the status" test -e "$st/$hid/status"
     kill -9 -- "-$hp" 2>/dev/null || true
     wait "$hp" 2>/dev/null || true
   done

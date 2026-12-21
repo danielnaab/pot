@@ -1662,6 +1662,7 @@ def backend_cmd(host, name):
 
 # pot phase 2: every backend pot has (policy.json/1's backend.name)
 BACKENDS = ("bubblewrap", "container", "msb", "seatbelt")
+RELAYING_BACKENDS = ("bubblewrap",)    # backends whose run passes HUP and TERM on to the command (fg.Relay)
 
 
 def select_backend(host, flags, ctx):
@@ -3240,14 +3241,18 @@ def run(host, root, context, flags, cmd):
             runargv = (scope.get("argv") or []) + [bprog, "run", rundir]
             # pot ignores INT while the run goes, as its backend does: ^C at the terminal reaches the command alone, and
             # the exit and after events survive it (v2.20.0: v2.19.2 said so, and only the backend did)
-            # HUP and TERM (a closed terminal pane) go on to the backend, which passes them to the command, and pot
-            # stays until the run's exit and after events are logged; the handlers are pot's again at the end
+            # HUP and TERM (a closed terminal pane), under a backend that passes them on to the command (bubblewrap's):
+            # pot passes them to the backend and stays until the run's exit and after events are logged; the handlers
+            # are pot's again at the end. Another backend (Seatbelt, msb, the container) or a sibling's keeps pot's
+            # defaults: pot ends at once and its backend goes on supervising the run, which then reads lost
             import signal
-            relay = F.Relay().__enter__()
+            if policy["backend"]["name"] in RELAYING_BACKENDS and not sib:
+                relay = F.Relay().__enter__()
             was = signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
                 bp = subprocess.Popen(runargv, env=scope.get("env"))
-                relay.attach(bp, False)
+                if relay:
+                    relay.attach(bp, False)
                 status = bp.wait()
             finally:
                 signal.signal(signal.SIGINT, was)

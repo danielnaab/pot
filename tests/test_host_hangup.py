@@ -18,11 +18,16 @@ import pot
 import runs as R
 from test_v2210 import GIT, Env, git
 
-# the command: writes its pid, then sleeps; HUP and TERM at their defaults, or trapped (an agent ending on its own)
+# the command: writes its pid, then sleeps; HUP and TERM at their defaults, or trapped (an agent ending on its own,
+# deaf to the repeats a closed pane sends: the terminal's, the shell's through pot)
 SLEEPER = ("import os, signal, sys, time\n"
+           "def end(*_):\n"
+           "    signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+           "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+           "    sys.exit(0)\n"
            "if sys.argv[2] == 'trap':\n"
-           "    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))\n"
-           "    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+           "    signal.signal(signal.SIGHUP, end)\n"
+           "    signal.signal(signal.SIGTERM, end)\n"
            "open(sys.argv[1] + '.tmp', 'w').write(str(os.getpid()))\n"
            "os.rename(sys.argv[1] + '.tmp', sys.argv[1])\n"
            "time.sleep(60)\n")

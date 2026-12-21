@@ -208,8 +208,13 @@ its exit, where earlier versions died with it and took it down. A hang-up or `SI
 pane: the shell hangs up its jobs) is passed on to `CMD`, once per signal, and pot waits for it the same way, logs
 its exit and does the after look, then exits with `CMD`'s status; pot writes nothing more to a terminal that is gone.
 Earlier versions died at once, before the exit was logged, so the run was `lost` and `CMD`, in its own process group,
-could be left running. A sandboxed run does the same through its backend (bubblewrap's passes the signal to bwrap's
-group at a terminal, and to bwrap off one, whose sandbox ends with it). At a terminal, `CMD` is its own process group and
+could be left running. A repeat of the signal is not passed on again: a `CMD` that ignores it keeps pot waiting, and
+only `kill -9` ends pot then (the run reads `lost`). Off a terminal `CMD` shares pot's group, so a signal sent to the
+whole group reaches it twice. A sandboxed run under bubblewrap does the same through its backend, which passes the
+signal to bwrap's group at a terminal and to bwrap off one; bwrap ends at once and its sandbox with it, so the command
+gets no time to finish, and the logged status is bwrap's (129, 143). Under Seatbelt, msb or the container, and for a
+sibling, pot keeps its old defaults: it ends at once, its backend goes on supervising the run and cleans up after it,
+and the run reads `lost`. At a terminal, `CMD` is its own process group and
 the terminal's foreground while it runs, so tmux names the window after `CMD` rather than pot's `python3`, and `^Z`
 stops the job (`fg` resumes it); off a terminal it runs in pot's group. A bubblewrap run does the same, with bwrap
 as the group and its `argv[0]` set to the command's name, as bwrap stays the group leader (Seatbelt's run, whose

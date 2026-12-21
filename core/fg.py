@@ -69,7 +69,10 @@ class Relay:
     """HUP and TERM, while pot waits for a command and logs its end: each is passed on to the command, at most once
     per signal (a hang-up reaches pot from the shell and from pot's parent pot or backend: the command gets it once
     from here), and pot keeps waiting instead of dying, so the run's exit and after events are written. A signal that
-    arrives before the command started is passed on when it starts; one after it ended is only recorded. Off a
+    arrives before the command started is passed on when it starts; one after it was reaped is only recorded (bar the
+    few bytecodes between the reap and returncode being set). A repeat is not passed on again: a command that ignores
+    the first keeps pot waiting, and only SIGKILL ends pot then (the run reads lost). When the command shares pot's
+    group (off a terminal) and the whole group was signalled, it gets the signal twice. Off a
     terminal the command is in pot's group, so only its own pid is signalled (signalling the group would reach pot
     again). The previous handlers come back at the end; pot then exits with the command's status, as for ^C."""
 

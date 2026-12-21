@@ -1001,9 +1001,18 @@ def start_bindings(cfg, rundir, policy, launch):
 
 
 def run(cfg, rundir):
+    """The run. HUP and TERM (a closed terminal pane; pot passing its own on) are held from the start, so a signal
+    while the helpers start still lets them be stopped (fg.Relay: passed on once bwrap runs). A sibling's TERM is
+    stop_signals' (its broker signals the whole session), and a sibling has no relay."""
     policy, launch = load(rundir)
     if launch.get("siblingOf"):
         stop_signals()
+        return run_(cfg, rundir, policy, launch, None)
+    with F.Relay() as relay:
+        return run_(cfg, rundir, policy, launch, relay)
+
+
+def run_(cfg, rundir, policy, launch, relay):
     net = [i for i in eff(policy, "network") if i["class"] == "reach"]
     proxy = None
     if net:
@@ -1054,11 +1063,10 @@ def run(cfg, rundir):
     # --default-signal), so ^C reaches the command alone, and the after event survives it. At a terminal, bwrap is
     # its own process group in the terminal's foreground (fg.py), named after the command (its argv[0]), so tmux
     # names the window after the command, not pot's python3 or bwrap
-    # HUP and TERM (a closed terminal pane; pot passing its own on) go to bwrap's group at a terminal, which holds the
-    # command, and to bwrap off one (it ends, and --die-with-parent ends the sandbox); the backend stays to stop the
-    # helpers and write the status. A sibling's TERM is stop_signals' (its broker signals the whole session)
+    # RELAY: HUP and TERM go to bwrap's group at a terminal, which holds the command, and to bwrap off one; either way
+    # bwrap ends at once and --die-with-parent ends the sandbox, so the command has no grace. The backend stays to
+    # stop the helpers and write the status
     fg = F.in_foreground()
-    relay = None if launch.get("siblingOf") else F.Relay().__enter__()
     old = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         p = subprocess.Popen([window_name(launch)] + cmd[1:], executable=cfg["bwrap"], env={},
@@ -1080,8 +1088,6 @@ def run(cfg, rundir):
         status = 128 - status
     with open(os.path.join(rundir, "status"), "w") as f:
         f.write(str(status))
-    if relay:
-        relay.__exit__(None, None, None)
     return status
 
 
