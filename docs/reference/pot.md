@@ -625,6 +625,8 @@ A kit with a stale grant affects only the runs its requests apply to: they promp
   `OLD: commands.NAME.FIELD is kit 1.0's, and NEW is kit VERSION: write it as commands.NAME.dirs (version = "1.1")`,
   or, for `skillDirs` or `realDirs` without `fixedDirs` (alone they give no dirs), `…: remove it (without fixedDirs
   it gives no dirs)`.
+- **A command's `dirs` take effect only in a root kit.** A repo kit's (and a submodule kit's) are checked, and its
+  version read from them, but no run mounts them.
 
 ### Identity
 

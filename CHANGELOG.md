@@ -29,7 +29,7 @@ v2.14.0's `sandbox` on).
   error, naming both kits: a 1.0 kit that gives `fixedDirs` or `memory` merged with a 1.1 or 1.2 kit (write
   `dirs`). A 1.0 kit that gives `skillDirs` or `realDirs` alone (no `fixedDirs`), merged with a 1.1 or 1.2 kit, is
   now refused (it was accepted before): alone they give no dirs, and the message says to remove them. `pot grant`
-  now checks each kit as written before the merge, as a run does, so the two refuse the same kits.
+  now checks each kit as written before the merge, as a run does, so the two refuse the same repo kits.
   A recipe given as a line in one kit and as `{ run; }` in another is `recipes.NAME has two values` (it was a crash
   in one order). Digests and grants do not change ([Merge rules](docs/reference/pot.md#merge-rules),
   [kit/1](contracts/kit-1.md#compatibility)).
