@@ -6345,6 +6345,9 @@ def all_kit_status(host, root, context, flags):
     kits = [(f"root:{n}", "root", m, None, True, n) for n, m in sorted((root.get("kits") or {}).items())]
     for w in ws:
         ms = ([(w["repoKit"]["manifest"], w["repoKit"]["file"])] if w.get("repoKit") else []) + list(w["rootRepoKits"])
+        for m, f in ms:
+            # each as written, as at run start (compose): merge_manifests reads them normalised
+            C.validate_kit(m, f"{f} ({w['id']})", host.home, root=False)
         kits.append((w["id"], "repo", C.merge_manifests(ms) if ms else {}, {"tree": w["source"]} if w.get("source") else None,
                      True, C.repo_short_name(w)))
         for s in w["scions"]:

@@ -241,7 +241,8 @@ moves that tree, the next run stops with exit 125, lists the changed paths and n
 (`grant it: cd ~/src/REPO && pot grant`), and `pot grant` shows each changed kit's diff and grants them together on
 one answer.
 
-For a repository with no `pot-kits` bundle, the root declares its repo kit, keyed by its normalised origin:
+For a repository with no `pot-kits` bundle, the root declares its repo kit, keyed by its normalised origin. For one
+with a bundle, the same entry adds to the repository's own kit:
 
 ```nix
 programs.pot.repoKits."github.com/example/site".requests.network = [ "registry.npmjs.org" ];
