@@ -616,6 +616,12 @@ A kit with a stale grant affects only the runs its requests apply to: they promp
 - **Two path spaces.** Reach paths are host paths that grants and flags name. `pot` places its own mounts (state,
   run directory, policy.json) from its state directory, which no request can name.
 - **Sockets are reach.** In each granted directory, every socket is masked unless a `socket` request names it.
+- **A repo kit's parts merge at the newest version.** A repository's own kit (the bundle's `self`) and each of the
+  root's `repoKits` entries that match it are merged into one repo kit, which is read at the newest `version` among
+  them. A `repoKits` entry with no `version` is 1.0, so it adds to a 1.2 kit, which keeps its `hook` commands and
+  `{ run; description; }` recipes. A 1.0 kit's `fixedDirs`, `skillDirs`, `realDirs` and `memory` are read as `dirs`,
+  so they count as 1.1. One conflict stops the run: a 1.0 kit that uses one of them, merged with a 1.1 or 1.2 kit:
+  `SOURCE: commands.NAME.FIELD is kit 1.0's, and SOURCE is kit 1.2: write it as commands.NAME.dirs (kit 1.1)`.
 
 ### Identity
 

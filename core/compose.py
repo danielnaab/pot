@@ -1317,7 +1317,7 @@ def compose(inp):
             manifests.append((m, f))
         for m, f in manifests:
             validate_kit(m, f"{f} ({w['id']})", home, root=False)
-        merged = merge_manifests([(normalise_kit(m), f) for m, f in manifests])
+        merged = merge_manifests(manifests)
         w["kit"] = add_kit(w["id"], "repo", merged, " + ".join(f for _, f in manifests) or "(none)",
                            name=repo_short_name(w), source={"tree": w["source"]} if w.get("source") else None,
                            sourceAccepts=w.get("sourceAccepts") or [], releaseMoves=w.get("releaseMoves") or [],
@@ -2045,12 +2045,35 @@ def repo_short_name(w):
     return w["originKey"].rstrip("/").rsplit("/", 1)[-1] if w.get("originKey") else posixpath.basename(w["top"])
 
 
+OLD_DIR_FIELDS = ("fixedDirs", "skillDirs", "realDirs", "memory")
+
+
+def merged_version(ms):
+    """The version a merged repo kit is read at: the newest of its manifests' (each checked as kit_version does).
+    A 1.0 manifest whose commands use 1.0's dir fields counts as 1.1, as normalise_kit reads them as dirs; with a
+    1.1 or newer manifest in the merge, they are a conflict."""
+    vers = [(kit_version(m, f), f) for m, f in ms]
+    newest, newest_f = max(vers, key=lambda vf: KIT_VERSIONS.index(vf[0]))
+    out = newest
+    for (m, f), (v, _) in zip(ms, vers):
+        old = sorted(f"commands.{n}.{k}" for n, c in (m.get("commands") or {}).items() if isinstance(c, dict)
+                     for k in OLD_DIR_FIELDS if k in c) if v == "1.0" else []
+        if old and newest != "1.0":
+            raise KitError(f"{f}: {old[0]} is kit 1.0's, and {newest_f} is kit {newest}: "
+                           f"write it as {old[0].rsplit('.', 1)[0]}.dirs (kit 1.1)")
+        if old:
+            out = "1.1"
+    return out
+
+
 def merge_manifests(ms):
-    """A repo kit from its perSystem `kit` and the root's repoKits matches: union of lists, M2 for
-    values."""
-    if len(ms) == 1:
-        return ms[0][0]
-    out = {}
+    """A repo kit from its perSystem `kit` and the root's repoKits matches, each as written: union of lists, M2
+    for values, normalised (normalise_kit), at the newest version of the merged ones (merged_version)."""
+    if len(ms) <= 1:
+        return normalise_kit(ms[0][0]) if ms else {}
+    ver = merged_version(ms)
+    ms = [(normalise_kit(m), f) for m, f in ms]
+    out = {"version": ver} if ver != "1.0" else {}
     for m, f in ms:
         for k, v in m.items():
             if k in ("file", "version"):

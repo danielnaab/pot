@@ -235,6 +235,12 @@ identity.
 - **Unknown fields within a known minor are errors:** `pot: FILE: FIELD is not a kit field (…)`, listing that
   minor's fields. So are unknown request kinds, capability names and fields, command fields, `dirs` fields,
   `agent` fields and `hook` values. A provider learns of a mistake when its consumer builds, not when a run starts.
+- **A merged repo kit is read at its newest minor.** A repository's own kit and the root's matching `repoKits`
+  entries are one repo kit, read at the newest `version` among them, so a 1.0 entry (no `version`) adds to a 1.2
+  kit. A 1.0 kit's `fixedDirs`, `skillDirs`, `realDirs` and `memory` count as 1.1, and merged with a 1.1 or 1.2 kit
+  they are refused, naming both: `SOURCE: commands.NAME.FIELD is kit 1.0's, and SOURCE is kit 1.2: write it as
+  commands.NAME.dirs (kit 1.1)`. This is how pot reads, not a field; up to v0.14.0 the merge dropped `version` and
+  read every merged repo kit as 1.0 ([Merge rules](../docs/reference/pot.md#merge-rules)).
 - **Values are added, not fields,** within a minor. A new field is a new minor. (v2.16.0 was the one exception: it
   widened what a 1.0 reader accepts with `tools` and `version`.)
 - **`packages`, removed at the source.** Since v2.17.0, kitsFor and mkRoot refuse a kit that gives `packages`:
@@ -251,7 +257,7 @@ identity.
 ## Sources
 
 - [core/compose.py](../core/compose.py): `kit_version`, `validate_kit`, `check_dirs`, `check_agent`,
-  `normalise_kit`, `normalise_origin`, `repo_identity`, `scion_identity`
+  `normalise_kit`, `merge_manifests`, `merged_version`, `normalise_origin`, `repo_identity`, `scion_identity`
 - [core/pot.py](../core/pot.py): choosing the instance, mirrors, resume
 - [kits/claude-code.nix](../kits/claude-code.nix): a 1.1 kit
 - [kits/pi.nix](../kits/pi.nix): a 1.1 kit (v2.19.0)
