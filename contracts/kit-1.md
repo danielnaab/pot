@@ -240,8 +240,8 @@ identity.
   kit. A 1.0 kit that gives `fixedDirs`, `skillDirs`, `realDirs` or `memory` counts as 1.1 (alone too), and
   merged with a 1.1 or 1.2 kit it is refused, naming both: `OLD: commands.NAME.FIELD is kit 1.0's, and NEW is kit
   VERSION: write it as commands.NAME.dirs (version = "1.1")`, or for `skillDirs` or `realDirs` without
-  `fixedDirs`, `…: remove it (without fixedDirs it gives no dirs)`. This is how pot reads, not a field; up to
-  v0.14.0 the merge dropped `version` and read every merged repo kit as 1.0
+  `fixedDirs` or `memory`, `…: remove it (without fixedDirs it gives no dirs)`. This is how pot reads, not a
+  field; up to v0.14.0 the merge dropped `version` and read every merged repo kit as 1.0
   ([Merge rules](../docs/reference/pot.md#merge-rules)).
 - **Values are added, not fields,** within a minor. A new field is a new minor. (v2.16.0 was the one exception: it
   widened what a 1.0 reader accepts with `tools` and `version`.)

@@ -623,10 +623,10 @@ A kit with a stale grant affects only the runs its requests apply to: they promp
   1.1, alone or merged (`fixedDirs` and `memory` are read as `dirs`). One conflict stops the run and `pot grant`:
   a 1.0 kit that gives one of them, merged with a 1.1 or 1.2 kit, is refused:
   `OLD: commands.NAME.FIELD is kit 1.0's, and NEW is kit VERSION: write it as commands.NAME.dirs (version = "1.1")`,
-  or, for `skillDirs` or `realDirs` without `fixedDirs` (alone they give no dirs), `…: remove it (without fixedDirs
-  it gives no dirs)`.
-- **A command's `dirs` take effect only in a root kit.** A repo kit's (and a submodule kit's) are checked, and its
-  version read from them, but no run mounts them.
+  or, for `skillDirs` or `realDirs` without `fixedDirs` or `memory` (alone they give no dirs),
+  `…: remove it (without fixedDirs it gives no dirs)`.
+- **A command's `dirs` take effect only in a root kit.** A repo kit's (and a submodule kit's) are checked, and a 1.0
+  kit's dir fields set the version it is read at, but no run mounts them.
 
 ### Identity
 
