@@ -23,8 +23,8 @@ v2.14.0's `sandbox` on).
   (its flake's `perSystem` `kit`) with the root's matching `programs.pot.repoKits` entries dropped `version`, so the
   merged kit was read as 1.0, and a repository whose kit uses a 1.2 field was refused at run start:
   `flake.nix (perSystem) + programs.pot.repoKits."github.com/OWNER/notebook-kit" (repo:github.com/OWNER/notebook-kit): commands.nb-pre-commit.hook is not a command field`.
-  `pot grant` refused it the same way. A 1.0 repo kit that uses `fixedDirs`, `skillDirs`, `realDirs` or `memory`
-  was refused at run start too, alone or with a matching entry (they are read as `dirs`, then checked as 1.0). The
+  `pot grant` refused it the same way. A 1.0 repo kit that uses `fixedDirs` or `memory` was refused at run start
+  too, alone or with a matching entry (they are read as `dirs`, then checked as 1.0). The
   merged kit is now read at the newest version among the kits it merges, and a 1.0 kit's dir fields count as 1.1.
   One conflict stays an error, naming both kits: a 1.0 kit that gives any of those dir fields (`skillDirs` or
   `realDirs` alone too) merged with a 1.1 or 1.2 kit. `pot grant` now checks each kit as written before the merge,

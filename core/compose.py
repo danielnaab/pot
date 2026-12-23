@@ -2045,13 +2045,13 @@ def repo_short_name(w):
     return w["originKey"].rstrip("/").rsplit("/", 1)[-1] if w.get("originKey") else posixpath.basename(w["top"])
 
 
-OLD_DIR_FIELDS = ("fixedDirs", "skillDirs", "realDirs", "memory")
+OLD_DIR_FIELDS = tuple(sorted(COMMAND_FIELDS["1.0"] - COMMAND_FIELDS["1.1"]))   # fixedDirs, memory, realDirs, skillDirs
 
 
 def merged_version(ms):
     """The version a merged repo kit is read at: the newest of its manifests' (each checked as kit_version does).
-    A 1.0 manifest whose commands use 1.0's dir fields counts as 1.1, as normalise_kit reads them as dirs; with a
-    1.1 or newer manifest in the merge, they are a conflict."""
+    A 1.0 manifest whose commands give 1.0's dir fields counts as 1.1 (normalise_kit reads fixedDirs and memory as
+    dirs); with a 1.1 or newer manifest in the merge, they are a conflict."""
     for m, f in ms:
         if not isinstance(m, dict):
             raise KitError(f"{f}: a kit is an attribute set")
@@ -2063,7 +2063,7 @@ def merged_version(ms):
                      for k in OLD_DIR_FIELDS if c.get(k)) if v == "1.0" else []
         if old and newest != "1.0":
             raise KitError(f"{f}: {old[0]} is kit 1.0's, and {newest_f} is kit {newest}: "
-                           f"write it as {old[0].rsplit('.', 1)[0]}.dirs (kit 1.1)")
+                           f"write it as {old[0].rsplit('.', 1)[0]}.dirs (version = \"1.1\")")
         if old:
             out = "1.1"
     return out

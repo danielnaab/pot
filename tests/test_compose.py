@@ -658,7 +658,7 @@ class MergeVersion(unittest.TestCase):
 
     def test_single_old_dirs(self):
         # a lone 1.0 kit with 1.0's dir fields is read as its normalised form, 1.1: by compose and by pot grant's
-        # listing (all_kit_status validates merge_manifests' kit)
+        # listing (all_kit_status checks each kit, then merge_manifests' kit)
         old = {"commands": {"nb": {"program": "/nix/store/x-nb/bin/nb", "fixedDirs": {"~/.a": "~/.a"}}}}
         _, _, k = self.compose(copy.deepcopy(old))
         self.assertEqual(k["manifest"]["version"], "1.1")
@@ -668,7 +668,7 @@ class MergeVersion(unittest.TestCase):
         self.assertEqual(m["version"], "1.1")
 
     def test_listing_path(self):
-        # pot grant's listing merges the raw manifests, then validates the merged kit
+        # pot grant's listing checks each manifest as written, merges them, then validates the merged kit
         m = C.merge_manifests([(self.kit12(), "flake.nix (perSystem)"), (self.NET, self.OVERLAY)])
         self.assertEqual([r.canonical for r in C.validate_kit(m, "repo:example.com/o/r", HOME, root=False)],
                          [r.canonical for r in C.validate_kit(self.NET, "o", HOME, root=False)])
@@ -677,9 +677,9 @@ class MergeVersion(unittest.TestCase):
         old = {"commands": {"nb": {"fixedDirs": {"~/.a": "~/.a"}}}}
         with self.assertRaisesRegex(C.KitError, r'^programs\.pot\.repoKits\."example\.com/o/r": commands\.nb\.fixedDirs '
                                     r"is kit 1\.0's, and flake\.nix \(perSystem\) is kit 1\.2: write it as commands\.nb\.dirs "
-                                    r"\(kit 1\.1\)$"):
+                                    r'\(version = "1\.1"\)$'):
             self.compose(self.kit12(), old)
-        # an empty dir field is no conflict (normalise_kit reads nothing from it)
+        # an empty dir field is no conflict (only a given one counts)
         self.compose(self.kit12(), {"commands": {"nb": {"fixedDirs": {}}}})
         for newer in (self.kit12(), {"version": "1.1", "commands": {"nb": {"dirs": {"~/.b": {}}}}}):
             with self.assertRaises(C.KitError) as e:
