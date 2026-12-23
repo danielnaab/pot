@@ -32,7 +32,7 @@ does nothing until it is granted. A kit's schema is [kit/1](../contracts/kit-1.m
 - **Root kit:** defined in the root, such as an agent kit (`pot.kits.claude-code`, `pot.kits.pi`) or a standing
   kit that a context includes. Identity `root:<name>[@<instance>]`.
 - **Repo kit:** a repository's own needs, the bundle's `self`, or the root's `repoKits."<origin>"` for a repository
-  with no bundle. Identity `repo:<normalised origin>`.
+  with no bundle (for one with a bundle, an entry adds to its `self`). Identity `repo:<normalised origin>`.
 - **Submodule kit:** the kit of a git submodule pinned at a release tag, which the bundle carries beside the repo
   kit. pot verifies the release from git facts (the gitlink is a tag at the submodule's URL), and keys its grant by
   that URL, so a move of the submodules folder asks nothing again. Identity `git:<url>`.

@@ -617,6 +617,115 @@ class Compose(unittest.TestCase):
                          "pot (work): the run tried x.org:80 (not in this run, 3x).\n  one run:   pot --net x.org:80 …\n"
                          "  permanent: F\n             or G")
 
+
+class MergeVersion(unittest.TestCase):
+    """A repo kit merged from its perSystem kit and the root's repoKits matches is read at the newest of their
+    versions (a 1.0 kit using 1.0's dir fields counts as 1.1, its normalised form); 1.0's dir fields with a 1.1
+    or 1.2 kit are a conflict."""
+
+    OVERLAY = 'programs.pot.repoKits."example.com/o/r"'
+    NET = {"requests": {"network": ["x.org"]}}
+
+    def kit12(self, **k):
+        return {"version": "1.2", "commands": {"nb": {"program": "/nix/store/x-nb/bin/nb", "hook": "pre-commit"}}, **k}
+
+    def compose(self, kit, *overlays):
+        w = ws(kit=kit)
+        w["rootRepoKits"] = [(o, self.OVERLAY) for o in overlays]
+        p, rep = C.compose(inp(workspace=[w]))
+        return p, rep, w["kit"]            # compose's repo kit, as it read it
+
+    def test_hook_with_overlay(self):
+        p, rep, k = self.compose(self.kit12(), self.NET)
+        self.assertEqual(k["manifest"]["version"], "1.2")
+        self.assertEqual(k["manifest"]["commands"]["nb"]["hook"], "pre-commit")
+        self.assertEqual(k["manifest"]["requests"]["network"], ["x.org"])
+        self.assertIn("x.org:443", [i["value"] for i in p["items"] if i["kind"] == "network"])
+        self.assertEqual([k["hooks"] for k in rep["kitObjs"] if k["id"] == "repo:example.com/o/r"], [{"nb": "pre-commit"}])
+
+    def test_recipes_attrs_with_overlay(self):
+        kit = self.kit12(commands={"nb": {"program": "/nix/store/x-nb/bin/nb"}}, recipes={"r": {"run": "nb", "description": "d"}})
+        _, _, k = self.compose(kit, self.NET)
+        self.assertEqual(k["manifest"]["recipes"], {"r": {"run": "nb", "description": "d"}})
+        self.assertEqual(k["manifest"]["version"], "1.2")
+
+    def test_single_manifest_unchanged(self):
+        m = self.kit12(recipes={"r": {"run": "nb", "description": "d"}})
+        self.assertEqual(C.merge_manifests([(copy.deepcopy(m), "f")]), m)
+        _, _, k = self.compose(self.kit12())
+        self.assertEqual(k["manifest"]["version"], "1.2")
+        self.assertEqual(k["manifest"]["commands"]["nb"]["hook"], "pre-commit")
+
+    def test_single_old_dirs(self):
+        # a lone 1.0 kit with 1.0's dir fields is read as its normalised form, 1.1: by compose and by pot grant's
+        # listing (all_kit_status checks each kit, then merge_manifests' kit)
+        old = {"commands": {"nb": {"program": "/nix/store/x-nb/bin/nb", "fixedDirs": {"~/.a": "~/.a"}}}}
+        _, _, k = self.compose(copy.deepcopy(old))
+        self.assertEqual(k["manifest"]["version"], "1.1")
+        self.assertIn("dirs", k["manifest"]["commands"]["nb"])
+        m = C.merge_manifests([(copy.deepcopy(old), "f")])
+        C.validate_kit(m, "f", HOME, root=False)
+        self.assertEqual(m["version"], "1.1")
+
+    def test_listing_path(self):
+        # pot grant's listing checks each manifest as written, merges them, then validates the merged kit
+        m = C.merge_manifests([(self.kit12(), "flake.nix (perSystem)"), (self.NET, self.OVERLAY)])
+        self.assertEqual([r.canonical for r in C.validate_kit(m, "repo:example.com/o/r", HOME, root=False)],
+                         [r.canonical for r in C.validate_kit(self.NET, "o", HOME, root=False)])
+
+    def test_old_dirs_with_newer_kit_conflict(self):
+        old = {"commands": {"nb": {"fixedDirs": {"~/.a": "~/.a"}}}}
+        with self.assertRaisesRegex(C.KitError, r'^programs\.pot\.repoKits\."example\.com/o/r": commands\.nb\.fixedDirs '
+                                    r"is kit 1\.0's, and flake\.nix \(perSystem\) is kit 1\.2: write it as commands\.nb\.dirs "
+                                    r'\(version = "1\.1"\)$'):
+            self.compose(self.kit12(), old)
+        # skillDirs or realDirs alone give no dirs: the remedy is to remove them
+        for f in ("skillDirs", "realDirs"):
+            with self.assertRaisesRegex(C.KitError, rf"^g\.nix: commands\.nb\.{f} is kit 1\.0's, and f\.nix is kit 1\.2: "
+                                        r"remove it \(without fixedDirs it gives no dirs\)$"):
+                C.merge_manifests([(self.kit12(), "f.nix"), ({"commands": {"nb": {f: ["~/.a"]}}}, "g.nix")])
+        # with fixedDirs beside them, the first field named is fixedDirs, and dirs is the remedy
+        with self.assertRaisesRegex(C.KitError, r"commands\.nb\.fixedDirs is kit 1\.0's, .*: write it as commands\.nb\.dirs"):
+            C.merge_manifests([(self.kit12(), "f.nix"),
+                               ({"commands": {"nb": {"fixedDirs": {"~/.a": "~/.a"}, "skillDirs": ["x"]}}}, "g.nix")])
+        # an empty dir field is no conflict (only a given one counts)
+        self.compose(self.kit12(), {"commands": {"nb": {"fixedDirs": {}}}})
+        for newer in (self.kit12(), {"version": "1.1", "commands": {"nb": {"dirs": {"~/.b": {}}}}}):
+            with self.assertRaises(C.KitError) as e:
+                C.merge_manifests([(newer, "f.nix"), (old, "g.nix")])
+            for s in ("f.nix", "g.nix", "commands.nb.fixedDirs"):
+                self.assertIn(s, e.exception.message)
+
+    def test_old_dirs_with_old_overlay(self):
+        _, _, k = self.compose({"commands": {"nb": {"program": "/nix/store/x-nb/bin/nb",
+                                                    "fixedDirs": {"~/.a": "~/.a"}}}}, self.NET)
+        self.assertIn("dirs", k["manifest"]["commands"]["nb"])
+        self.assertNotIn("fixedDirs", k["manifest"]["commands"]["nb"])
+        self.assertEqual(k["manifest"]["requests"]["network"], ["x.org"])
+        self.assertEqual(k["manifest"]["version"], "1.1")
+
+    def test_recipe_forms_conflict(self):
+        # one recipe as a line in one kit and as { run; } in another: two values, either order
+        line = {"commands": {"nb": {"program": "/nix/store/x-nb/bin/nb"}}, "recipes": {"r": "nb"}}
+        attrs = {"version": "1.2", "recipes": {"r": {"run": "nb"}}}
+        for ms in ([(line, "f"), (attrs, "g")], [(attrs, "g"), (line, "f")]):
+            with self.assertRaisesRegex(C.KitError, r"recipes\.r has two values"):
+                C.merge_manifests(copy.deepcopy(ms))
+
+    def test_not_a_kit(self):
+        with self.assertRaisesRegex(C.KitError, r"^g: a kit is an attribute set$"):
+            C.merge_manifests([({}, "f"), ([], "g")])
+
+    def test_newest_version(self):
+        m = C.merge_manifests([({"version": "1.1", "protect": ["a"]}, "f"), ({"protect": ["b"]}, "g")])
+        self.assertEqual(m["version"], "1.1")
+        self.assertEqual(m["protect"], ["a", "b"])
+        m = C.merge_manifests([({"version": "1.0", "protect": ["a"]}, "f"), ({"protect": ["b"]}, "g")])
+        self.assertNotIn("version", m)
+        m = C.merge_manifests([({"protect": ["a"]}, "f"), ({"version": "1.2", "protect": ["b"]}, "g")])
+        self.assertEqual(m["version"], "1.2")
+
+
 class Bundle(unittest.TestCase):
     """pot-kits/1's kit.json, as pot.lib.kitsFor writes it and pot reads it."""
 

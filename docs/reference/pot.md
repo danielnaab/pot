@@ -144,7 +144,7 @@ and no default root baked into a wrapper.
 | `edgeSigners` | 0.8.0: an `allowed_signers` file (a path, copied into the store), as `releaseSigners`, whose keys sign commits: with `edge`, a repo kit whose source changed only by moving pins to commits on a provider's branch that one of these signers signed keeps its grant ([Edge moves](#edge-moves)). It is apart from `releaseSigners`: neither file's keys count for the other. Default `null`: no edge moves. |
 | `edge."<identity>"` | 0.8.0: which repositories may follow which providers' branches: a list of `{ url; branch; }` per repo kit [identity](#identity) without `repo:` (`"platform-vm:2222/daniel/potting-shed" = [ { url = "https://github.com/danielnaab/pot"; branch = "main"; } ];`). `url` is compared with an input's or submodule's URL as a normalised origin (`host[:port]/path`), so `https://` and `ssh://` forms of one repository on one host agree; a URL with no host (`file://`) is compared as written, without a trailing `/` or `.git`. Only the root opts a repository in; a repository never does. Default `{ }`. |
 | `kits.<name>` | Root kits: agent kits and standing reach ([Kits](#kits)). A name is `NAME`, or `NAME@INSTANCE` for an instance of an agent kit (`claude-code@personal`). |
-| `repoKits."<pattern>"` | A repo kit for a repository with no `pot-kits` bundle of its own. The pattern is a [normalised origin](#identity), with `*` and `?` (`"platform-vm:2222/daniel/graft"`), or a URL, which is normalised. |
+| `repoKits."<pattern>"` | A repo kit for a repository with no `pot-kits` bundle of its own, or what the root adds to the repository's own (merged with it: [Merge rules](#merge-rules)). The pattern is a [normalised origin](#identity), with `*` and `?` (`"platform-vm:2222/daniel/graft"`), or a URL, which is normalised. |
 | `contexts.<name>` | Changes to the contexts, and new ones ([Contexts](#contexts)). |
 | `bindings.<capability>."<selector>"` | How each capability is carried out ([Bindings](#bindings)). |
 | `limits.memoryMax`, `limits.tasksMax` | The [resource scope](#resource-limits)'s limits, in systemd's units (`"8G"`, `"50%"`, `"infinity"`). Default `"50%"` and `2048`. Another key: `pot.lib.mkRoot: limits is { memoryMax; tasksMax; } and clones { keepDays; maxSize; } (not X)`. |
@@ -616,6 +616,17 @@ A kit with a stale grant affects only the runs its requests apply to: they promp
 - **Two path spaces.** Reach paths are host paths that grants and flags name. `pot` places its own mounts (state,
   run directory, policy.json) from its state directory, which no request can name.
 - **Sockets are reach.** In each granted directory, every socket is masked unless a `socket` request names it.
+- **A repo kit's parts merge at the newest version.** A repository's own kit (the bundle's `self`) and each of the
+  root's `repoKits` entries that match it are merged into one repo kit, which is read at the newest `version` among
+  them. A `repoKits` entry with no `version` is 1.0, so it adds to a 1.2 kit, which keeps its `hook` commands and
+  `{ run; description; }` recipes. A 1.0 kit that gives `fixedDirs`, `skillDirs`, `realDirs` or `memory` counts as
+  1.1, alone or merged (`fixedDirs` and `memory` are read as `dirs`). One conflict stops the run and `pot grant`:
+  a 1.0 kit that gives one of them, merged with a 1.1 or 1.2 kit, is refused:
+  `OLD: commands.NAME.FIELD is kit 1.0's, and NEW is kit VERSION: write it as commands.NAME.dirs (version = "1.1")`,
+  or, for `skillDirs` or `realDirs` without `fixedDirs` or `memory` (alone they give no dirs),
+  `…: remove it (without fixedDirs it gives no dirs)`.
+- **A command's `dirs` take effect only in a root kit.** A repo kit's (and a submodule kit's) are checked, and a 1.0
+  kit's dir fields set the version it is read at, but no run mounts them.
 
 ### Identity
 

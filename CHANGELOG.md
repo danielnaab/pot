@@ -19,6 +19,20 @@ v2.14.0's `sandbox` on).
   msb and the container, and for a sibling, pot's signals are as before: pot ends at once, the backend supervises and
   cleans up, and the run reads `lost` (their backends don't pass the signal on yet). `kill -9`, a reboot or an OOM
   kill still leave a run `lost` ([pot host](docs/reference/pot.md), [runs/2](contracts/runs-2.md)).
+- **A repo kit 1.2 merged with a matching `repoKits` entry is read as 1.2.** The merge of a repository's own kit
+  (its flake's `perSystem` `kit`) with the root's matching `programs.pot.repoKits` entries dropped `version`, so the
+  merged kit was read as 1.0, and a repository whose kit uses a 1.2 field was refused at run start:
+  `flake.nix (perSystem) + programs.pot.repoKits."github.com/OWNER/notebook-kit" (repo:github.com/OWNER/notebook-kit): commands.nb-pre-commit.hook is not a command field`.
+  `pot grant` refused it the same way. A 1.0 repo kit that uses `fixedDirs` or `memory` was refused at run start
+  too, alone or with a matching entry (they are read as `dirs`, then checked as 1.0). The merged kit is now read at
+  the newest version among the kits it merges, and a 1.0 kit's dir fields count as 1.1. One conflict stays an
+  error, naming both kits: a 1.0 kit that gives `fixedDirs` or `memory` merged with a 1.1 or 1.2 kit (write
+  `dirs`). A 1.0 kit that gives `skillDirs` or `realDirs` alone (no `fixedDirs`), merged with a 1.1 or 1.2 kit, is
+  now refused (it was accepted before): alone they give no dirs, and the message says to remove them. `pot grant`
+  now checks each kit as written before the merge, as a run does, so the two refuse the same repo kits.
+  A recipe given as a line in one kit and as `{ run; }` in another is `recipes.NAME has two values` (it was a crash
+  in one order). Digests and grants do not change ([Merge rules](docs/reference/pot.md#merge-rules),
+  [kit/1](contracts/kit-1.md#compatibility)).
 
 ## v0.14.0 - 2026-12-18
 

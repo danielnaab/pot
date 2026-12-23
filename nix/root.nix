@@ -17,7 +17,7 @@
 #     tools ? [ ];                  # packages on every run's PATH, after the standard set
 #     bindings ? { };               # bindings.<capability>."<selector>" (§7.2; carried out from milestone 2)
 #     rootRepos ? [ ];              # the root's source repositories: work refuses them (D13, D23)
-#     repoKits ? { };               # repo kits for repositories with no pot-kits of their own, by origin pattern
+#     repoKits ? { };               # repo kits by origin pattern (added to a pot-kits bundle's self)
 #     inspect ? { };                # inspect.home: what inspect reads in ~ (replaces [ "~/src" ])
 #     caBundle ? null;              # a CA bundle (a path), at /etc/ssl/certs/ca-certificates.crt in runs
 #     limits ? { };                 # the resource scope of runs without a terminal: { memoryMax = "50%"; tasksMax = 2048; }

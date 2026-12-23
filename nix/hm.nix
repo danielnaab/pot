@@ -48,7 +48,7 @@ in
     tools = opt (t.listOf t.package) [ ] "Packages on every run's PATH, after the standard set.";
     bindings = opt (t.attrsOf (t.attrsOf (t.attrsOf t.anything))) { } "bindings.<capability>.\"<selector>\": how each capability is carried out.";
     rootRepos = opt (t.listOf t.str) [ "~/.workstation" ] "This root's source repositories: pot work refuses them. The module can't see which repository holds the home-manager flake, so the default is ~/.workstation.";
-    repoKits = opt (t.attrsOf (t.attrsOf t.anything)) { } "Repo kits for repositories with no pot-kits of their own, by origin pattern.";
+    repoKits = opt (t.attrsOf (t.attrsOf t.anything)) { } "Repo kits for repositories with no pot-kits of their own, by origin pattern; for one with pot-kits, an entry adds to its own kit.";
     inspect = opt (t.attrsOf t.anything) { } "inspect.home: what pot inspect reads in ~ (replaces [ \"~/src\" ]).";
     limits = opt (t.attrsOf (t.either t.str t.int)) { } "The resource scope of runs without a terminal (a systemd user scope): { memoryMax = \"50%\"; tasksMax = 2048; } (these are the defaults).";
     clones = opt (t.attrsOf (t.either t.str t.int)) { } "Dispatch clones kept: { keepDays = 14; maxSize = \"20G\"; } (the defaults). pot discards only clones that are fetched, discarded or have no commits.";

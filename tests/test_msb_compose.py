@@ -516,6 +516,29 @@ class Gather(Tmp):
 
 
 class Callers(Tmp):
+    def listing(self, kit, overlay):
+        """pot grant's listing (all_kit_status) of one workspace: its perSystem kit and one repoKits match."""
+        r = mac_root(self.tmp)
+        w = {"id": "repo:example.com/o/r", "top": "/x", "repoKit": {"manifest": kit, "file": "flake.nix (perSystem)"},
+             "rootRepoKits": [(overlay, 'programs.pot.repoKits."example.com/o/r"')], "scions": [], "source": None}
+        with mock.patch.object(pot, "workspace_facts", return_value=[w]), mock.patch.object(pot, "narrowed"), \
+                mock.patch.object(pot, "repo_of", return_value={"top": "/x"}), \
+                mock.patch.object(pot, "load_grants", return_value=(C.parse_grants(None), "")):
+            h = host_of(r)
+            h.machine = "m1"
+            return [s for s in pot.all_kit_status(h, r, "work", {}) if s["kit"] == w["id"]]
+
+    def test_grant_listing_merged_repo_kit(self):
+        # a 1.2 kit with a hook, and a version-less repoKits entry: listed at 1.2, with the entry's request
+        kit = {"version": "1.2", "commands": {"nb": {"program": "/nix/store/x-nb/bin/nb", "hook": "pre-commit"}}}
+        [st] = self.listing(kit, {"requests": {"network": ["x.org"]}})
+        self.assertIn("network x.org:443", st["requests"])
+        # each manifest is checked as written, as at run start: 1.0's fixedDirs in a 1.2 kit is refused
+        bad = dict(kit, commands={"nb": {"program": "/nix/store/x-nb/bin/nb", "fixedDirs": {"~/.a": "~/.a"}}})
+        with self.assertRaisesRegex(C.KitError, r"^flake\.nix \(perSystem\) \(repo:example\.com/o/r\): commands\.nb\.fixedDirs "
+                                    r"is not a command field"):
+            self.listing(bad, {})
+
     def test_grant_listing_and_recipe(self):
         r = mac_root(self.tmp, contexts={"vm": {"extends": "dispatch", "backend": "msb"}})
         h = host_of(r)
