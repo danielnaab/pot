@@ -157,8 +157,13 @@ class Hangup(unittest.TestCase):
         # up, and so is pot (here the session leader; at a shell, through the shell's own hang-up)
         def close(p, fd, c):
             os.close(fd)
-            os.killpg(c, signal.SIGHUP)
-            os.kill(p, signal.SIGHUP)
+            # closing the terminal may already have hung up and ended the command's group, or pot: a signal to one
+            # that is gone is no error (it raced the kernel's own hang-up)
+            for send, target in ((os.killpg, c), (os.kill, p)):
+                try:
+                    send(target, signal.SIGHUP)
+                except ProcessLookupError:
+                    pass
         st, _ = self.under_pty(close)
         self.assert_ended(128 + signal.SIGHUP)
 
