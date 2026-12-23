@@ -622,7 +622,9 @@ A kit with a stale grant affects only the runs its requests apply to: they promp
   `{ run; description; }` recipes. A 1.0 kit that gives `fixedDirs`, `skillDirs`, `realDirs` or `memory` counts as
   1.1, alone or merged (`fixedDirs` and `memory` are read as `dirs`). One conflict stops the run and `pot grant`:
   a 1.0 kit that gives one of them, merged with a 1.1 or 1.2 kit, is refused:
-  `OLD: commands.NAME.FIELD is kit 1.0's, and NEW is kit VERSION: write it as commands.NAME.dirs (version = "1.1")`.
+  `OLD: commands.NAME.FIELD is kit 1.0's, and NEW is kit VERSION: write it as commands.NAME.dirs (version = "1.1")`,
+  or, for `skillDirs` or `realDirs` without `fixedDirs` (alone they give no dirs), `…: remove it (without fixedDirs
+  it gives no dirs)`.
 
 ### Identity
 

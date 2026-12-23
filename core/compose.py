@@ -2059,11 +2059,15 @@ def merged_version(ms):
     newest, newest_f = max(vers, key=lambda vf: KIT_VERSIONS.index(vf[0]))
     out = newest
     for (m, f), (v, _) in zip(ms, vers):
-        old = sorted(f"commands.{n}.{k}" for n, c in (m.get("commands") or {}).items() if isinstance(c, dict)
+        old = sorted((n, k) for n, c in (m.get("commands") or {}).items() if isinstance(c, dict)
                      for k in OLD_DIR_FIELDS if c.get(k)) if v == "1.0" else []
         if old and newest != "1.0":
-            raise KitError(f"{f}: {old[0]} is kit 1.0's, and {newest_f} is kit {newest}: "
-                           f"write it as {old[0].rsplit('.', 1)[0]}.dirs (version = \"1.1\")")
+            n, k = old[0]
+            c = m["commands"][n]
+            # skillDirs and realDirs only qualify fixedDirs: alone they give no dirs, so there is nothing to rewrite
+            fix = f"write it as commands.{n}.dirs (version = \"1.1\")" if c.get("fixedDirs") or c.get("memory") \
+                else "remove it (without fixedDirs it gives no dirs)"
+            raise KitError(f"{f}: commands.{n}.{k} is kit 1.0's, and {newest_f} is kit {newest}: {fix}")
         if old:
             out = "1.1"
     return out

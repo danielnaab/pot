@@ -679,6 +679,15 @@ class MergeVersion(unittest.TestCase):
                                     r"is kit 1\.0's, and flake\.nix \(perSystem\) is kit 1\.2: write it as commands\.nb\.dirs "
                                     r'\(version = "1\.1"\)$'):
             self.compose(self.kit12(), old)
+        # skillDirs or realDirs alone give no dirs: the remedy is to remove them
+        for f in ("skillDirs", "realDirs"):
+            with self.assertRaisesRegex(C.KitError, rf"^g\.nix: commands\.nb\.{f} is kit 1\.0's, and f\.nix is kit 1\.2: "
+                                        r"remove it \(without fixedDirs it gives no dirs\)$"):
+                C.merge_manifests([(self.kit12(), "f.nix"), ({"commands": {"nb": {f: ["~/.a"]}}}, "g.nix")])
+        # with fixedDirs beside them, the first field named is fixedDirs, and dirs is the remedy
+        with self.assertRaisesRegex(C.KitError, r"commands\.nb\.fixedDirs is kit 1\.0's, .*: write it as commands\.nb\.dirs"):
+            C.merge_manifests([(self.kit12(), "f.nix"),
+                               ({"commands": {"nb": {"fixedDirs": {"~/.a": "~/.a"}, "skillDirs": ["x"]}}}, "g.nix")])
         # an empty dir field is no conflict (only a given one counts)
         self.compose(self.kit12(), {"commands": {"nb": {"fixedDirs": {}}}})
         for newer in (self.kit12(), {"version": "1.1", "commands": {"nb": {"dirs": {"~/.b": {}}}}}):
