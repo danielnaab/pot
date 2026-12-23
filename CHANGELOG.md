@@ -23,10 +23,13 @@ v2.14.0's `sandbox` on).
   (its flake's `perSystem` `kit`) with the root's matching `programs.pot.repoKits` entries dropped `version`, so the
   merged kit was read as 1.0, and a repository whose kit uses a 1.2 field was refused at run start:
   `flake.nix (perSystem) + programs.pot.repoKits."github.com/OWNER/notebook-kit" (repo:github.com/OWNER/notebook-kit): commands.nb-pre-commit.hook is not a command field`.
-  A 1.0 kit's `fixedDirs`, `skillDirs`, `realDirs` or `memory` with any matching entry was refused too. The merged
-  kit is now read at the newest version among the kits it merges, and a 1.0 kit's dir fields count as 1.1. One
-  conflict stays an error, naming both kits: a 1.0 kit that uses those dir fields merged with a 1.1 or 1.2 kit.
-  Digests and grants do not change ([Merge rules](docs/reference/pot.md#merge-rules), [kit/1](contracts/kit-1.md#compatibility)).
+  `pot grant` refused it the same way. A 1.0 repo kit that uses `fixedDirs`, `skillDirs`, `realDirs` or `memory`
+  was refused at run start too, alone or with a matching entry (they are read as `dirs`, then checked as 1.0). The
+  merged kit is now read at the newest version among the kits it merges, and a 1.0 kit's dir fields count as 1.1.
+  One conflict stays an error, naming both kits: a 1.0 kit that uses those dir fields merged with a 1.1 or 1.2 kit.
+  A recipe given as a line in one kit and as `{ run; }` in another is `recipes.NAME has two values` (it was a crash
+  in one order). Digests and grants do not change ([Merge rules](docs/reference/pot.md#merge-rules),
+  [kit/1](contracts/kit-1.md#compatibility)).
 
 ## v0.14.0 - 2026-12-18
 

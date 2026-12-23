@@ -2052,12 +2052,15 @@ def merged_version(ms):
     """The version a merged repo kit is read at: the newest of its manifests' (each checked as kit_version does).
     A 1.0 manifest whose commands use 1.0's dir fields counts as 1.1, as normalise_kit reads them as dirs; with a
     1.1 or newer manifest in the merge, they are a conflict."""
+    for m, f in ms:
+        if not isinstance(m, dict):
+            raise KitError(f"{f}: a kit is an attribute set")
     vers = [(kit_version(m, f), f) for m, f in ms]
     newest, newest_f = max(vers, key=lambda vf: KIT_VERSIONS.index(vf[0]))
     out = newest
     for (m, f), (v, _) in zip(ms, vers):
         old = sorted(f"commands.{n}.{k}" for n, c in (m.get("commands") or {}).items() if isinstance(c, dict)
-                     for k in OLD_DIR_FIELDS if k in c) if v == "1.0" else []
+                     for k in OLD_DIR_FIELDS if c.get(k)) if v == "1.0" else []
         if old and newest != "1.0":
             raise KitError(f"{f}: {old[0]} is kit 1.0's, and {newest_f} is kit {newest}: "
                            f"write it as {old[0].rsplit('.', 1)[0]}.dirs (kit 1.1)")
@@ -2068,11 +2071,14 @@ def merged_version(ms):
 
 def merge_manifests(ms):
     """A repo kit from its perSystem `kit` and the root's repoKits matches, each as written: union of lists, M2
-    for values, normalised (normalise_kit), at the newest version of the merged ones (merged_version)."""
-    if len(ms) <= 1:
-        return normalise_kit(ms[0][0]) if ms else {}
+    for values, normalised (normalise_kit), at the newest version of the merged ones (merged_version). One
+    manifest is only normalised, at that version."""
+    if not ms:
+        return {}
     ver = merged_version(ms)
     ms = [(normalise_kit(m), f) for m, f in ms]
+    if len(ms) == 1:
+        return {**ms[0][0], "version": ver} if ver != "1.0" else ms[0][0]
     out = {"version": ver} if ver != "1.0" else {}
     for m, f in ms:
         for k, v in m.items():
@@ -2086,6 +2092,8 @@ def merge_manifests(ms):
                     if isinstance(vv, list):
                         cur[kk] = cur.get(kk, []) + [x for x in vv if x not in cur.get(kk, [])]
                     elif isinstance(vv, dict):
+                        if not isinstance(cur.setdefault(kk, {}), dict):
+                            raise KitError(f"{f}: {k}.{kk} has two values")
                         for kkk, vvv in vv.items():
                             if kkk in cur.setdefault(kk, {}) and cur[kk][kkk] != vvv:
                                 raise KitError(f"{f}: {k}.{kk}.{kkk} has two values")
