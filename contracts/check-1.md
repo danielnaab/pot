@@ -11,7 +11,7 @@ sees the same result on every machine the notes reach.
 | | |
 |---|---|
 | Version | 1: the `contract` field, `"check/1"`, and the notes ref's suffix `check-1` |
-| Producer | pot's host side, at the end of a run of a recipe that `produces = "check/1"` (kit 1.3), from the release that adds it |
+| Producer | pot's host side, at the end of a run of a recipe that `produces = "check/1"` (kit 1.3), since 0.15.0 |
 | Reader | grove (`check.failed`, `check.unrun`), any program that reads git notes |
 | Owner | pot |
 | Schema | [check-1.schema.json](check-1.schema.json) (JSON Schema 2020-12): one line |
