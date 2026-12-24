@@ -35,7 +35,8 @@ that readers find it by name alone, anywhere in the tree. A repository whose kit
 
 - **`producer`**: informational, never trusted. A file that differs only in `producer.version` is current, so a pot
   release alone does not rewrite it.
-- **`exports`**: one entry per recipe in `kits.just`, sorted by `name`. Names are unique, as in `kits.just`.
+- **`exports`**: one entry per recipe the bundle's kits declare; a producer's own recipes in `kits.just` are not
+  exports. Sorted by `name`. Names are unique, as in `kits.just`.
 - No timestamp, no store path and no commit: regenerating unchanged kits gives the same bytes (sorted keys, two-space
   indent, a trailing newline). Its subject is the commit that holds it.
 
@@ -87,6 +88,6 @@ with recipes but none that produces a fact. `invalid/` holds documents the schem
 
 - The repository facts design, step 2 (potting-shed, `2026-12-24-commit-facts/design.md`): why a generated
   document and not a config file
-- [kit/1: Recipes](kit-1.md#recipes), [pot-kits/1](pot-kits-1.md): `kits.just`, which this mirrors
+- [kit/1: Recipes](kit-1.md#recipes), [pot-kits/1](pot-kits-1.md): `kits.just`, whose kit recipes this mirrors
 - The ecosystem exports design (potting-shed, `2026-11-23-ecosystem-exports`): kit 1.3's `params` and their closed
   type set
