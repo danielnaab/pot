@@ -3077,7 +3077,7 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
     """check/1's writer (contracts/check-1.md), for after_event: called with the backend's after event, before it is
     logged. It writes the note's line into the repository dispatch ran from (never the clone) on the base's tree, and
     returns {} then, else {"no_fact": WHY}, when in doubt: interrupted (interrupted_run), not started (the backend
-    never ran its sandbox), head unknown (a backend that cannot report the clone's HEAD: msb), head moved (the staged
+    never ran its sandbox), submodules missing (a gitlink with no checkout in the clone), head unknown (a backend that cannot report the clone's HEAD: msb), head moved (the staged
     HEAD is not the base), write failed (said on stderr too). A clone is clean by construction: never dirty."""
     # the backend's kind from the root (select_backend refuses a name it lacks); none known: no line
     kind = ((host.root.get("backends") or {}).get(sev.get("backend")) or {}).get("kind")
@@ -3090,6 +3090,9 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
             # bubblewrap and Seatbelt write status only once they ran the sandbox: none, the backend failed before it
             # (a failure inside bwrap, sandbox-exec or env, before the command's exec, is still read as its exit)
             return {"no_fact": "not started"}
+        if cinfo.get("missing"):
+            # a gitlink of the base's tree with no checkout in the clone (one the source never checked out, a nested one)
+            return {"no_fact": "submodules missing"}
         if kind not in HEAD_STAGED:
             # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: HEAD is not known
             return {"no_fact": "head unknown"}

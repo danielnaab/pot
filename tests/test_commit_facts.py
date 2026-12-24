@@ -243,6 +243,12 @@ class CheckFact(Repo):
         self.assertEqual(self.fact(status=1, backend="container")({}), {"no_fact": "not started"})
         self.assertIsNone(self.note())
 
+    def test_submodules_missing(self):
+        self.stage(self.base)
+        self.cinfo["missing"] = ["mid/inner"]
+        self.assertEqual(self.fact()({}), {"no_fact": "submodules missing"})
+        self.assertIsNone(self.note())
+
     def test_a_backend_the_root_does_not_name(self):
         self.stage(self.base)
         self.assertEqual(self.fact(backend="nosuch")({}), {"no_fact": "head unknown"})

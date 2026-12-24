@@ -545,6 +545,7 @@
               "head unknown",
               "interrupted",
               "not started",
+              "submodules missing",
               "write failed"
             ]
           }

@@ -502,6 +502,8 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
     write `status` only once they ran bwrap, sandbox-exec or the container engine), or the command could not be run
     (126, 127). A failure inside the sandbox or the engine's own run, before the command's exec, is the command's
     `fail`;
+  - `submodules missing`: a gitlink of the base's tree has no checkout in the clone: a submodule the repository
+    never checked out, or a nested one (a clone checks out the first level only);
   - `head unknown`: the backend cannot report the clone's `HEAD`. msb's bundle leaves `HEAD` out when the base
     holds it, so under msb pot writes no line at all;
   - `head moved`: the staged `refs/pot/head` is not the base (bubblewrap, Seatbelt and the container stage `HEAD`
