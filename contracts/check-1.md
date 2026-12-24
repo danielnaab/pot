@@ -50,8 +50,8 @@ and runs/2's `after` event, logged after pot's attempt, gains `no_fact`:
 | `no_fact` | when |
 |---|---|
 | `dirty` | the workspace was not clean at the start (never a clone's) |
-| `interrupted` | pot passed the run a hang-up or `SIGTERM`, or a ^C ended it: pot got `SIGINT`, or the command exited 130 (at a terminal the run is its own foreground group, so the command gets the ^C, not pot) |
-| `not started` | the backend failed before the command started |
+| `interrupted` | pot passed the run a hang-up or `SIGTERM`, or a ^C ended it: pot got `SIGINT`, or the command ended of `SIGHUP`, `SIGINT` or `SIGTERM` (129, 130, 143). At a terminal the run is its own foreground group, so the command gets the ^C, not pot: a command that catches it and exits with another status is read as its own exit |
+| `not started` | the backend failed before it started the sandbox, or the command could not be run (126, 127) |
 | `head unknown` | the backend cannot report the clone's `HEAD` when the run ends |
 | `head moved` | the clone's `HEAD` is not the base when the run ends |
 | `write failed` | pot could not write the note (it also says why on stderr), or the run's `after` was completed later by a reader (pot writes a note only at the run's own end) |
@@ -59,9 +59,10 @@ and runs/2's `after` event, logged after pot's attempt, gains `no_fact`:
 A `lost` or `stopped` run writes nothing.
 
 **What each backend can tell.** Only bubblewrap passes a hang-up or `SIGTERM` on to the command; under another
-backend pot ends at once and the run is `lost`. Bubblewrap and Seatbelt write the run's status only once the command
-started, so pot tells `not started` apart there; under the container backend it cannot, and a failure before the
-command starts is recorded as the command's `fail`. Bubblewrap, Seatbelt and the container stage the clone's `HEAD`
+backend pot ends at once and the run is `lost`. Bubblewrap and Seatbelt write the run's status only once they ran
+the sandbox (bwrap, sandbox-exec), so pot tells a failure before that apart there; a failure inside the sandbox's own
+setup, before the command's exec, is recorded as the command's exit (a `fail`), as is any such failure under the
+container backend, which pot cannot tell apart. Bubblewrap, Seatbelt and the container stage the clone's `HEAD`
 whatever it is. msb's bundle (`HEAD --branches --not BASE`) leaves `HEAD` out when the base holds it, so pot cannot
 tell `HEAD` at the base from `HEAD` moved back onto an older commit: under msb, until it reports the clone's `HEAD`,
 pot writes no line (`head unknown`). Daniel, 2026-12-24.
