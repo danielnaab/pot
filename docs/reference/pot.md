@@ -495,20 +495,24 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
 - **No line when in doubt:** a line is a verdict on the tree. The `after` event then has `no_fact`
   ([runs/2](../../contracts/runs-2.md)):
   - `interrupted`: pot passed the run a hang-up or `SIGTERM` (a closed pane is not a verdict; bubblewrap only, since
-    under another backend pot ends at once and the run reads `lost`), or a ^C ended it (pot got it, or the command
-    exited 130, SIGINT's status: at a terminal the run is its own foreground group, so the command gets the ^C);
-  - `not started`: the backend failed before the command started (bubblewrap and Seatbelt write `status` only once
-    it ran; under the container backend pot cannot tell, and such a failure is a `fail`);
+    under another backend pot ends at once and the run reads `lost`), or a ^C ended it: pot got it, or the command
+    ended of `SIGHUP`, `SIGINT` or `SIGTERM` (129, 130, 143). At a terminal the run is its own foreground group, so
+    the command gets the ^C: one that catches it and exits with another status is read as its own exit;
+  - `not started`: the backend failed before it ran the sandbox (bubblewrap and Seatbelt write `status` only once
+    they ran bwrap or sandbox-exec), or the command could not be run (126, 127). A failure inside the sandbox's own
+    setup, and any such failure under the container backend, is the command's `fail`;
   - `head unknown`: the backend cannot report the clone's `HEAD`. msb's bundle leaves `HEAD` out when the base
     holds it, so under msb pot writes no line at all;
   - `head moved`: the staged `refs/pot/head` is not the base (bubblewrap, Seatbelt and the container stage `HEAD`
     always: none is an unborn `HEAD`, moved too);
-  - `write failed`: the note could not be written. A failed write also says why on stderr:
-  `pot: run 1ac1: no check/1 note: WHY` (git's first error line, such as a held `refs/notes/facts/check-1.lock`; `refs/notes/facts/check-1 kept moving: 10 attempts lost to other writers`; or `the run's staging failed, so the HEAD it left
-  is not known`; or `its after event is pending (pot runs RID completes it)`). A signing key that waits for a
-  passphrase gets no stdin: git's call ends after 120 seconds, and the write failed. A `lost` or `stopped` run
-  writes nothing, and an `after` that `pot runs` completed later (`recovered`) has `no_fact` `write failed`: pot
-  writes a note only at the run's own end.
+  - `write failed`: the note could not be written. It also says why on stderr, `pot: run 1ac1: no check/1 note:
+    WHY`: git's first error line (such as a held `refs/notes/facts/check-1.lock`), `refs/notes/facts/check-1 kept
+    moving: 10 attempts lost to other writers`, `the run's staging failed, so the HEAD it left is not known`, or `its
+    after event is pending (pot runs RID completes it)`. A signing key that waits for a passphrase gets no stdin:
+    git's call ends after 120 seconds, and the write failed.
+
+  A `lost` or `stopped` run writes nothing, and an `after` that `pot runs` completed later (`recovered`) has
+  `no_fact` `write failed`: pot writes a note only at the run's own end.
 - **Append only.** The new note is the old one plus a line, so the lines of several runs and hosts stay; another
   writer that moved the ref first makes pot read it again and append again.
 - **Signed** as your commits are: when `commit.gpgsign` is true in the repository, pot builds the notes commit itself

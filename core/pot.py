@@ -3061,10 +3061,11 @@ HEAD_STAGED = ("bwrap", "seatbelt", "container")
 
 
 def interrupted_run(relay, got_int, status):
-    """check/1's interrupted: pot passed the run a hang-up or SIGTERM (relay.sent), pot itself got a ^C, or the
-    command ended with 130, SIGINT's status (at a terminal the run is its own foreground group, so pot never gets the
-    ^C: the command does, and dies of it, or exits 130 as a shell's convention says)."""
-    return bool(relay and relay.sent) or bool(got_int) or status == 130
+    """check/1's interrupted: pot passed the run a hang-up or SIGTERM (relay.sent), pot got a ^C (when it is in the
+    terminal's foreground group), or the command ended of SIGHUP, SIGINT or SIGTERM (129, 130, 143). At a terminal the
+    run is its own foreground group, so the ^C goes to the command, not pot; a command that catches it and exits with
+    another status is read as its own exit."""
+    return bool(relay and relay.sent) or bool(got_int) or status in (129, 130, 143)
 
 
 def utc_of(local_iso):
@@ -3075,15 +3076,19 @@ def utc_of(local_iso):
 def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
     """check/1's writer (contracts/check-1.md), for after_event: called with the backend's after event, before it is
     logged. It writes the note's line into the repository dispatch ran from (never the clone) on the base's tree, and
-    returns {} then, else {"no_fact": WHY}: interrupted (pot passed a hang-up or SIGTERM on), head moved (the run's HEAD,
-    as staged, is not the base), write failed (said on stderr too). A clone is clean by construction: never dirty."""
-    kind = ((host.root.get("backends") or {}).get(sev.get("backend")) or {}).get("kind") or sev.get("backend")
+    returns {} then, else {"no_fact": WHY}, when in doubt: interrupted (interrupted_run), not started (the backend
+    never ran its sandbox), head unknown (a backend that cannot report the clone's HEAD: msb), head moved (the staged
+    HEAD is not the base), write failed (said on stderr too). A clone is clean by construction: never dirty."""
+    # the backend's kind from the root (select_backend refuses a name it lacks); none known: no line
+    kind = ((host.root.get("backends") or {}).get(sev.get("backend")) or {}).get("kind")
 
     def fact(ev):
         if interrupted:
             return {"no_fact": "interrupted"}
-        if kind in STATUS_AFTER_START and not os.path.exists(os.path.join(rundir, "status")):
-            # bubblewrap and Seatbelt write status only once the command ran: none, the backend failed before it
+        if xev["status"] in (126, 127) or (kind in STATUS_AFTER_START and not os.path.exists(os.path.join(rundir, "status"))):
+            # 126, 127: the command could not be run (not executable, not found)
+            # bubblewrap and Seatbelt write status only once they ran the sandbox: none, the backend failed before it
+            # (a failure inside bwrap, sandbox-exec or env, before the command's exec, is still read as its exit)
             return {"no_fact": "not started"}
         if kind not in HEAD_STAGED:
             # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: HEAD is not known

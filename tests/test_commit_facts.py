@@ -127,7 +127,8 @@ class Repo(unittest.TestCase):
             f.write("0")        # bubblewrap's and Seatbelt's: the command ran
         self.clone = os.path.join(self.rundir, "clone")
         git(self.tmp, "clone", "-q", self.src, self.clone)
-        self.host = types.SimpleNamespace(git="git", machine="hostx", root={}, home="/h")
+        self.host = types.SimpleNamespace(git="git", machine="hostx", home="/h",
+                                          root={"backends": {k: {"kind": k} for k in ("bwrap", "seatbelt", "container", "msb")}})
         self.cinfo = {"base": self.base, "branch": "main", "path": self.clone, "source": self.src}
         self.plan = {"argv": ["nk-gate", "--mode", "pass"], "kit": "scions.nkp", "export": "gate",
                      "values": {"mode": "pass"}, "params_digest": C.params_digest({"mode": "pass"}), "produces": "check/1"}
@@ -229,6 +230,23 @@ class CheckFact(Repo):
         self.assertEqual(self.fact(backend="vm")({}), {"no_fact": "head unknown"})
         self.assertEqual(self.fact(backend="bubblewrap")({}), {})
 
+    def test_a_command_that_could_not_run(self):
+        self.stage(self.base)
+        for s in (126, 127):
+            self.assertEqual(self.fact(status=s)({}), {"no_fact": "not started"})
+        self.assertIsNone(self.note())
+
+    def test_the_container_cannot_tell_a_start_apart(self):
+        # no status file there is no sign: the container's run goes on to the HEAD check, and its exit is a verdict
+        os.remove(os.path.join(self.rundir, "status"))
+        self.stage(self.base)
+        self.assertEqual(self.fact(status=1, backend="container")({}), {})
+        self.assertEqual(json.loads(self.note())["outcome"], "fail")
+
+    def test_a_backend_the_root_does_not_name(self):
+        self.stage(self.base)
+        self.assertEqual(self.fact(backend="nosuch")({}), {"no_fact": "head unknown"})
+
     def test_a_backend_that_never_started_the_command(self):
         os.remove(os.path.join(self.rundir, "status"))
         self.stage(self.base)
@@ -240,7 +258,8 @@ class CheckFact(Repo):
         relay = types.SimpleNamespace(sent={1})
         self.assertTrue(pot.interrupted_run(relay, [], 0))
         self.assertTrue(pot.interrupted_run(None, [2], 0))
-        self.assertTrue(pot.interrupted_run(None, [], 130))
+        for s in (129, 130, 143):
+            self.assertTrue(pot.interrupted_run(None, [], s))
         self.assertFalse(pot.interrupted_run(types.SimpleNamespace(sent=set()), [], 7))
 
     def test_bwrap_stages_head_always(self):
