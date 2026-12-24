@@ -542,7 +542,9 @@
             "enum": [
               "dirty",
               "head moved",
+              "head unknown",
               "interrupted",
+              "not started",
               "write failed"
             ]
           }

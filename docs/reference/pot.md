@@ -492,13 +492,18 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
 
 - **When.** Host code writes the line after the run's `exit` is logged and before its `after` event; the run itself
   never touches the notes ref. A clone is clean at its base, so the result is a fact about that tree.
-- **No line** when the run's `HEAD` moved (the staged `refs/pot/head` is not the base; under bubblewrap, which stages
-  `HEAD` always, none is an unborn `HEAD` and moved too; msb's bundle leaves `HEAD` out when the base holds it, so
-  there none is taken as the base, and a `HEAD` that moved back onto a commit the base holds, or to an unborn branch,
-  is not seen), when pot passed the run a
-  hang-up or `SIGTERM` (a closed pane is not a verdict; bubblewrap only, since under another backend pot ends at
-  once and the run reads `lost`), or when the write failed. The `after` event then has `no_fact`: `head moved`,
-  `interrupted` or `write failed` ([runs/2](../../contracts/runs-2.md)). A failed write also says why on stderr:
+- **No line when in doubt:** a line is a verdict on the tree. The `after` event then has `no_fact`
+  ([runs/2](../../contracts/runs-2.md)):
+  - `interrupted`: pot passed the run a hang-up or `SIGTERM` (a closed pane is not a verdict; bubblewrap only, since
+    under another backend pot ends at once and the run reads `lost`), or a ^C ended it (pot got it, or the command
+    exited 130, SIGINT's status: at a terminal the run is its own foreground group, so the command gets the ^C);
+  - `not started`: the backend failed before the command started (bubblewrap and Seatbelt write `status` only once
+    it ran; under the container backend pot cannot tell, and such a failure is a `fail`);
+  - `head unknown`: the backend cannot report the clone's `HEAD`. msb's bundle leaves `HEAD` out when the base
+    holds it, so under msb pot writes no line at all;
+  - `head moved`: the staged `refs/pot/head` is not the base (bubblewrap, Seatbelt and the container stage `HEAD`
+    always: none is an unborn `HEAD`, moved too);
+  - `write failed`: the note could not be written. A failed write also says why on stderr:
   `pot: run 1ac1: no check/1 note: WHY` (git's first error line, such as a held `refs/notes/facts/check-1.lock`; `refs/notes/facts/check-1 kept moving: 10 attempts lost to other writers`; or `the run's staging failed, so the HEAD it left
   is not known`; or `its after event is pending (pot runs RID completes it)`). A signing key that waits for a
   passphrase gets no stdin: git's call ends after 120 seconds, and the write failed. A `lost` or `stopped` run

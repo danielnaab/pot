@@ -43,7 +43,9 @@ v2.14.0's `sandbox` on).
   a recipe that produces `check/1` ends, pot's host side appends one line (pass or fail, the export, its kit, the
   params digest, the host, the run, its UTC times) to the note on the base commit's tree in
   `refs/notes/facts/check-1` of the repository dispatch ran from, never the clone: after the `exit` is logged,
-  append only, signed when `commit.gpgsign` is true, never pushed (grove pushes). No line when the run's `HEAD`
+  append only, signed when `commit.gpgsign` is true, never pushed (grove pushes). No line when in doubt: under
+  msb, which cannot report the clone's `HEAD`; when the backend never started the command; when the run was
+  interrupted (a hang-up, `SIGTERM`, ^C or exit 130); when the run's `HEAD`
   moved (the staged `refs/pot/head` is not the base; under bubblewrap none is a moved `HEAD` too), when pot passed it
   a hang-up or `SIGTERM`, or when the write failed (then on stderr: `pot: run RID: no check/1 note: WHY`: git's first
   error line, `the run's staging failed, so the HEAD it left is not known`, or `its after event is pending (pot runs
@@ -57,8 +59,9 @@ v2.14.0's `sandbox` on).
 - **runs/2: `export`, `params_digest`, `produces` and `subject` on a recipe run's `start` event, and `no_fact` on its
   `after` event** ([runs/2](contracts/runs-2.md)). A `pot dispatch --recipe` run's `start` names the recipe and the
   digest of its params after defaults, and for a gate the contract it produces and the base's full commit and tree;
-  the `after` event, logged after pot's attempt at the note, says why there is none: `head moved`, `interrupted` or
-  `write failed` (also when `pot runs` completes the `after` event later: pot writes a note only at the run's own
+  the `after` event, logged after pot's attempt at the note, says why there is none: `interrupted` (a hang-up,
+  `SIGTERM` or ^C, or exit 130), `not started` (the backend failed before the command started), `head unknown`
+  (msb, whose bundle cannot say where `HEAD` is: no line there), `head moved` or `write failed` (also when `pot runs` completes the `after` event later: pot writes a note only at the run's own
   end). A recipe run stopped for a grant (125) names its export too. These are keys added within runs/2, which stays
   version 2: the record is unchanged.
 - **`exports` is a verb,** so mkRoot refuses a context of that name: `pot: mkRoot: a context may not be named like a

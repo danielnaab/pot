@@ -123,6 +123,8 @@ class Repo(unittest.TestCase):
         self.tree = git(self.src, "rev-parse", "HEAD^{tree}")
         self.rundir = os.path.join(self.tmp, "runs", "5e1a")
         os.makedirs(self.rundir)
+        with open(os.path.join(self.rundir, "status"), "w") as f:
+            f.write("0")        # bubblewrap's and Seatbelt's: the command ran
         self.clone = os.path.join(self.rundir, "clone")
         git(self.tmp, "clone", "-q", self.src, self.clone)
         self.host = types.SimpleNamespace(git="git", machine="hostx", root={}, home="/h")
@@ -215,11 +217,31 @@ class CheckFact(Repo):
         self.assertIn("pot: run 5e1a: no check/1 note: the run's staging failed", err.getvalue())
         self.assertIsNone(self.note())
 
-    def test_an_empty_staging_is_a_head_at_the_base(self):
-        # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: an empty staging
-        git(self.tmp, "init", "-q", "--bare", os.path.join(self.rundir, "staging", "top.git"))
-        self.assertEqual(self.fact(backend="msb")({}), {})
-        self.assertEqual(json.loads(self.note())["outcome"], "pass")
+    def test_msb_cannot_tell_its_head(self):
+        # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: no line, ever, there
+        self.stage(self.base)
+        self.assertEqual(self.fact(backend="msb")({}), {"no_fact": "head unknown"})
+        self.assertIsNone(self.note())
+
+    def test_the_kind_comes_from_the_root(self):
+        self.host.root = {"backends": {"vm": {"kind": "msb"}, "bubblewrap": {"kind": "bwrap"}}}
+        self.stage(self.base)
+        self.assertEqual(self.fact(backend="vm")({}), {"no_fact": "head unknown"})
+        self.assertEqual(self.fact(backend="bubblewrap")({}), {})
+
+    def test_a_backend_that_never_started_the_command(self):
+        os.remove(os.path.join(self.rundir, "status"))
+        self.stage(self.base)
+        for b in ("bwrap", "seatbelt"):
+            self.assertEqual(self.fact(status=1, backend=b)({}), {"no_fact": "not started"})
+        self.assertIsNone(self.note())
+
+    def test_interrupted_by_a_signal_or_a_ctrl_c(self):
+        relay = types.SimpleNamespace(sent={1})
+        self.assertTrue(pot.interrupted_run(relay, [], 0))
+        self.assertTrue(pot.interrupted_run(None, [2], 0))
+        self.assertTrue(pot.interrupted_run(None, [], 130))
+        self.assertFalse(pot.interrupted_run(types.SimpleNamespace(sent=set()), [], 7))
 
     def test_bwrap_stages_head_always(self):
         # an empty staging under bwrap: an unborn or orphan HEAD, which ls-remote does not list

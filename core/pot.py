@@ -3054,6 +3054,19 @@ def recipe_start_keys(host, plan, cinfo):
     return keys
 
 
+# check/1's backends (by kind): those whose run folder has `status` only once the command started, and those whose
+# staging holds the clone's HEAD (refs/pot/head) whatever it is: upload-pack from the clone, bwrap's clone_after
+STATUS_AFTER_START = ("bwrap", "seatbelt")
+HEAD_STAGED = ("bwrap", "seatbelt", "container")
+
+
+def interrupted_run(relay, got_int, status):
+    """check/1's interrupted: pot passed the run a hang-up or SIGTERM (relay.sent), pot itself got a ^C, or the
+    command ended with 130, SIGINT's status (at a terminal the run is its own foreground group, so pot never gets the
+    ^C: the command does, and dies of it, or exits 130 as a shell's convention says)."""
+    return bool(relay and relay.sent) or bool(got_int) or status == 130
+
+
 def utc_of(local_iso):
     """An event's local time (now_iso) as check/1's UTC time, YYYY-MM-DDTHH:MM:SSZ."""
     return FX.utc(datetime.datetime.fromisoformat(local_iso).timestamp())
@@ -3064,18 +3077,25 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
     logged. It writes the note's line into the repository dispatch ran from (never the clone) on the base's tree, and
     returns {} then, else {"no_fact": WHY}: interrupted (pot passed a hang-up or SIGTERM on), head moved (the run's HEAD,
     as staged, is not the base), write failed (said on stderr too). A clone is clean by construction: never dirty."""
+    kind = ((host.root.get("backends") or {}).get(sev.get("backend")) or {}).get("kind") or sev.get("backend")
+
     def fact(ev):
         if interrupted:
             return {"no_fact": "interrupted"}
+        if kind in STATUS_AFTER_START and not os.path.exists(os.path.join(rundir, "status")):
+            # bubblewrap and Seatbelt write status only once the command ran: none, the backend failed before it
+            return {"no_fact": "not started"}
+        if kind not in HEAD_STAGED:
+            # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: HEAD is not known
+            return {"no_fact": "head unknown"}
         base = cinfo["base"]
         sd = staging_of(rundir)
         head = run_git(host, sd, "rev-parse", "--verify", "--quiet", "refs/pot/head^{commit}").stdout.strip() if sd else ""
         if not head and (sd is None or ev.get("fetch_failed")):
             err(f"pot: run {rid}: no check/1 note: the run's staging failed, so the HEAD it left is not known")
             return {"no_fact": "write failed"}
-        # bwrap stages HEAD always (none: an unborn or orphan HEAD, moved); msb's bundle (HEAD --branches --not BASE)
-        # leaves HEAD out when the base holds it, so there a staging with none is taken as HEAD at the base
-        if head != base and (head or sev.get("backend") != "msb"):
+        # these backends stage HEAD always (none: an unborn or orphan HEAD, moved)
+        if head != base:
             return {"no_fact": "head moved"}
         tree = (sev.get("subject") or {}).get("tree") or ""
         line = FX.check_line(VERSION, plan["export"], plan["kit"], plan["params_digest"], host.machine, rid,
@@ -3342,6 +3362,7 @@ def run(host, root, context, flags, cmd):
             os.write(wfd, b"1")
             os.close(wfd)
         started = time.time()
+        got_int = []        # a ^C at the terminal while the run went (check/1: interrupted)
         never = bool(sib and SIBLING_STOP)
         if never:
             status = 143        # the request went away while the sibling was being composed: never started
@@ -3359,6 +3380,9 @@ def run(host, root, context, flags, cmd):
             was = signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
                 bp = subprocess.Popen(runargv, env=scope.get("env"))
+                # 0.15.0: the backend took INT's ignoring with it; pot now notes a ^C (check/1: interrupted) and still
+                # goes on, as before
+                signal.signal(signal.SIGINT, lambda s, _f: got_int.append(s))
                 if relay:
                     relay.attach(bp, False)
                 status = bp.wait()
@@ -3370,7 +3394,7 @@ def run(host, root, context, flags, cmd):
         log(rundir, xev)
         # check/1 (0.15.0): a recipe that produces it gets its note after the exit is logged, before the after event,
         # which then says why there is none (no_fact)
-        fact = check_fact(host, rundir, rid, plan, cinfo, sev, xev, bool(relay and relay.sent)) \
+        fact = check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted_run(relay, got_int, status)) \
             if plan and plan.get("produces") == "check/1" and cinfo else None
         ev = after_event(bprog, rundir, fact=fact)
         if ev is None and fact:
