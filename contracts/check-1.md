@@ -44,8 +44,9 @@ Only for a result that is a fact about the tree:
 - the run ended with an `exit` event in [runs/2](runs-2.md), and pot passed it no hang-up or `SIGTERM` (a closed
   pane is not a verdict).
 
-Otherwise the run is logged as usual and no line is written; the run's log says why (runs/2's end gains `no_fact`:
-`dirty`, `head moved` or `interrupted`). A `lost` or `stopped` run writes nothing.
+Otherwise the run is logged as usual and no line is written; the run's log says why (runs/2's `after` event, logged
+after pot's attempt, gains `no_fact`: `dirty`, `head moved`, `interrupted`, or `write failed` when pot could not
+write the note, which it also says on stderr). A `lost` or `stopped` run writes nothing.
 
 ## How pot writes it
 
