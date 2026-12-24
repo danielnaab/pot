@@ -1,0 +1,48 @@
+{
+  "contract": "exports/1",
+  "exports": [
+    {
+      "command": "check",
+      "description": "The repository's gate",
+      "kit": "self",
+      "name": "gate",
+      "params": [],
+      "produces": "check/1"
+    },
+    {
+      "command": "meeting-kit",
+      "description": "Brief one meeting",
+      "kit": "scions.meeting-kit",
+      "name": "meeting-briefing",
+      "params": [
+        {
+          "default": true,
+          "description": "Print the briefing without writing it",
+          "flag": "--dry-run",
+          "name": "dry_run",
+          "options": null,
+          "pattern": null,
+          "position": null,
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": null,
+          "description": "The meeting's id",
+          "flag": "--meeting",
+          "name": "meeting",
+          "options": null,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+$",
+          "position": null,
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "produces": null
+    }
+  ],
+  "producer": {
+    "tool": "pot",
+    "version": "0.15.0"
+  }
+}

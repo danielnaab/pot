@@ -228,6 +228,35 @@ print(json.dumps(rec))' "$src/core" "$f")
   for f in "$dx"/invalid/*.json; do
     refuse "contracts: doctor/1 refuses invalid/$(basename "$f")" quiet valid "$ds" "$f"
   done
+  # check/1: a gate's result as a note line in refs/notes/facts/check-1 (repository facts, step 2)
+  local cs=contracts/check-1.schema.json cx=$src/contracts/fixtures/check-1
+  expect "contracts: check/1's schema is a 2020-12 schema" quiet jsv --check-metaschema "$src/$cs"
+  expect "contracts: check/1's notes validate, line by line" valid_lines "$cs" "$cx"/*.jsonl
+  expect "contracts: check/1's notes hold a pass, a fail, two hosts and a run with params" quiet \
+    jq -se 'any(.[]; .outcome == "pass") and any(.[]; .outcome == "fail") and ([.[].host] | unique | length > 1)
+      and any(.[]; .params_digest != "sha256-RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o=")' "$cx"/*.jsonl
+  expect "contracts: check/1's digest of no params is the digest of {}" test \
+    "$(py -c 'import base64, hashlib; print("sha256-" + base64.b64encode(hashlib.sha256(b"{}").digest()).decode())')" \
+    = "sha256-RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o="
+  expect "contracts: check/1 has invalid fixtures" test -n "$(find "$cx/invalid" -name '*.json')"
+  for f in "$cx"/invalid/*.json; do
+    refuse "contracts: check/1 refuses invalid/$(basename "$f")" quiet valid "$cs" "$f"
+  done
+  # exports/1: exports.facts.json, the kits' recipes for readers that do not evaluate Nix
+  local xs=contracts/exports-1.schema.json xx=$src/contracts/fixtures/exports-1
+  expect "contracts: exports/1's schema is a 2020-12 schema" quiet jsv --check-metaschema "$src/$xs"
+  expect "contracts: exports/1's fixtures validate" valid "$xs" "$xx"/*.json
+  expect "contracts: exports/1's fixtures hold a gate that produces check/1, a flag param and a submodule kit's recipe" quiet \
+    jq -se 'any(.[].exports[]; .produces == "check/1") and any(.[].exports[].params[]; .flag != null)
+      and any(.[].exports[]; .kit | startswith("scions."))' "$xx"/*.json
+  for f in "$xx"/*.json; do
+    expect "contracts: exports/1's $(basename "$f") is in its canonical form (sorted keys, two-space indent)" \
+      cmp -s "$f" <(jq -S --indent 2 . "$f")
+  done
+  expect "contracts: exports/1 has invalid fixtures" test -n "$(find "$xx/invalid" -name '*.json')"
+  for f in "$xx"/invalid/*.json; do
+    refuse "contracts: exports/1 refuses invalid/$(basename "$f")" quiet valid "$xs" "$f"
+  done
 }
 # runs_valid STATE CMD...: every line of every run log under STATE, and CMD's `runs --json --all`, validate against
 # runs/2's schemas (contracts/runs-2*.schema.json): what pot really wrote, in each section that runs it

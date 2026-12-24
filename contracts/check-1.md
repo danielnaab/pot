@@ -1,0 +1,113 @@
+---
+status: draft
+---
+# check/1: a gate's result at a commit, as a git note
+
+When a recipe that `produces = "check/1"` ends, pot's host side writes one line into a git note on the commit the
+run checked: whether the gate passed there, which run says so, and on which host. A program that shows a
+repository's state (grove) reads the notes instead of a CI service or pot's per-host run log, and sees the same
+result on every machine the notes reach.
+
+| | |
+|---|---|
+| Version | 1: the `contract` field, `"check/1"`, and the notes ref's suffix `check-1` |
+| Producer | pot's host side, at the end of a run of a recipe that `produces = "check/1"` (kit 1.3), from the release that adds it |
+| Reader | grove (`check.failed`, `check.unrun`), any program that reads a commit's notes |
+| Owner | pot |
+| Schema | [check-1.schema.json](check-1.schema.json) (JSON Schema 2020-12): one line |
+| Fixtures | [fixtures/check-1/](fixtures/check-1/) |
+
+## Where
+
+The note on the checked commit in `refs/notes/facts/check-1`, one of the repository facts notes refs
+(`refs/notes/facts/<name>-<major>`). The note is JSON Lines: one object per line, each line ending in `\n`, one line
+per run. The subject is the annotated commit; no line names it.
+
+pot writes the note locally and never pushes it. The tools that land a branch push `refs/notes/facts/*` with it; a
+reader fetches them into `refs/notes/remotes/<remote>/facts/*` and reads its local and remote refs together, so a
+fetch never overwrites a line that has not been pushed.
+
+## When pot writes a line
+
+Only for a result that is a fact about the commit:
+
+- the run's workspace is clean when the run starts (no change to a tracked file, no untracked file that is not
+  ignored, submodules included), and `HEAD` is the same commit when the run ends;
+- the run ended with an `exit` event in [runs/2](runs-2.md), and pot passed it no hang-up or `SIGTERM` (a closed
+  pane is not a verdict).
+
+Otherwise the run is logged as usual and no line is written; the run's log says why (runs/2's end gains `no_fact`:
+`dirty`, `head moved` or `interrupted`). A `lost` or `stopped` run writes nothing.
+
+## How pot writes it
+
+The run never touches the notes ref: host code writes it after the run's `exit` is logged.
+
+- **Append only.** The new note is the old note's bytes plus one line. A note is never rewritten, so two hosts' notes
+  join with `git notes merge -s cat_sort_uniq` without a conflict.
+- **Signed.** `git notes` cannot sign, so pot builds the notes commit itself: the note blob, the notes tree with git's
+  fan-out, a commit signed as the host signs its commits (`commit-tree -S`, from the repository's `user.signingkey`
+  and `gpg.format`; unsigned where it signs nothing), then `update-ref` with the old value. When another writer moved
+  the ref first, pot reads it again and appends again. The notes commit's message is
+  `check/1: EXPORT at SHORT (pass|fail), run RUN on HOST`.
+
+## Shape
+
+One line:
+
+```json
+{"contract":"check/1","producer":{"tool":"pot","version":"0.15.0"},"export":"gate","kit":"self","params_digest":"sha256-RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o=","host":"platform-vm","run":"7c1e","outcome":"pass","exit":0,"started_at":"2026-12-24T10:02:11Z","ended_at":"2026-12-24T10:03:40Z"}
+```
+
+| field | type | meaning |
+|---|---|---|
+| `contract` | `"check/1"` | |
+| `producer` | `{ tool, version }` | `pot` and its version; informational, never trusted |
+| `export` | string | the recipe's name, as [exports/1](exports-1.md) lists it |
+| `kit` | string | the kit that holds the recipe: `self` (the repo kit) or `scions.<name>`, as [pot-kits/1](pot-kits-1.md) names them |
+| `params_digest` | string | the params the run was given ([below](#params-digest)) |
+| `host` | string | the host's short hostname, as `pot doctor`'s `machine` |
+| `run` | string | the run's id in that host's run log (four hex digits, as [runs/2](runs-2.md)); `host` and `run` together name the run |
+| `outcome` | `"pass"` or `"fail"` | `pass` exactly when `exit` is 0 |
+| `exit` | integer | the run's exit status, as runs/2's `exit` event records it |
+| `started_at`, `ended_at` | string | UTC, `YYYY-MM-DDTHH:MM:SSZ`: the run's `start` and `exit` times |
+
+There is no `not run` value. A commit with no line for an export has not been checked there, and a reader says so.
+
+A time is allowed in a note line, unlike in a committed facts document: a note is an event beside the commit, and
+writing it never changes the commit.
+
+### Params digest
+
+`sha256-` and the base64 of the SHA-256 of the params' canonical JSON: an object of the values the run was given
+after defaults, keys sorted, no whitespace, UTF-8. A recipe with no params has the digest of `{}`,
+`sha256-RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o=`. runs/2's `start` event carries the same value as
+`params_digest`.
+
+## Reading
+
+- **Several lines are several runs.** A reader that wants one answer for (commit, `export`, `params_digest`) takes
+  the line with the latest `ended_at`, and may show the others (a fail on one host after a pass on another).
+- **A line that does not validate** is reported as invalid and gives no result; the note's other lines still count.
+- **The facts are the host's own.** Every field is what pot's host side observed; nothing comes from the run.
+  Provenance is the signed notes commit and the run in `host`'s log, not the line's `producer`.
+- A rebased or squashed commit has no notes, which is right: a new commit needs its own result.
+
+## Fixtures
+
+`pass.jsonl` is a note with one passing run; `hosts.jsonl` a note with a pass on one host and a later fail on
+another; `params.jsonl` a run of a recipe with params. `invalid/` holds lines the schema refuses: `pass` with a
+non-zero exit, a line that names its commit, and a `not run` outcome. `tests/run.sh contracts` validates them.
+
+## Compatibility
+
+- **Values are added, never fields,** within version 1. A reader takes a value it does not know (a new `kit` form) as
+  one it does not act on.
+- A new field, or a changed meaning, is `check/2`, in its own notes ref (`refs/notes/facts/check-2`).
+
+## Sources
+
+- The repository facts design, step 2 (potting-shed, `2026-12-24-commit-facts/design.md`): the decisions this
+  contract follows
+- [runs/2](runs-2.md): run ids, the `exit` event, `lost`
+- `git notes -h`, git 2.56.0: no signing option
