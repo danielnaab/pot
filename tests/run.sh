@@ -3178,6 +3178,7 @@ EOF
   gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
   expect "writes no line" test "$(git_ notes --ref "$note" show "$tree" | wc -l)" = 2
   expect "and its after event says why" jq -se 'map(select(.ev == "after"))[0].no_fact == "head moved"' "$work/nstate/runs/$gid/log.jsonl"
+  expect "as does its last line" holds "pot: run $gid: no check/1 note: head moved"
   # signing as the repository signs (commit.gpgsign; the tests' own git config turns it off): a key that is missing
   git_ config gpg.format ssh && git_ config user.signingkey "$work/no-such-key"
   GIT_CONFIG_VALUE_3=true ran "sibling: a gate whose note can't be signed" nb_ dispatch --recipe gate

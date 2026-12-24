@@ -70,6 +70,16 @@ class Missing(unittest.TestCase):
         git(src, "commit", "-qm", "a bare gitlink")
         self.assertEqual(self.clone(src)["missing"], ["vendored"])
 
+    def test_a_tree_git_cannot_list_is_missing(self):
+        src = self.repo("src", sub=self.repo("lib"))
+        self.assertIsNone(CL.gitlinks(GIT, src, "0" * 40))
+        real = CL.gitlinks
+        CL.gitlinks = lambda *a: None
+        try:
+            self.assertEqual(self.clone(src)["missing"], [".", "inner"])
+        finally:
+            CL.gitlinks = real
+
     def test_a_nested_one(self):
         mid = self.repo("mid", sub=self.repo("leaf"))
         src = os.path.join(self.d, "src")

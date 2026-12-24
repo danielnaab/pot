@@ -91,9 +91,12 @@ def submodules_at(gitbin, top, commit):
 
 
 def gitlinks(gitbin, repo, commit):
-    """Every gitlink in COMMIT's tree (mode 160000), by path, whether .gitmodules names it or not."""
-    out = git(gitbin, repo, "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", commit).stdout
-    return sorted(e.split("\t", 1)[1] for e in out.split("\0") if "\t" in e and e.startswith("160000 "))
+    """Every gitlink in COMMIT's tree (mode 160000), by path, whether .gitmodules names it or not; None when git
+    could not list the tree (no answer is never "no gitlinks")."""
+    r = git(gitbin, repo, "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", commit)
+    if r.returncode != 0:
+        return None
+    return sorted(e.split("\t", 1)[1] for e in r.stdout.split("\0") if "\t" in e and e.startswith("160000 "))
 
 
 def drop_heads(gitbin, repo, keep=None):
@@ -195,10 +198,12 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
         git(gitbin, dest, "submodule", "--quiet", "absorbgitdirs")
     # check/1: every gitlink of the base's tree that has no checkout here at its commit, nested ones included (a
     # clone checks out the first level only): a gate's result is no fact about a tree it did not see whole
-    missing = [p for p in gitlinks(gitbin, dest, base) if p not in checked]
+    top = gitlinks(gitbin, dest, base)
+    missing = ["."] if top is None else [p for p in top if p not in checked]     # ".": the base's tree, unlisted
     for s in scions:
         if s["path"] in checked:
-            missing += [f"{s['path']}/{p}" for p in gitlinks(gitbin, os.path.join(dest, s["path"]), s["commit"])]
+            inner = gitlinks(gitbin, os.path.join(dest, s["path"]), s["commit"])
+            missing += [s["path"]] if inner is None else [f"{s['path']}/{p}" for p in inner]
     return {"base": base, "branch": name, "path": dest, "scions": scions, "nested": nested,
             "objects": os.path.join(common, "objects"), "missing": sorted(missing)}
 

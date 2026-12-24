@@ -500,11 +500,12 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
     ended of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGKILL` (an OOM kill too) or `SIGTERM` (129, 130, 131, 137, 143). At a terminal the run is its own foreground group, so
     the command gets the ^C: one that catches it and exits with another status is read as its own exit;
   - `not started`: the backend failed before it ran the sandbox (bubblewrap, Seatbelt and the container backend
-    write `status` only once they ran bwrap, sandbox-exec or the container engine), or the command could not be run
-    (126, 127). A failure inside the sandbox or the engine's own run, before the command's exec, is the command's
+    write `status` only once they ran bwrap, sandbox-exec or the container engine), the container engine's own
+    failure (its exit 125), or the command could not be run (126, 127). A failure inside the sandbox or the engine's own run, before the command's exec, is the command's
     `fail`;
-  - `submodules missing`: a gitlink of the base's tree has no checkout in the clone: a submodule the repository
-    never checked out, or a nested one (a clone checks out the first level only);
+  - `submodules missing`: a submodule with no checkout in the clone (one never initialised in the repository's main
+    git dir, including one initialised only in a linked worktree, or a nested one). pot's clone does not yet check out
+    nested submodules, so a repository with nested submodules gets no check/1 line;
   - `head unknown`: the backend cannot report the clone's `HEAD`. msb's bundle leaves `HEAD` out when the base
     holds it, so under msb pot writes no line at all;
   - `head moved`: the staged `refs/pot/head` is not the base (bubblewrap, Seatbelt and the container stage `HEAD`
@@ -515,7 +516,9 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
     after event is pending (pot runs RID completes it)`. A signing key that waits for a passphrase gets no stdin:
     git's call ends after 120 seconds, and the write failed.
 
-  A `lost` or `stopped` run writes nothing, and an `after` that `pot runs` completed later (`recovered`) has
+  A producing run that wrote no line ends with one stderr line that names its `no_fact`, `pot: run RID: no check/1
+  note: REASON` (for `write failed`, the line above, with git's reason). A `lost` or `stopped` run writes nothing,
+  and an `after` that `pot runs` completed later (`recovered`) has
   `no_fact` `write failed`: pot writes a note only at the run's own end.
 - **Append only.** The new note is the old one plus a line, so the lines of several runs and hosts stay; another
   writer that moved the ref first makes pot read it again and append again.

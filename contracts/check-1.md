@@ -41,8 +41,11 @@ Only for a result that is a fact about the tree:
 - the run's workspace is clean when the run starts (no change to a tracked file, no untracked file that is not
   ignored, submodules included), every gitlink of the tree has its submodule checked out at its commit, and `HEAD`
   is the same commit when the run ends. A `pot dispatch` run's clone holds no change at its base, but it checks out
-  only the first level of submodules, and only those the source repository checked out: a gitlink with no checkout
-  in the clone (nested ones included) refuses the line, as does a run that moved `HEAD`;
+  only the first level of submodules, and only those initialised in the repository's main git dir: a submodule with
+  no checkout in the clone (one never initialised in the repository's main git dir, including one initialised only
+  in a linked worktree, or a nested one) refuses the line, as does a run that moved `HEAD`. pot's clone does not yet
+  check out nested submodules, so a repository with nested submodules gets no check/1 line (Daniel, 2026-12-24; a
+  follow-up);
 - the run ended with an `exit` event in [runs/2](runs-2.md), its command started, and nothing interrupted it: pot
   passed it no hang-up or `SIGTERM` (a closed pane is not a verdict), and no ^C (`SIGINT`) ended it.
 
@@ -54,7 +57,7 @@ and runs/2's `after` event, logged after pot's attempt, gains `no_fact`:
 | `dirty` | the workspace was not clean at the start (never a clone's) |
 | `interrupted` | pot passed the run a hang-up or `SIGTERM`, or a ^C ended it: pot got `SIGINT`, or the command ended of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGKILL` (an OOM kill too) or `SIGTERM` (129, 130, 131, 137, 143): a killed command is no verdict. At a terminal the run is its own foreground group, so the command gets the ^C, not pot: a command that catches it and exits with another status is read as its own exit |
 | `not started` | the backend failed before it started the sandbox, or the command could not be run (126, 127) |
-| `submodules missing` | a gitlink of the base's tree (nested ones included) has no checkout in the clone at its commit |
+| `submodules missing` | a submodule with no checkout in the clone (one never initialised in the repository's main git dir, including one initialised only in a linked worktree, or a nested one), or a tree pot could not list |
 | `head unknown` | the backend cannot report the clone's `HEAD` when the run ends |
 | `head moved` | the clone's `HEAD` is not the base when the run ends |
 | `write failed` | pot could not write the note (it also says why on stderr), or the run's `after` was completed later by a reader (pot writes a note only at the run's own end) |
@@ -64,8 +67,9 @@ A `lost` or `stopped` run writes nothing.
 **What each backend can tell.** Only bubblewrap passes a hang-up or `SIGTERM` on to the command; under another
 backend pot ends at once and the run is `lost`. Bubblewrap, Seatbelt and the container backend write the run's status
 only once they ran the sandbox (bwrap, sandbox-exec, the container engine), so pot tells a failure before that apart
-(`not started`): the container's refusals before its engine runs among them. A failure inside the sandbox or the
-engine's own run, before the command's exec, is recorded as the command's exit (a `fail`). Bubblewrap, Seatbelt and the container stage the clone's `HEAD`
+(`not started`): the container's refusals before its engine runs among them, and the engine's own failure, its
+exit 125 (podman's and docker's for an error of the engine). A failure inside the sandbox or the engine's run, before
+the command's exec, with another status, is recorded as the command's exit (a `fail`). Bubblewrap, Seatbelt and the container stage the clone's `HEAD`
 whatever it is. msb's bundle (`HEAD --branches --not BASE`) leaves `HEAD` out when the base holds it, so pot cannot
 tell `HEAD` at the base from `HEAD` moved back onto an older commit: under msb, until it reports the clone's `HEAD`,
 pot writes no line (`head unknown`). Daniel, 2026-12-24.
@@ -80,9 +84,9 @@ The run never touches the notes ref: host code writes it after the run's `exit` 
   fan-out, a commit signed as the host signs its commits (`commit-tree -S` when the repository's `commit.gpgsign` is
   true, with its `user.signingkey` and `gpg.format`; unsigned otherwise), then `update-ref` with the old value. When
   another writer moved the ref first, or holds its lock, pot reads it again and appends again, backing off, and stops
-  after 10 attempts (`write failed`). Each git call gets no stdin and ends after 120 seconds. The commit carries the host's identity as its commits do
-(`user.name` and `user.email`, or `GIT_AUTHOR_*` and `GIT_COMMITTER_*`), and replace refs (`refs/replace/*`) never
-decide which tree the note annotates. The notes commit's message is
+  after 10 attempts (`write failed`). Each git call gets no stdin and ends after 120 seconds. The commit carries the
+  host's identity as its commits do (`user.name` and `user.email`, or `GIT_AUTHOR_*` and `GIT_COMMITTER_*`), and
+  replace refs (`refs/replace/*`) never decide which tree the note annotates. The notes commit's message is
   `check/1: EXPORT on tree SHORT of COMMIT-SHORT (pass|fail), run RUN on HOST`: the commit is in the message
 for people only.
 

@@ -3086,7 +3086,9 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
     def fact(ev):
         if interrupted:
             return {"no_fact": "interrupted"}
-        if xev["status"] in (126, 127) or (kind in STATUS_AFTER_START and not os.path.exists(os.path.join(rundir, "status"))):
+        if xev["status"] in (126, 127) or (kind == "container" and xev["status"] == 125) \
+                or (kind in STATUS_AFTER_START and not os.path.exists(os.path.join(rundir, "status"))):
+            # 125: the container engine's own failure (podman, docker), before the command
             # 126, 127: the command could not be run (not executable, not found)
             # bubblewrap and Seatbelt write status only once they ran the sandbox: none, the backend failed before it
             # (a failure inside bwrap, sandbox-exec or env, before the command's exec, is still read as its exit)
@@ -3408,6 +3410,9 @@ def run(host, root, context, flags, cmd):
         ev = after_event(bprog, rundir, fact=fact)
         if ev is None and fact:
             err(f"pot: run {rid}: no check/1 note: its after event is pending (pot runs {rid} completes it)")
+        elif fact and ev.get("no_fact") and ev["no_fact"] != "write failed":
+            # a producing run that wrote no line says why (write failed has said so already, with git's reason)
+            err(f"pot: run {rid}: no check/1 note: {ev['no_fact']}")
         if ev is None:
             # not final (the backend still held the run, or a recovery to retry): nothing logged, so the next pot runs
             # completes the after event

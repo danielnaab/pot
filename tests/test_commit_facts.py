@@ -238,6 +238,12 @@ class CheckFact(Repo):
         self.assertEqual(self.fact(backend="vm")({}), {"no_fact": "head unknown"})
         self.assertEqual(self.fact(backend="bubblewrap")({}), {})
 
+    def test_the_container_engine_failed(self):
+        self.stage(self.base)
+        self.assertEqual(self.fact(status=125, backend="container")({}), {"no_fact": "not started"})
+        # 125 is a command's own exit under another backend
+        self.assertEqual(self.fact(status=125, backend="bwrap")({}), {})
+
     def test_a_command_that_could_not_run(self):
         self.stage(self.base)
         for s in (126, 127):

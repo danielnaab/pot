@@ -58,7 +58,8 @@ root repository such as `~/.workstation`. The terms are in [pot](../reference/po
    `pot exports --json` lists the recipes and their params. A recipe that produces `check/1` (a gate) leaves its
    result in a git note on the base commit's tree in your repository when the run ends, `pass` or `fail`:
    `git notes --ref refs/notes/facts/check-1 show HEAD^{tree}`. pot writes it locally and never pushes it; when it
-   writes none (the run moved `HEAD`, was interrupted or never started, ran under msb, or the write failed), the run's `after` event says why in
+   writes none (the run moved `HEAD`, was interrupted or never started, ran under msb, had a submodule with no
+   checkout in the clone, or the write failed), the run's `after` event says why in
    `no_fact` (`pot runs ID --follow --json` prints the log's lines;
    [The check/1 note](../reference/pot.md#the-check1-note)).
 

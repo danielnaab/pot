@@ -48,7 +48,7 @@ v2.14.0's `sandbox` on).
   msb, which cannot report the clone's `HEAD`; when the backend never ran the sandbox, or the command could not
   run (126, 127); when the run was interrupted (a hang-up or `SIGTERM` pot passed on, a ^C, or the command ended of
   one: 129, 130, 131, 137, 143); when a submodule of the base's tree is not checked out in the clone; when the run's `HEAD` moved (the staged `refs/pot/head` is not the base; under bubblewrap,
-  Seatbelt and the container none is a moved `HEAD` too); or when the write failed (then on stderr: `pot: run RID: no check/1 note: WHY`: git's first
+  Seatbelt and the container none is a moved `HEAD` too); or when the write failed (each reason ends the run with one stderr line, `pot: run RID: no check/1 note: REASON`; a failed write's: `pot: run RID: no check/1 note: WHY`: git's first
   error line, `the run's staging failed, so the HEAD it left is not known`, or `its after event is pending (pot runs
   RID completes it)`). Git's calls get no stdin and end after 120 seconds, so a key that waits for a passphrase
   never holds the run's end. `just NAME` in place writes no note.
@@ -61,8 +61,8 @@ v2.14.0's `sandbox` on).
   `after` event** ([runs/2](contracts/runs-2.md)). A `pot dispatch --recipe` run's `start` names the recipe and the
   digest of its params after defaults, and for a gate the contract it produces and the base's full commit and tree;
   the `after` event, logged after pot's attempt at the note, says why there is none: `interrupted` (a hang-up,
-  `SIGTERM` or ^C, or exit 129, 130, 131, 137 or 143), `not started` (the backend failed before the sandbox, or exit 126 or
-  127), `submodules missing` (a gitlink of the base's tree, nested ones included, with no checkout in
+  `SIGTERM` or ^C, or exit 129, 130, 131, 137 or 143), `not started` (the backend failed before the sandbox, the container engine exited 125, or exit 126
+  or 127), `submodules missing` (a gitlink of the base's tree, nested ones included, with no checkout in
   the clone), `head unknown`
   (msb, whose bundle cannot say where `HEAD` is: no line there), `head moved` or `write failed` (also when `pot runs` completes the `after` event later: pot writes a note only at the run's own
   end). A recipe run stopped for a grant (125) names its export too. These are keys added within runs/2, which stays

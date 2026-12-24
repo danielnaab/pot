@@ -66,8 +66,9 @@ class Facts(unittest.TestCase):
     def setUp(self):
         self.patch = mock.patch.dict(os.environ, ISOLATE)
         self.patch.start()
-        for k in [k for k in os.environ if k.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
-            del os.environ[k]       # restored with the rest by the patch's stop
+        for k in [k for k in os.environ if k.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+                  or k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")]:
+            del os.environ[k]       # restored with the rest by the patch's stop: the repositories' own config decides
         self.tmp = tempfile.TemporaryDirectory()
         self.d = self.tmp.name
         self.repo = make_repo(self.d)
