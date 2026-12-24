@@ -49,6 +49,10 @@ class Parse(unittest.TestCase):
     def test_exports_is_a_verb(self):
         self.assertIn("exports", C.VERBS)
 
+    def test_params_too_deep(self):
+        with self.assertRaises(C.Refusal):
+            pot.parse_params({"params": "[" * 200000}, "dispatch")
+
     def test_params_not_json(self):
         with self.assertRaises(C.Refusal) as e:
             pot.parse_params({"params": "{nope"}, "dispatch")
@@ -166,6 +170,17 @@ class CheckFact(Repo):
         self.assertIn("pot: run 5e1a: no check/1 note: the run's staging failed", err.getvalue())
         self.assertIsNone(self.note())
 
+    def test_an_empty_staging_is_a_head_at_the_base(self):
+        # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: an empty staging
+        git(self.tmp, "init", "-q", "--bare", os.path.join(self.rundir, "staging", "top.git"))
+        self.assertEqual(self.fact()({}), {})
+        self.assertEqual(json.loads(self.note())["outcome"], "pass")
+
+    def test_a_side_branch_that_failed_to_stage_still_checks_head(self):
+        self.stage(self.base)
+        self.assertEqual(self.fact()({"fetch_failed": "refs/heads/side: error"}), {})
+        self.assertIsNotNone(self.note())
+
     def test_write_failed(self):
         self.stage(self.base)
         git(self.src, "config", "commit.gpgsign", "true")
@@ -201,6 +216,23 @@ class AfterEvent(Repo):
         with open(os.path.join(self.rundir, "log.jsonl")) as f:
             logged = [json.loads(x) for x in f]
         self.assertEqual(logged[-1]["no_fact"], "head moved")
+
+    def test_a_writer_that_breaks_still_logs_the_after_event(self):
+        b = self.backend({"ev": "after", "by": "host", "commits": []})
+
+        def fact(ev):
+            raise OSError("boom")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            pot.after_event(b, self.rundir, fact=fact)
+        with open(os.path.join(self.rundir, "log.jsonl")) as f:
+            self.assertEqual(json.loads(f.readlines()[-1])["no_fact"], "write failed")
+        self.assertIn("no check/1 note", err.getvalue())
+
+    def test_a_recovered_after_of_a_producing_run(self):
+        f = pot.recovered_fact([{"ev": "start", "produces": "check/1"}, {"ev": "exit", "status": 0}])
+        self.assertEqual(f({}), {"no_fact": "write failed"})
+        self.assertIsNone(pot.recovered_fact([{"ev": "start"}]))
 
     def test_a_note_written_logs_no_no_fact(self):
         b = self.backend({"ev": "after", "by": "host", "commits": []})

@@ -491,12 +491,16 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
 
 - **When.** Host code writes the line after the run's `exit` is logged and before its `after` event; the run itself
   never touches the notes ref. A clone is clean at its base, so the result is a fact about that tree.
-- **No line** when the run's `HEAD` moved (the staged `refs/pot/head` is not the base), when pot passed the run a
+- **No line** when the run's `HEAD` moved (the staged `refs/pot/head` is not the base; a staging with none, as msb's
+  bundle leaves when the base holds `HEAD`, has no commit past the base), when pot passed the run a
   hang-up or `SIGTERM` (a closed pane is not a verdict; bubblewrap only, since under another backend pot ends at
   once and the run reads `lost`), or when the write failed. The `after` event then has `no_fact`: `head moved`,
   `interrupted` or `write failed` ([runs/2](../../contracts/runs-2.md)). A failed write also says why on stderr:
   `pot: run 1ac1: no check/1 note: WHY` (git's first error line; or `the run's staging failed, so the HEAD it left
-  is not known`). A `lost` or `stopped` run, and an `after` that `pot runs` completed later, write nothing.
+  is not known`; or `its after event is pending (pot runs RID completes it)`). A signing key that waits for a
+  passphrase gets no terminal: git's call ends after 120 seconds, and the write failed. A `lost` or `stopped` run
+  writes nothing, and an `after` that `pot runs` completed later (`recovered`) has `no_fact` `write failed`: pot
+  writes a note only at the run's own end.
 - **Append only.** The new note is the old one plus a line, so the lines of several runs and hosts stay; another
   writer that moved the ref first makes pot read it again and append again.
 - **Signed** as your commits are: when `commit.gpgsign` is true in the repository, pot builds the notes commit itself

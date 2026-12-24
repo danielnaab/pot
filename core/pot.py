@@ -2548,11 +2548,12 @@ def pane_waiting():
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def stopped(host, root, rundir, rid, ctx, argv, reason, text, report=None, ws=None, flags=None, kits=(), cinfo=None):
+def stopped(host, root, rundir, rid, ctx, argv, reason, text, report=None, ws=None, flags=None, kits=(), cinfo=None,
+            extra=None):
     """A 125: its start and stop events (runs/2's stopped), and the pane waiting when the run holds it. A dispatch's
     clone is recorded in the start event (F2), so --discard, keepDays and maxSize find it."""
     log_start(rundir, start_event(rid, ctx, None, argv, [{"id": k["kit"], "grant": k["status"]} for k in (report or {}).get("kits") or []],
-                                  report, ws, flags or {}, cinfo, False, typed=argv))
+                                  report, ws, flags or {}, cinfo, False, typed=argv) | (extra or {}))
     names = list(dict.fromkeys(k["name"] for k in kits))
     log(rundir, {"ev": "stop", "by": "host", "reason": reason,
                  "kits": [{"id": k["kit"], "status": k["status"], "digest": k.get("digest"),
@@ -3008,7 +3009,7 @@ def parse_params(flags, ctxname):
         return None
     try:
         return json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise C.Refusal(f"pot ({ctxname}): --params is a JSON object of the recipe's params ({{\"name\": value, …}})", 2) from None
 
 
@@ -3064,11 +3065,13 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
             return {"no_fact": "interrupted"}
         base = cinfo["base"]
         sd = staging_of(rundir)
-        if sd is None or ev.get("fetch_failed"):
+        head = run_git(host, sd, "rev-parse", "--verify", "--quiet", "refs/pot/head^{commit}").stdout.strip() if sd else ""
+        if not head and (sd is None or ev.get("fetch_failed")):
             err(f"pot: run {rid}: no check/1 note: the run's staging failed, so the HEAD it left is not known")
             return {"no_fact": "write failed"}
-        head = run_git(host, sd, "rev-parse", "--verify", "--quiet", "refs/pot/head^{commit}").stdout.strip()
-        if head != base:
+        # a staging with no refs/pot/head holds no commit past the base on HEAD: bwrap stages HEAD always; msb's bundle
+        # (HEAD --branches --not BASE) leaves HEAD out when the base holds it
+        if head and head != base:
             return {"no_fact": "head moved"}
         tree = (sev.get("subject") or {}).get("tree") or ""
         line = FX.check_line(VERSION, plan["export"], plan["kit"], plan["params_digest"], host.machine, rid,
@@ -3168,7 +3171,8 @@ def run(host, root, context, flags, cmd):
             inp, policy, report, bprog, ws = gather(host, root, context, flags, argv0, rundir, rid, clones_map, scope)
         except C.Refusal as e:
             if e.status == C.EXIT_GRANT:
-                stopped(host, root, rundir, rid, ctx, argv0, "guarantee", e.message, cinfo=cinfo)
+                stopped(host, root, rundir, rid, ctx, argv0, "guarantee", e.message, cinfo=cinfo,
+                        extra=recipe_start_keys(host, plan, cinfo))
                 show("error", f"run {rid} · stopped: a guarantee is missing")
             raise
         clone_notes(report, cinfo)
@@ -3212,7 +3216,8 @@ def run(host, root, context, flags, cmd):
                 texts.append(C.stale_message(ctx["name"], s, C.canon_path(grant_workspace(ws, s), host.home)))
                 err(texts[-1])
             stale_kits = [s for s in stale if s["status"] != "unverified"]
-            stopped(host, root, rundir, rid, ctx, argv0, "grant", "\n".join(texts), report, ws, flags, cinfo=cinfo, kits=
+            stopped(host, root, rundir, rid, ctx, argv0, "grant", "\n".join(texts), report, ws, flags, cinfo=cinfo,
+                    extra=recipe_start_keys(host, plan, cinfo), kits=
                     stale_kits)
             names = list(dict.fromkeys(k["name"] for k in stale_kits))
             show("error", f"run {rid} · stopped: "
@@ -3364,6 +3369,8 @@ def run(host, root, context, flags, cmd):
         fact = check_fact(host, rundir, rid, plan, cinfo, sev, xev, bool(relay and relay.got)) \
             if plan and plan.get("produces") == "check/1" and cinfo else None
         ev = after_event(bprog, rundir, fact=fact)
+        if ev is None and fact:
+            err(f"pot: run {rid}: no check/1 note: its after event is pending (pot runs {rid} completes it)")
         if ev is None:
             # not final (the backend still held the run, or a recovery to retry): nothing logged, so the next pot runs
             # completes the after event
@@ -3894,9 +3901,20 @@ def after_event(bprog, rundir, recovered=False, fact=None):
     if recovered:
         ev["recovered"] = True
     if fact:
-        ev.update(fact(ev))
+        try:
+            ev.update(fact(ev))
+        except Exception as e:      # noqa: BLE001 (the after event is logged whatever the note's writer does)
+            err(f"pot: run {os.path.basename(rundir)}: no check/1 note: {e!r}"[:400])
+            ev["no_fact"] = "write failed"
     log(rundir, ev)
     return ev
+
+
+def recovered_fact(events):
+    """A recovered after event's no_fact (0.15.0): a run whose start names produces, whose after pot completes later,
+    gets no note (pot writes one only at the run's own end): write failed."""
+    start = next((e for e in events if e.get("ev") == "start"), None) or {}
+    return (lambda ev: {"no_fact": "write failed"}) if start.get("produces") else None
 
 
 def resume_lines(policy, report, started, instance, default):
@@ -5481,7 +5499,7 @@ def load_record(host, rid, rundir, recover=True):
                                 break
                             time.sleep(0.2)
                     if got and R.needs_after(R.read_log(lf), R.process_alive):
-                        if after_event(prog, rundir, recovered=True) is None:
+                        if after_event(prog, rundir, recovered=True, fact=recovered_fact(R.read_log(lf))) is None:
                             busy = True     # not final (busy, or a recovery to retry): no after yet, no cleanup
                             err(f"pot: run {rid}: recovery pending: {PENDING[rundir]}")
                         else:

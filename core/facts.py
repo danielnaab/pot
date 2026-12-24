@@ -44,11 +44,22 @@ def _env():
     return env
 
 
+TIMEOUT = 120      # seconds for one git call: a signing key that waits for a passphrase never holds the run's end
+
+
 def _git(gitbin, repo, *args, input=None, nolog=False):
+    """One git call, with no stdin of pot's (a pinentry or passphrase prompt gets none) and a timeout; a call that
+    cannot run or does not end is a FactError."""
     pre = [gitbin, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
     if nolog:
         pre += ["-c", "core.logAllRefUpdates=false"]
-    return subprocess.run(pre + ["-C", repo] + list(args), input=input, capture_output=True, env=_env())
+    try:
+        return subprocess.run(pre + ["-C", repo] + list(args), input=input, capture_output=True, env=_env(),
+                              timeout=TIMEOUT, **({} if input is not None else {"stdin": subprocess.DEVNULL}))
+    except subprocess.TimeoutExpired:
+        raise FactError(f"git {args[0]} did not end within {TIMEOUT} seconds") from None
+    except OSError as e:
+        raise FactError(f"git could not run: {e}") from None
 
 
 def _first_error(r):
