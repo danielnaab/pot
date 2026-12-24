@@ -496,11 +496,12 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
   ([runs/2](../../contracts/runs-2.md)):
   - `interrupted`: pot passed the run a hang-up or `SIGTERM` (a closed pane is not a verdict; bubblewrap only, since
     under another backend pot ends at once and the run reads `lost`), or a ^C ended it: pot got it, or the command
-    ended of `SIGHUP`, `SIGINT` or `SIGTERM` (129, 130, 143). At a terminal the run is its own foreground group, so
+    ended of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGKILL` (an OOM kill too) or `SIGTERM` (129, 130, 131, 137, 143). At a terminal the run is its own foreground group, so
     the command gets the ^C: one that catches it and exits with another status is read as its own exit;
-  - `not started`: the backend failed before it ran the sandbox (bubblewrap and Seatbelt write `status` only once
-    they ran bwrap or sandbox-exec), or the command could not be run (126, 127). A failure inside the sandbox's own
-    setup, and any such failure under the container backend, is the command's `fail`;
+  - `not started`: the backend failed before it ran the sandbox (bubblewrap, Seatbelt and the container backend
+    write `status` only once they ran bwrap, sandbox-exec or the container engine), or the command could not be run
+    (126, 127). A failure inside the sandbox or the engine's own run, before the command's exec, is the command's
+    `fail`;
   - `head unknown`: the backend cannot report the clone's `HEAD`. msb's bundle leaves `HEAD` out when the base
     holds it, so under msb pot writes no line at all;
   - `head moved`: the staged `refs/pot/head` is not the base (bubblewrap, Seatbelt and the container stage `HEAD`

@@ -3056,16 +3056,16 @@ def recipe_start_keys(host, plan, cinfo):
 
 # check/1's backends (by kind): those whose run folder has `status` only once the command started, and those whose
 # staging holds the clone's HEAD (refs/pot/head) whatever it is: upload-pack from the clone, bwrap's clone_after
-STATUS_AFTER_START = ("bwrap", "seatbelt")
+STATUS_AFTER_START = ("bwrap", "seatbelt", "container")
 HEAD_STAGED = ("bwrap", "seatbelt", "container")
 
 
 def interrupted_run(relay, got_int, status):
     """check/1's interrupted: pot passed the run a hang-up or SIGTERM (relay.sent), pot got a ^C (when it is in the
-    terminal's foreground group), or the command ended of SIGHUP, SIGINT or SIGTERM (129, 130, 143). At a terminal the
-    run is its own foreground group, so the ^C goes to the command, not pot; a command that catches it and exits with
-    another status is read as its own exit."""
-    return bool(relay and relay.sent) or bool(got_int) or status in (129, 130, 143)
+    terminal's foreground group), or the command ended of SIGHUP, SIGINT, SIGQUIT, SIGKILL (an OOM kill too) or
+    SIGTERM (129, 130, 131, 137, 143). At a terminal the run is its own foreground group, so the ^C goes to the
+    command, not pot; a command that catches it and exits with another status is read as its own exit."""
+    return bool(relay and relay.sent) or bool(got_int) or status in (129, 130, 131, 137, 143)
 
 
 def utc_of(local_iso):

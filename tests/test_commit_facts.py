@@ -236,12 +236,12 @@ class CheckFact(Repo):
             self.assertEqual(self.fact(status=s)({}), {"no_fact": "not started"})
         self.assertIsNone(self.note())
 
-    def test_the_container_cannot_tell_a_start_apart(self):
-        # no status file there is no sign: the container's run goes on to the HEAD check, and its exit is a verdict
+    def test_the_container_writes_status_only_once_its_engine_ran(self):
+        # a refusal before the engine (exit 1, no status file) is no verdict
         os.remove(os.path.join(self.rundir, "status"))
         self.stage(self.base)
-        self.assertEqual(self.fact(status=1, backend="container")({}), {})
-        self.assertEqual(json.loads(self.note())["outcome"], "fail")
+        self.assertEqual(self.fact(status=1, backend="container")({}), {"no_fact": "not started"})
+        self.assertIsNone(self.note())
 
     def test_a_backend_the_root_does_not_name(self):
         self.stage(self.base)
@@ -258,7 +258,7 @@ class CheckFact(Repo):
         relay = types.SimpleNamespace(sent={1})
         self.assertTrue(pot.interrupted_run(relay, [], 0))
         self.assertTrue(pot.interrupted_run(None, [2], 0))
-        for s in (129, 130, 143):
+        for s in (129, 130, 131, 137, 143):
             self.assertTrue(pot.interrupted_run(None, [], s))
         self.assertFalse(pot.interrupted_run(types.SimpleNamespace(sent=set()), [], 7))
 
