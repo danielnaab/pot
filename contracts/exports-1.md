@@ -19,8 +19,9 @@ nobody edits it, and the repository's check fails when it differs from what the 
 
 ## Where
 
-`exports.facts.json` in the flake directory, beside `kits.just`, wherever the repository uses `kits.just`. The name
-ends in `.facts.json` so that readers find it by name alone. A repository whose kits declare no recipe has no file.
+`exports.facts.json` beside `kits.just`, wherever the bundle's producer writes `kits.just` (tuteur: the patterns
+folder, such as `nix/workspace/.patterns/`), and only where it writes `kits.just`. The name ends in `.facts.json` so
+that readers find it by name alone, anywhere in the tree. A repository whose kits declare no recipe has no file.
 
 ## Shape
 
@@ -50,7 +51,7 @@ ends in `.facts.json` so that readers find it by name alone. A repository whose 
 | `produces` | string or null | the contract pot writes when the recipe ends (`"check/1"`), or null |
 
 The recipe's other literal words are not here. A reader never builds a command from this document: it asks pot to
-start the export by name (`pot exports --argv NAME --params JSON`), and pot checks the name and the values against
+start the export by name (`pot dispatch --recipe NAME --params JSON`), and pot checks the name and the values against
 the kits themselves.
 
 ### A param
