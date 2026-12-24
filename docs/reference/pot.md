@@ -376,7 +376,8 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   - a required param with no value (the first, sorted): `pot (dispatch): recipe N needs param K`;
   - a value that is not one of the param's: `pot (dispatch): param K of recipe N: REASON`, REASON being `a string`,
     `a path (a string)`, `the whole value must match PATTERN` (a `pattern` is matched against the whole value,
-    never searched), `true or false`, `an int`, `a date (YYYY-MM-DD)`, `one of A, B, C` or `a list of distinct
+    never searched), `a value that starts with - (give a pattern that allows it)` (a flag's `string` or `path` with
+    no `pattern`, which a program could read as an option; a positional follows `--`), `true or false`, `an int`, `a date (YYYY-MM-DD)`, `one of A, B, C` or `a list of distinct
     values among A, B, C`;
   - without `--recipe`: `pot: --params JSON goes with --recipe NAME`.
 

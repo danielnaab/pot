@@ -121,17 +121,19 @@ recipes.meeting-briefing = {
 | Field | Type | Meaning |
 |---|---|---|
 | `type` | one of `string`, `bool`, `int`, `date`, `path`, `enum`, `set` | the closed type set: no free JSON |
-| `description` | string or null | one line |
+| `description` | string or null | one line: no ASCII control character (C0, such as a newline or a tab, and DEL) |
 | `required` | boolean, default false | a value must be given; never with a `default` |
 | `default` | a value of `type`, or null | filled in when no value is given |
 | `pattern` | string, for `string` and `path` | a regular expression **matched against the whole value** (Python's `re.fullmatch`), never a search: a value never widens what a recipe does, and an unanchored pattern would be a trap |
-| `options` | list of distinct strings, for `enum` and `set` (needed there) | the values allowed |
+| `options` | list of distinct strings, for `enum` and `set` (needed there) | the values allowed, each without an ASCII control character |
 | `flag` | `-X` or `--NAME` | pot emits the flag, then the value as its own word (`bool`: the flag alone, when true) |
-| `position` | integer from 1 | a positional: pot inserts `--`, then the positionals by position |
+| `position` | integer from 1 | a positional: pot inserts `--`, then the positionals by position; a `set` positional comes last |
 
 Exactly one of `flag` and `position`. **Values never add reach:** a `path` is a word in the argv, never a binding,
 and `params` change no canonical grant item and no digest, as `recipes` do not. A value is checked by its type: a
-`string` or `path` is a string with no NUL that matches `pattern` when there is one; a `bool` is `true` or `false`; an
+`string` or `path` is a string with no NUL that matches `pattern` when there is one, and a flag's with no `pattern`
+does not start with `-` (a program may read `--evil` as an option: a pattern that allows it, such as `-.*`, decides
+alone; a positional follows `--`, so it may); a `bool` is `true` or `false`; an
 `int` an integer (not a boolean); a `date` a real `YYYY-MM-DD` date; an `enum` one of `options`; a `set` a list of
 distinct `options`, which pot puts in the options' order.
 
@@ -156,8 +158,10 @@ pot refuses a malformed param where it checks recipes (kitsFor, the bundle's bui
 - `pot: FILE: recipes.N.params.P.options: for enum and set`
 - `pot: FILE: recipes.N.params.P.options: a list of distinct strings, at least one`
 - `pot: FILE: recipes.N.params.P: required, or a default: not both`
-- `pot: FILE: recipes.N.params.P.default: REASON`, REASON as for a value given (`an int`, `one of a, b`, …)
+- `pot: FILE: recipes.N.params.P.default: REASON`, REASON as for a value given (`an int`, `one of a, b`,
+  `a value that starts with - (give a pattern that allows it)`, …)
 - `pot: FILE: recipes.N.params: positions are 1 to K, each once`
+- `pot: FILE: recipes.N.params.P: a set positional comes last` (it gives any number of words)
 - `pot: FILE: recipes.N.params.P: an optional positional with no default comes last`
 - `pot: FILE: recipes.N.params: two params give the flag F (P and Q)`
 

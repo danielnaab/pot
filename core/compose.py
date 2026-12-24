@@ -943,9 +943,9 @@ def validate_kit(kit, where, home, root=True):
 
 
 def _one_line(v):
-    """A string with no control character (a newline, a tab, an escape, NUL)."""
-    import unicodedata
-    return isinstance(v, str) and not any(unicodedata.category(c) == "Cc" for c in v)
+    """A string with no ASCII control character (C0, such as a newline, a tab, an escape or NUL, and DEL): kitsFor's
+    [:cntrl:], which is byte-wise, so a C1 character (U+0080 to U+009F) is text in both."""
+    return isinstance(v, str) and re.search(r"[\x00-\x1f\x7f]", v) is None
 
 
 def check_params(params, where):
@@ -1003,6 +1003,9 @@ def check_params(params, where):
     positional = sorted((p["position"], n) for n, p in params.items() if p.get("position") is not None)
     if [i for i, _ in positional] != list(range(1, len(positional) + 1)):
         raise KitError(f"{where}: positions are 1 to {len(positional)}, each once")
+    for n in sorted(n for _, n in positional[:-1]):     # a set gives any number of words: none may follow them
+        if params[n]["type"] == "set":
+            raise KitError(f"{where}.{n}: a set positional comes last")
     for n in sorted(n for _, n in positional[:-1]):     # the first by name, as kitsFor's
         if not params[n].get("required") and params[n].get("default") is None:
             raise KitError(f"{where}.{n}: an optional positional with no default comes last")
@@ -1021,8 +1024,11 @@ def param_value(p, v):
     if t in ("string", "path"):
         if not isinstance(v, str) or "\x00" in v:
             return None, "a string" if t == "string" else "a path (a string)"
-        if p.get("pattern") is not None and re.fullmatch(p["pattern"], v) is None:
-            return None, f"the whole value must match {p['pattern']}"
+        if p.get("pattern") is not None:
+            if re.fullmatch(p["pattern"], v) is None:
+                return None, f"the whole value must match {p['pattern']}"
+        elif p.get("flag") is not None and v.startswith("-"):     # a program may read it as an option
+            return None, "a value that starts with - (give a pattern that allows it)"
         return v, None
     if t == "bool":
         return (v, None) if isinstance(v, bool) else (None, "true or false")

@@ -105,6 +105,17 @@ class Param(unittest.TestCase):
                     f"{P}p.description: one line of text")
         C.validate_kit(with_params({"p": {"type": "bool", "flag": "--x", "description": None}}), "f", HOME)
 
+    def test_control_characters_are_ascii(self):
+        # C0 and DEL, as kitsFor's [:cntrl:] (byte-wise): a C1 character such as U+0085 is text in both
+        for d in ("esc\x1b", "del\x7f", "nul\x00", "us\x1f"):
+            refused(self, with_params({"p": {"type": "bool", "flag": "--x", "description": d}}),
+                    f"{P}p.description: one line of text")
+            refused(self, with_params({"p": {"type": "enum", "flag": "--x", "options": [d]}}),
+                    f"{P}p.options: a list of distinct strings, at least one")
+        C.validate_kit(with_params({"p": {"type": "bool", "flag": "--x", "description": "nel\u0085 csi\u009b"}}), "f", HOME)
+        C.validate_kit(with_params({"p": {"type": "enum", "flag": "--x", "options": ["\u0085"]}}), "f", HOME)
+        C.validate_kit(with_params({"p": {"type": "string", "flag": "--x", "pattern": "a\u0085"}}), "f", HOME)
+
     def test_required(self):
         for v in ("yes", 1, 0, None):
             refused(self, with_params({"p": {"type": "bool", "flag": "--x", "required": v}}), f"{P}p.required: true or false")
@@ -167,6 +178,15 @@ class Param(unittest.TestCase):
                           ({"type": "set", "options": ["a", "b"], "default": ["c"]}, "a list of distinct values among a, b")]:
             refused(self, with_params({"n": {**p, "flag": "--n"}}), f"{P}n.default: {reason}")
 
+    def test_default_that_starts_with_a_dash(self):
+        for t in ("string", "path"):
+            refused(self, with_params({"n": {"type": t, "flag": "--n", "default": "--evil"}}),
+                    f"{P}n.default: a value that starts with - (give a pattern that allows it)")
+            C.validate_kit(with_params({"n": {"type": t, "flag": "--n", "pattern": "-.*", "default": "--ok"}}), "f", HOME)
+            C.validate_kit(with_params({"n": {"type": t, "position": 1, "default": "-x"}}), "f", HOME)
+        refused(self, with_params({"n": {"type": "string", "flag": "--n", "pattern": "[a-z-]+", "default": "-A"}}),
+                f"{P}n.default: the whole value must match [a-z-]+")
+
     def test_order_within_a_param(self):
         # the type before the description, the flag/position rule before the flag's form, the pattern before options
         refused(self, with_params({"p": {"type": "x", "description": "a\nb"}}),
@@ -214,6 +234,25 @@ class RecipeParams(unittest.TestCase):
                                    "c": {"type": "bool", "flag": "--z"}, "d": {"type": "bool", "flag": "--y"}}),
                 "f: recipes.r.params: two params give the flag --y (b and d)")
 
+    def test_set_positional_comes_last(self):
+        refused(self, with_params({"a": {"type": "set", "options": ["x"], "position": 1},
+                                   "b": {"type": "string", "position": 2, "required": True}}),
+                f"{P}a: a set positional comes last")
+        # the first by name; after the positions, before the optional positional
+        refused(self, with_params({"z": {"type": "set", "options": ["x"], "position": 1},
+                                   "m": {"type": "set", "options": ["x"], "position": 2},
+                                   "a": {"type": "string", "position": 3}}),
+                f"{P}m: a set positional comes last")
+        refused(self, with_params({"a": {"type": "set", "options": ["x"], "position": 1},
+                                   "b": {"type": "set", "options": ["x"], "position": 3}}),
+                "f: recipes.r.params: positions are 1 to 2, each once")
+        refused(self, with_params({"a": {"type": "string", "position": 1}, "b": {"type": "set", "options": ["x"], "position": 2},
+                                   "c": {"type": "string", "position": 3, "required": True}}),
+                f"{P}b: a set positional comes last")
+        C.validate_kit(with_params({"a": {"type": "string", "position": 1, "required": True},
+                                    "b": {"type": "set", "options": ["x"], "position": 2}}), "f", HOME)
+        C.validate_kit(with_params({"a": {"type": "set", "options": ["x"], "position": 1}}), "f", HOME)
+
     def test_two_params_one_flag(self):
         refused(self, with_params({"z": {"type": "bool", "flag": "--x"}, "a": {"type": "string", "flag": "--x"}}),
                 "f: recipes.r.params: two params give the flag --x (a and z)")
@@ -249,6 +288,17 @@ class Value(unittest.TestCase):
         self.bad(p, "2026x", "the whole value must match [0-9]+")
         self.bad(p, "2026\n", "the whole value must match [0-9]+")
         self.bad({"type": "path", "pattern": "a"}, "ba", "the whole value must match a")
+
+    def test_a_flag_value_that_starts_with_a_dash(self):
+        why = "a value that starts with - (give a pattern that allows it)"
+        for t in ("string", "path"):
+            self.bad({"type": t, "flag": "--f"}, "--evil", why)
+            self.bad({"type": t, "flag": "--f"}, "-", why)
+            self.ok({"type": t, "flag": "--f"}, "a-b")
+            self.ok({"type": t, "flag": "--f", "pattern": "-.*"}, "--evil")
+            self.bad({"type": t, "flag": "--f", "pattern": "[a-z]+"}, "-x", "the whole value must match [a-z]+")
+            self.ok({"type": t, "position": 1}, "-x")
+        self.bad({"type": "string", "flag": "--f"}, 1, "a string")
 
     def test_bool(self):
         self.ok({"type": "bool"}, True)
@@ -394,6 +444,15 @@ class Given(unittest.TestCase):
         self.refused({"meeting": "x-2026-01-01-a"}, "pot (dispatch): param meeting of recipe go: the whole value must "
                      "match [0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+",
                      params={"meeting": {**GATE, "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+"}})
+
+    def test_a_flag_value_that_starts_with_a_dash(self):
+        self.refused({"f": "--evil"}, "pot (dispatch): param f of recipe go: a value that starts with - "
+                     "(give a pattern that allows it)", params={"f": {"type": "string", "flag": "--f"}})
+        p = C.recipe_plan(plan_bundle({"f": {"type": "string", "flag": "--f", "pattern": "-.*"}}), "go", "dispatch",
+                          {"f": "--evil"})
+        self.assertEqual(p["argv"], ["mk", "run", "--all", "--f", "--evil"])
+        p = C.recipe_plan(plan_bundle({"t": {"type": "path", "position": 1}}), "go", "dispatch", {"t": "-x"})
+        self.assertEqual(p["argv"], ["mk", "run", "--all", "--", "-x"])
 
     def test_order(self):
         # unknown before missing before a bad value

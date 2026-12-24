@@ -100,6 +100,7 @@ let
   # one of the kit's own commands (a tool, for the producer's). compose.py checks the same at build and at run start.
   # kit 1.3 (exports/1): a recipe may be { run; description; params; produces; }; its params are checked here too, as
   # compose.py checks them (all but compiling a pattern, and matching a default against it, which only Python can do)
+  # an ASCII control character (C0 and DEL; [:cntrl:] is byte-wise, so a C1 character is text), as compose.py's _one_line
   ctl = s: builtins.match "[^[:cntrl:]]*" s == null;
   paramFields = [ "type" "description" "required" "default" "pattern" "options" "flag" "position" ];
   paramTypes = [ "string" "bool" "int" "date" "path" "enum" "set" ];
@@ -112,9 +113,13 @@ let
   in m != null && y >= 1 && mo >= 1 && mo <= 12 && d >= 1 && d <= days;
   # a value of param p: null when it is one, else the reason (design: param_value's reasons)
   distinct = l: lib.length (lib.unique l) == lib.length l;
+  # a string or path flag's value with no pattern may not start with - (a program may read it as an option); with a
+  # pattern, the pattern alone decides, which only Python can match
+  dashWhy = p: v: if p.pattern == null && p.flag != null && lib.hasPrefix "-" v
+    then "a value that starts with - (give a pattern that allows it)" else null;
   valueWhy = p: v: let opts = lib.concatStringsSep ", " p.options; in
-    if p.type == "string" then (if builtins.isString v then null else "a string")
-    else if p.type == "path" then (if builtins.isString v then null else "a path (a string)")
+    if p.type == "string" then (if builtins.isString v then dashWhy p v else "a string")
+    else if p.type == "path" then (if builtins.isString v then dashWhy p v else "a path (a string)")
     else if p.type == "bool" then (if builtins.isBool v then null else "true or false")
     else if p.type == "int" then (if builtins.isInt v then null else "an int")
     else if p.type == "date" then (if builtins.isString v && dateOk v then null else "a date (YYYY-MM-DD)")
@@ -155,6 +160,7 @@ let
     all = lib.mapAttrsToList (paramOf where) ps;
     pos = lib.filter (p: p.position != null) all;
     k = lib.length pos;
+    lateSet = lib.filter (p: p.position < k && p.type == "set") pos;
     lateOpt = lib.filter (p: p.position < k && !p.required && p.default == null) pos;
     flags = lib.foldl' (acc: p: if p.flag == null then acc else acc // { ${p.flag} = (acc.${p.flag} or [ ]) ++ [ p.name ]; }) { } all;
     dup = lib.filterAttrs (_: v: lib.length v > 1) flags;
@@ -164,6 +170,7 @@ let
     else builtins.seq (lib.foldl' (a: p: builtins.seq p a) null all) (
       if lib.sort lib.lessThan (map (p: p.position) pos) != lib.range 1 k
       then throw "${where}.params: positions are 1 to ${toString k}, each once"
+      else if lateSet != [ ] then throw "${where}.params.${(lib.head lateSet).name}: a set positional comes last"
       else if lateOpt != [ ] then throw "${where}.params.${(lib.head lateOpt).name}: an optional positional with no default comes last"
       else if dup != { } then throw "${where}.params: two params give the flag ${dupF} (${lib.concatStringsSep " and " (lib.take 2 (lib.sort lib.lessThan dup.${dupF}))})"
       else all);

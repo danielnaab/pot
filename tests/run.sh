@@ -387,6 +387,8 @@ a bool at a position|1.3 { run = "c"; params.a = { type = "bool"; position = 1; 
 positions with a gap|1.3 { run = "c"; params.a = { type = "string"; position = 2; }; }|pot: s/kit.nix: recipes.r.params: positions are 1 to 1, each once
 a default that is no date|1.3 { run = "c"; params.d = { type = "date"; flag = "-d"; default = "2025-02-29"; }; }|pot: s/kit.nix: recipes.r.params.d.default: a date (YYYY-MM-DD)
 options on an int|1.3 { run = "c"; params.a = { type = "int"; flag = "-a"; options = [ "x" ]; }; }|pot: s/kit.nix: recipes.r.params.a.options: for enum and set
+a set positional before another|1.3 { run = "c"; params.a = { type = "set"; options = [ "x" ]; position = 1; }; params.b = { type = "string"; position = 2; required = true; }; }|pot: s/kit.nix: recipes.r.params.a: a set positional comes last
+a flag default that starts with -|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; default = "--evil"; }; }|pot: s/kit.nix: recipes.r.params.a.default: a value that starts with - (give a pattern that allows it)
 EOF
   refused "kits: kitsJust refuses a malformed param too" kfx "$(kr 1.3 '{ run = "c"; params.A = { type = "string"; flag = "-a"; }; }')" kitsJust /dev/null
   expect "with pot's check" holds 'pot: s/kit.nix: recipes.r.params.A: a param'"'"'s name is lowercase letters, digits and _ (starting with a letter)'
