@@ -24,7 +24,7 @@ producer's live output. `runs/2`, `trailer/1`, `policy.json/1`, `launch.json/1`,
 
 | Contract | Version | Producer | Reader | Owner |
 |---|---|---|---|---|
-| [`kit`](kit-1.md) | 1.x (1.0, 1.1 and 1.2) | providers (in tuteur's `tuteur.nix`, graft's `graft.nix`), a producer's repo kit, root kits | pot | pot |
+| [`kit`](kit-1.md) | 1.x (1.0, 1.1, 1.2 and 1.3) | providers (in tuteur's `tuteur.nix`, graft's `graft.nix`), a producer's repo kit, root kits | pot | pot |
 | [`pot-lib`](pot-lib-1.md) | 1 | pot (`pot.lib.pot.kitsFor`) | any producer of a bundle: tuteur's mkFlake, through the repository's `inputs.pot`; a flake of your own | pot |
 | [`pot-kits`](pot-kits-1.md) | 1 | `pot.lib.pot.kitsFor`, in the repository's evaluation | pot, at run start | pot |
 | [`grants`](grants-1.md) | 1, canonical 1 (frozen) | `pot grant` | pot, on each machine | pot |

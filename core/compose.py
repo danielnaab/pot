@@ -24,7 +24,7 @@ GRANTS_VERSION = 1
 CANONICAL = 1
 EXIT_GRANT = 125
 
-VERBS = ("explain", "why", "grant", "review", "init", "run", "serve", "runs", "doctor", "trailer")
+VERBS = ("explain", "why", "grant", "review", "init", "run", "serve", "runs", "doctor", "trailer", "exports")
 CONTEXT_FIELDS = {"extends", "mode", "access", "backend", "requires", "trust", "include", "commands",
                   "network", "nest"}
 MODES = ("in-place", "clone", "none")
@@ -143,19 +143,29 @@ REQUEST_KINDS = ("read", "write", "socket", "network", "env", "state", "capabili
 # kit/1 (missing version: 1.0). 1.1 adds version, agent and a command's dirs, and drops the command
 # fields dirs replaces. tools is packages' new name in both (packages stays as its alias).
 # 1.2 (v2.17.0 reads it; producers write it from v2.18.0) adds a command's hook and recipes as attrs.
-KIT_VERSIONS = ("1.0", "1.1", "1.2")
+# 1.3 adds a recipe's typed params and the fact it produces (recipe fields; its kit and command fields are 1.2's).
+KIT_VERSIONS = ("1.0", "1.1", "1.2", "1.3")
 KIT_FIELDS = {"1.0": {"packages", "tools", "env", "files", "protect", "requests", "commands", "recipes", "file", "kind",
                       "version"},
               "1.1": {"packages", "tools", "env", "files", "protect", "requests", "commands", "recipes", "file", "kind",
                       "version", "agent"},
               "1.2": {"packages", "tools", "env", "files", "protect", "requests", "commands", "recipes", "file", "kind",
                       "version", "agent"}}
+KIT_FIELDS["1.3"] = KIT_FIELDS["1.2"]
 COMMAND_FIELDS = {"1.0": {"program", "access", "requests", "args", "fixedDirs", "skillDirs", "realDirs", "memory",
                           "settings", "description"},
                   "1.1": {"program", "access", "requests", "args", "dirs", "settings", "description"},
                   "1.2": {"program", "access", "requests", "args", "dirs", "settings", "description", "hook"}}
+COMMAND_FIELDS["1.3"] = COMMAND_FIELDS["1.2"]
 HOOKS = ("pre-commit", "commit-msg", "prepare-commit-msg", "pre-push", "post-checkout", "post-merge")
 RECIPE_FIELDS = {"run", "description"}
+RECIPE_FIELDS_13 = RECIPE_FIELDS | {"params", "produces"}
+PRODUCES = ("check/1",)
+PARAM_FIELDS = {"type", "description", "required", "default", "pattern", "options", "flag", "position"}
+PARAM_TYPES = ("string", "bool", "int", "date", "path", "enum", "set")
+PARAM_NAME = re.compile(r"[a-z][a-z0-9_]*")
+PARAM_FLAG = re.compile(r"--?[A-Za-z0-9][A-Za-z0-9-]*")
+PARAM_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 RECIPE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 RECIPE_WORD = re.compile(r"[A-Za-z0-9._/=:,@+%-]+")
 DIR_FIELDS = {"from", "mode", "real", "copy", "label"}
@@ -903,13 +913,21 @@ def validate_kit(kit, where, home, root=True):
         # is a name; run is one of this kit's own commands, then literal words of a safe set (no shell syntax)
         if not RECIPE_NAME.fullmatch(str(n)):
             raise KitError(f"{where}: recipes.{n}: a recipe's name is letters, digits, _ and - (starting with a letter)")
-        if isinstance(body, dict):
-            if ver != "1.2" or not set(body) <= RECIPE_FIELDS or not isinstance(body.get("run"), str) \
-                    or not isinstance(body.get("description", ""), str) or "\n" in body.get("description", ""):
-                raise KitError(f"{where}: recipes.{n}: {{ run; description; }} (kit 1.2), or one line")
-            body = body["run"]
+        form = (f"{where}: recipes.{n}: {{ run; description; params; produces; }} (kit 1.3), or one line" if ver == "1.3"
+                else f"{where}: recipes.{n}: {{ run; description; }} (kit 1.2), or one line")
+        attrs = body if isinstance(body, dict) else None
+        if attrs is not None:
+            if ver == "1.2" and set(attrs) <= RECIPE_FIELDS_13:
+                for f in ("params", "produces"):
+                    if f in attrs:
+                        raise KitError(f'{where}: recipes.{n}.{f} is kit 1.3\'s (version = "1.3")')
+            if ver not in ("1.2", "1.3") or not set(attrs) <= (RECIPE_FIELDS_13 if ver == "1.3" else RECIPE_FIELDS) \
+                    or not isinstance(attrs.get("run"), str) \
+                    or not isinstance(attrs.get("description", ""), str) or "\n" in attrs.get("description", ""):
+                raise KitError(form)
+            body = attrs["run"]
         if not isinstance(body, str) or "\n" in body:
-            raise KitError(f"{where}: recipes.{n}: {{ run; description; }} (kit 1.2), or one line")
+            raise KitError(form)
         words = body.split(" ")
         if any(not RECIPE_WORD.fullmatch(w) for w in words):
             raise KitError(f"{where}: recipes.{n}: literal words only (letters, digits and . _ / = : , @ + % -, one space apart)")
@@ -917,7 +935,116 @@ def validate_kit(kit, where, home, root=True):
         if words[0] not in cmds:
             raise KitError(f"{where}: recipes.{n}: runs {words[0]}, which is not one of this kit's "
                            f"commands ({', '.join(cmds) or 'none'})")
+        if attrs is not None:
+            if attrs.get("produces") is not None and attrs["produces"] not in PRODUCES:
+                raise KitError(f'{where}: recipes.{n}.produces: "check/1", the one contract pot writes (or leave it out)')
+            check_params(attrs.get("params"), f"{where}: recipes.{n}.params")
     return reqs
+
+
+def _one_line(v):
+    """A string with no control character (a newline, a tab, an escape, NUL)."""
+    import unicodedata
+    return isinstance(v, str) and not any(unicodedata.category(c) == "Cc" for c in v)
+
+
+def check_params(params, where):
+    """kit 1.3's recipe params: { NAME = { type; description; required; default; pattern; options; flag | position; }; }.
+    A field given as null is a field left out, but for required (true or false). Each param in name order, then the recipe's positions and flags."""
+    if params is None:
+        return
+    if not isinstance(params, dict):
+        raise KitError(f"{where}: {{ NAME = {{ type; … }}; }}")
+    for name in sorted(params, key=str):
+        p, at = params[name], f"{where}.{name}"
+        if not isinstance(name, str) or not PARAM_NAME.fullmatch(name):
+            raise KitError(f"{at}: a param's name is lowercase letters, digits and _ (starting with a letter)")
+        if not isinstance(p, dict) or not set(p) <= PARAM_FIELDS:
+            raise KitError(f"{at}: {{ type; description; required; default; pattern; options; flag | position; }}")
+        t = p.get("type")
+        if not isinstance(t, str) or t not in PARAM_TYPES:
+            raise KitError(f"{at}.type: one of {', '.join(PARAM_TYPES)}")
+        if p.get("description") is not None and not _one_line(p["description"]):
+            raise KitError(f"{at}.description: one line of text")
+        if "required" in p and not isinstance(p["required"], bool):
+            raise KitError(f"{at}.required: true or false")
+        flag, pos = p.get("flag"), p.get("position")
+        if (flag is None) == (pos is None):
+            raise KitError(f"{at}: exactly one of flag and position")
+        if flag is not None and not (isinstance(flag, str) and PARAM_FLAG.fullmatch(flag)):
+            raise KitError(f"{at}.flag: -X or --NAME (letters, digits and -)")
+        if pos is not None and (not isinstance(pos, int) or isinstance(pos, bool) or pos < 1):
+            raise KitError(f"{at}.position: an integer from 1")
+        if t == "bool" and pos is not None:
+            raise KitError(f"{at}: a bool is a flag (position is for values)")
+        if p.get("pattern") is not None:
+            if t not in ("string", "path"):
+                raise KitError(f"{at}.pattern: for string and path")
+            ok = _one_line(p["pattern"])
+            if ok:
+                try:
+                    re.compile(p["pattern"])
+                except (re.error, RecursionError, OverflowError):
+                    ok = False
+            if not ok:
+                raise KitError(f"{at}.pattern: a regular expression, matched against the whole value")
+        if t in ("enum", "set"):
+            o = p.get("options")
+            if not isinstance(o, list) or not o or not all(_one_line(x) for x in o) or len(set(o)) != len(o):
+                raise KitError(f"{at}.options: a list of distinct strings, at least one")
+        elif p.get("options") is not None:
+            raise KitError(f"{at}.options: for enum and set")
+        if p.get("required") is True and p.get("default") is not None:
+            raise KitError(f"{at}: required, or a default: not both")
+        if p.get("default") is not None:
+            _, reason = param_value(p, p["default"])
+            if reason:
+                raise KitError(f"{at}.default: {reason}")
+    positional = sorted((p["position"], n) for n, p in params.items() if p.get("position") is not None)
+    if [i for i, _ in positional] != list(range(1, len(positional) + 1)):
+        raise KitError(f"{where}: positions are 1 to {len(positional)}, each once")
+    for n in sorted(n for _, n in positional[:-1]):     # the first by name, as kitsFor's
+        if not params[n].get("required") and params[n].get("default") is None:
+            raise KitError(f"{where}.{n}: an optional positional with no default comes last")
+    flags = {}
+    for n in sorted(params):
+        if params[n].get("flag") is not None:
+            flags.setdefault(params[n]["flag"], []).append(n)
+    for f in sorted(flags):                                 # the first flag, sorted
+        if len(flags[f]) > 1:
+            raise KitError(f"{where}: two params give the flag {f} ({flags[f][0]} and {flags[f][1]})")
+
+
+def param_value(p, v):
+    """One value of param P (a kit 1.3 param, checked): (the value, normalised, None), or (None, the reason)."""
+    t = p.get("type")
+    if t in ("string", "path"):
+        if not isinstance(v, str) or "\x00" in v:
+            return None, "a string" if t == "string" else "a path (a string)"
+        if p.get("pattern") is not None and re.fullmatch(p["pattern"], v) is None:
+            return None, f"the whole value must match {p['pattern']}"
+        return v, None
+    if t == "bool":
+        return (v, None) if isinstance(v, bool) else (None, "true or false")
+    if t == "int":
+        return (v, None) if isinstance(v, int) and not isinstance(v, bool) else (None, "an int")
+    if t == "date":
+        import datetime
+        if isinstance(v, str) and PARAM_DATE.fullmatch(v):
+            try:
+                datetime.date(int(v[:4]), int(v[5:7]), int(v[8:]))
+                return v, None
+            except ValueError:
+                pass
+        return None, "a date (YYYY-MM-DD)"
+    opts = p.get("options") or []
+    if t == "enum":
+        return (v, None) if isinstance(v, str) and v in opts else (None, f"one of {', '.join(opts)}")
+    if t == "set":
+        if isinstance(v, list) and all(isinstance(x, str) and x in opts for x in v) and len(set(v)) == len(v):
+            return [o for o in opts if o in v], None
+        return None, f"a list of distinct values among {', '.join(opts)}"
+    return None, f"a value of a type this pot does not read ({t})"
 
 
 def check_dirs(dirs, where):
@@ -2688,20 +2815,122 @@ def validate_bundle(b, where="pot-kits"):
         check_protect(p, f"{where}: protect")
 
 
-def recipe_argv(b, name, ctxname):
-    """pot dispatch --recipe NAME (0.7.0): the recipe's fixed words, as argv, from a checked pot-kits bundle's kits (the
-    repo kit's and each submodule kit's kit/1 `recipes`; the producer's own recipes are in kits.just alone). B is None
-    when the repository has no bundle. A name no kit has, or two kits have, is refused (exit 2)."""
-    kits = ([("self", b["self"])] if (b or {}).get("self") else []) + sorted(((b or {}).get("scions") or {}).items())
+def bundle_kits(b):
+    """A pot-kits bundle's kits, as (slot, kit): "self" (the repo kit) first, then "scions.NAME" by name. B is None when
+    the repository has no bundle."""
+    kits = [("self", b["self"])] if (b or {}).get("self") else []
+    return kits + [(f"scions.{w}", k) for w, k in sorted(((b or {}).get("scions") or {}).items())]
+
+
+def find_recipe(b, name, ctxname):
+    """pot dispatch --recipe NAME (0.7.0): the recipe NAME of a checked pot-kits bundle's kits (the repo kit's and each
+    submodule kit's kit/1 `recipes`; the producer's own recipes are in kits.just alone), as (slot, body). A name no kit
+    has, or two kits have, is refused (exit 2)."""
+    kits = bundle_kits(b)
     have = sorted({n for _, k in kits for n in (k.get("recipes") or {})})
-    found = [(w if w == "self" else f"scions.{w}", k["recipes"][name]) for w, k in kits if name in (k.get("recipes") or {})]
+    found = [(w, k["recipes"][name]) for w, k in kits if name in (k.get("recipes") or {})]
     if not found:
         there = ", ".join(have) if have else "it has none"
         raise Refusal(f"pot ({ctxname}): no recipe {name} in this repository's kits ({there})", 2)
     if len(found) > 1:
         raise Refusal(f"pot ({ctxname}): two kits have a recipe {name} ({' and '.join(w for w, _ in found)})", 2)
-    body = found[0][1]
-    return (body if isinstance(body, str) else body["run"]).split(" ")
+    return found[0]
+
+
+def recipe_params(body):
+    """A recipe's params (kit 1.3), {} for the string form and for none."""
+    return (body.get("params") if isinstance(body, dict) else None) or {}
+
+
+def resolve_params(body, given, name, ctxname):
+    """--params JSON (GIVEN, parsed: any JSON value) for the recipe NAME, checked against its params: the values, each
+    normalised, with each default filled in (a param with no value and no default is absent). Refused with exit 2:
+    not an object, an unknown param (the first, sorted), a missing required one (the first, sorted), a bad value."""
+    params = recipe_params(body)
+    if not isinstance(given, dict):
+        raise Refusal(f'pot ({ctxname}): --params is a JSON object of the recipe\'s params ({{"name": value, …}})', 2)
+    unknown = sorted(k for k in given if k not in params)
+    if unknown:
+        have = f"its params: {', '.join(sorted(params))}" if params else "it has none"
+        raise Refusal(f"pot ({ctxname}): recipe {name} has no param {unknown[0]} ({have})", 2)
+    for k in sorted(params):
+        if params[k].get("required") and k not in given:
+            raise Refusal(f"pot ({ctxname}): recipe {name} needs param {k}", 2)
+    values = {}
+    for k in sorted(params):
+        if k in given:
+            v, reason = param_value(params[k], given[k])
+            if reason:
+                raise Refusal(f"pot ({ctxname}): param {k} of recipe {name}: {reason}", 2)
+            values[k] = v
+        elif params[k].get("default") is not None:
+            values[k] = param_value(params[k], params[k]["default"])[0]
+    return values
+
+
+def params_digest(values):
+    """The digest of a run's param values after defaults: sha256- and the base64 of the SHA-256 of their canonical JSON
+    (keys sorted, no spaces, UTF-8)."""
+    text = json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256-" + base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode("ascii")
+
+
+def param_words(p, v):
+    """A param's value as argv words: a bool true is its flag alone and false nothing; a set is one word per value
+    (with its flag before each one when it is a flag); an int is decimal."""
+    if p["type"] == "bool":
+        return [p["flag"]] if v else []
+    vs = v if p["type"] == "set" else [v]
+    return [w for x in vs for w in ([p["flag"], str(x)] if p.get("flag") is not None else [str(x)])]
+
+
+def recipe_plan(b, name, ctxname, given=None):
+    """pot dispatch --recipe NAME --params JSON: the run a recipe makes. argv is the command, the recipe's literal
+    words, the flag params by name, then (when any positional gives a word) "--" and the positionals by position."""
+    slot, body = find_recipe(b, name, ctxname)
+    values = resolve_params(body, {} if given is None else given, name, ctxname)
+    params = recipe_params(body)
+    argv = (body if isinstance(body, str) else body["run"]).split(" ")
+    for k in sorted(params):
+        if params[k].get("flag") is not None and k in values:
+            argv += param_words(params[k], values[k])
+    tail = [w for _, k in sorted((params[k]["position"], k) for k in params if params[k].get("position") is not None)
+            if k in values for w in param_words(params[k], values[k])]
+    if tail:
+        argv += ["--"] + tail
+    return {"argv": argv, "kit": slot, "export": name, "values": values, "params_digest": params_digest(values),
+            "produces": body.get("produces") if isinstance(body, dict) else None}
+
+
+def recipe_argv(b, name, ctxname, given=None):
+    """The argv of recipe_plan: the recipe's words and its params'."""
+    return recipe_plan(b, name, ctxname, given)["argv"]
+
+
+EXPORTS_CONTRACT = "exports/1"
+
+
+def exports_doc(b, version):
+    """exports/1: the bundle's kits' recipes (never the producer's own), each with its params and what it produces,
+    sorted by name. B None (no bundle) or kits with no recipe give "exports": []."""
+    out = []
+    for slot, k in bundle_kits(b):
+        for n, body in (k.get("recipes") or {}).items():
+            attrs = body if isinstance(body, dict) else {}
+            run = body if isinstance(body, str) else body["run"]
+            params = [{"name": pn, "type": p.get("type"), "description": p.get("description"),
+                       "required": p.get("required") or False, "default": p.get("default"), "pattern": p.get("pattern"),
+                       "options": p.get("options"), "flag": p.get("flag"), "position": p.get("position")}
+                      for pn, p in sorted(recipe_params(body).items())]
+            out.append({"name": n, "description": attrs.get("description"), "kit": slot, "command": run.split(" ")[0],
+                        "params": params, "produces": attrs.get("produces")})
+    out.sort(key=lambda e: (e["name"], e["kit"]))
+    return {"contract": EXPORTS_CONTRACT, "producer": {"tool": "pot", "version": version}, "exports": out}
+
+
+def exports_text(b, version):
+    """exports/1's canonical bytes (as text): sorted keys, a two-space indent, a trailing newline."""
+    return json.dumps(exports_doc(b, version), sort_keys=True, indent=2, ensure_ascii=False) + "\n"
 
 
 BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]*")
