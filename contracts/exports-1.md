@@ -21,7 +21,8 @@ nobody edits it, and the repository's check fails when it differs from what the 
 
 `exports.facts.json` beside `kits.just`, wherever the bundle's producer writes `kits.just` (tuteur: the patterns
 folder, such as `nix/workspace/.patterns/`), and only where it writes `kits.just`. The name ends in `.facts.json` so
-that readers find it by name alone, anywhere in the tree. A repository whose kits declare no recipe has no file.
+that readers find it by name alone, anywhere in the tree. A repository whose kits declare no recipe has no file; `pot exports --json` there prints the document with
+`"exports": []`.
 
 ## Shape
 
@@ -45,7 +46,7 @@ that readers find it by name alone, anywhere in the tree. A repository whose kit
 | field | type | meaning |
 |---|---|---|
 | `name` | string | the recipe's name, `[A-Za-z][A-Za-z0-9_-]*` ([kit/1: Recipes](kit-1.md#recipes)) |
-| `description` | string or null | the recipe's `description`; null for the string form |
+| `description` | string or null | the recipe's `description`; null for the string form, or an attrs form with none |
 | `kit` | string | the kit that declares it: `self` or `scions.<name>` |
 | `command` | string | the kit command the recipe runs (the first word of `run`), for display only |
 | `params` | list of PARAM | its typed params, sorted by `name`; `[]` for none |
@@ -66,7 +67,7 @@ the kits themselves.
 | `default` | a value of `type`, or null | |
 | `pattern` | string or null | for `string` and `path`: a regular expression matched against the whole value (Python's `re.fullmatch`), never a search |
 | `options` | list of strings or null | for `enum` and `set` |
-| `flag` | string or null | the flag pot emits before the value (`bool`: the flag alone) |
+| `flag` | string or null | the flag pot emits before the value (`bool`: the flag alone). A `string` or `path` flag param with no `pattern` refuses a value that starts with `-`, which a program could read as an option: a `pattern` that matches it allows it |
 | `position` | integer or null | a positional's place, after a `--` pot inserts; exactly one of `flag` and `position` is set |
 
 Every field is always present.
@@ -91,3 +92,5 @@ with recipes but none that produces a fact. `invalid/` holds documents the schem
 - [kit/1: Recipes](kit-1.md#recipes), [pot-kits/1](pot-kits-1.md): `kits.just`, whose kit recipes this mirrors
 - The ecosystem exports design (potting-shed, `2026-11-23-ecosystem-exports`): kit 1.3's `params` and their closed
   type set
+- [core/compose.py](../core/compose.py): `exports_doc`, `exports_text`; [lib/kits-for.nix](../lib/kits-for.nix):
+  `exportsFacts`, the same bytes at evaluation

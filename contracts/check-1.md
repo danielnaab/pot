@@ -41,12 +41,30 @@ Only for a result that is a fact about the tree:
 - the run's workspace is clean when the run starts (no change to a tracked file, no untracked file that is not
   ignored, submodules included), and `HEAD` is the same commit when the run ends. A `pot dispatch` run's clone
   is clean at its base by construction, so that rule only refuses a run that moved `HEAD`;
-- the run ended with an `exit` event in [runs/2](runs-2.md), and pot passed it no hang-up or `SIGTERM` (a closed
-  pane is not a verdict).
+- the run ended with an `exit` event in [runs/2](runs-2.md), its command started, and nothing interrupted it: pot
+  passed it no hang-up or `SIGTERM` (a closed pane is not a verdict), and no ^C (`SIGINT`) ended it.
 
-Otherwise the run is logged as usual and no line is written; the run's log says why (runs/2's `after` event, logged
-after pot's attempt, gains `no_fact`: `dirty`, `head moved`, `interrupted`, or `write failed` when pot could not
-write the note, which it also says on stderr). A `lost` or `stopped` run writes nothing.
+A line is a verdict on the tree, so **when in doubt pot writes no line and logs why.** The run is logged as usual,
+and runs/2's `after` event, logged after pot's attempt, gains `no_fact`:
+
+| `no_fact` | when |
+|---|---|
+| `dirty` | the workspace was not clean at the start (never a clone's) |
+| `interrupted` | pot passed the run a hang-up or `SIGTERM`, or a ^C ended it: pot got `SIGINT`, or the command exited 130 (at a terminal the run is its own foreground group, so the command gets the ^C, not pot) |
+| `not started` | the backend failed before the command started |
+| `head unknown` | the backend cannot report the clone's `HEAD` when the run ends |
+| `head moved` | the clone's `HEAD` is not the base when the run ends |
+| `write failed` | pot could not write the note (it also says why on stderr), or the run's `after` was completed later by a reader (pot writes a note only at the run's own end) |
+
+A `lost` or `stopped` run writes nothing.
+
+**What each backend can tell.** Only bubblewrap passes a hang-up or `SIGTERM` on to the command; under another
+backend pot ends at once and the run is `lost`. Bubblewrap and Seatbelt write the run's status only once the command
+started, so pot tells `not started` apart there; under the container backend it cannot, and a failure before the
+command starts is recorded as the command's `fail`. Bubblewrap, Seatbelt and the container stage the clone's `HEAD`
+whatever it is. msb's bundle (`HEAD --branches --not BASE`) leaves `HEAD` out when the base holds it, so pot cannot
+tell `HEAD` at the base from `HEAD` moved back onto an older commit: under msb, until it reports the clone's `HEAD`,
+pot writes no line (`head unknown`). Daniel, 2026-12-24.
 
 ## How pot writes it
 
@@ -55,9 +73,10 @@ The run never touches the notes ref: host code writes it after the run's `exit` 
 - **Append only.** The new note is the old note's bytes plus one line. A note is never rewritten, so two hosts' notes
   join with `git notes merge -s cat_sort_uniq` without a conflict.
 - **Signed.** `git notes` cannot sign, so pot builds the notes commit itself: the note blob, the notes tree with git's
-  fan-out, a commit signed as the host signs its commits (`commit-tree -S`, from the repository's `user.signingkey`
-  and `gpg.format`; unsigned where it signs nothing), then `update-ref` with the old value. When another writer moved
-  the ref first, pot reads it again and appends again. The notes commit's message is
+  fan-out, a commit signed as the host signs its commits (`commit-tree -S` when the repository's `commit.gpgsign` is
+  true, with its `user.signingkey` and `gpg.format`; unsigned otherwise), then `update-ref` with the old value. When
+  another writer moved the ref first, or holds its lock, pot reads it again and appends again, backing off, and stops
+  after 10 attempts (`write failed`). Each git call gets no stdin and ends after 120 seconds. The notes commit's message is
   `check/1: EXPORT on tree SHORT of COMMIT-SHORT (pass|fail), run RUN on HOST`: the commit is in the message
 for people only.
 
@@ -121,4 +140,6 @@ non-zero exit, a line that names its commit, and a `not run` outcome. `tests/run
 - The repository facts design, step 2 (potting-shed, `2026-12-24-commit-facts/design.md`): the decisions this
   contract follows
 - [runs/2](runs-2.md): run ids, the `exit` event, `lost`
+- [core/facts.py](../core/facts.py): `check_line`, `write_check`; [core/pot.py](../core/pot.py): `check_fact`,
+  `recipe_start_keys`, `interrupted_run`
 - `git notes -h`, git 2.56.0: no signing option
