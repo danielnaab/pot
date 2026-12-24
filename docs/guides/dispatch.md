@@ -47,7 +47,20 @@ root repository such as `~/.workstation`. The terms are in [pot](../reference/po
 
    To run one of the repository's kit recipes instead of a command, for a schedule or a workflow, name it:
    `pot dispatch --recipe NAME`. pot runs the recipe's fixed words from the kits at the clone's base, and refuses
-   any arguments after it.
+   any arguments after it. A recipe with typed params (kit 1.3) takes their values as one JSON object, which pot
+   checks against the kit before anything starts (0.15.0):
+
+   ```
+   pot dispatch --recipe meeting-briefing --params '{"meeting": "2026-12-24-standup"}'
+   pot exports --argv meeting-briefing --params '{"meeting": "2026-12-24-standup"}'   # the argv, without a run
+   ```
+
+   `pot exports --json` lists the recipes and their params. A recipe that produces `check/1` (a gate) leaves its
+   result in a git note on the base commit's tree in your repository when the run ends, `pass` or `fail`:
+   `git notes --ref refs/notes/facts/check-1 show HEAD^{tree}`. pot writes it locally and never pushes it; when it
+   writes none (the run moved `HEAD`, was interrupted, or the write failed), the run's `after` event says why in
+   `no_fact` (`pot runs ID --follow --json` prints the log's lines;
+   [The check/1 note](../reference/pot.md#the-check1-note)).
 
    pot prints the run's id on stdout, and on stderr how to follow it:
    `pot: run 1ac1 in the background · dispatch · flexion-assistant · pot runs 1ac1 · pot review 1ac1`.
@@ -203,6 +216,10 @@ unfetched commits: over the cap, the startup line and `pot doctor` name the olde
 - **`ended      unknown: pot ended without an exit (killed or crashed)`.** pot was killed or crashed. The next
   `pot runs` or `pot review` copies the commits it made out of the clone, so the run is in `review` and
   `pot review 1ac1` reads them as usual.
+- **`pot (dispatch): recipe N needs param K`,** or `param K of recipe N: REASON`. Give the param in `--params`, as
+  the reason says; `pot exports --json` shows each param's type, pattern and options.
+- **`pot: run 1ac1: no check/1 note: …`.** pot could not write the gate's note (the reason is git's); the run's
+  result is in its log as usual. Run the recipe again once the repository's notes ref can be written.
 - **Anything else:** `pot doctor` checks the backend, user systemd, the grants file and the bindings.
 
 ## How it works

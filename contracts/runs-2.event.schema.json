@@ -162,6 +162,36 @@
             "type": "integer",
             "minimum": 1
           },
+          "export": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"
+          },
+          "params_digest": {
+            "type": "string",
+            "pattern": "^sha256-[A-Za-z0-9+/]{43}=$"
+          },
+          "produces": {
+            "enum": [
+              "check/1"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "commit",
+              "tree"
+            ],
+            "properties": {
+              "commit": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+              },
+              "tree": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+              }
+            }
+          },
           "resources": {
             "type": "object",
             "required": [
@@ -507,6 +537,14 @@
           },
           "recovered": {
             "const": true
+          },
+          "no_fact": {
+            "enum": [
+              "dirty",
+              "head moved",
+              "interrupted",
+              "write failed"
+            ]
           }
         }
       }

@@ -108,7 +108,7 @@ let
   limits' = { memoryMax = "50%"; tasksMax = 2048; } // limits;
   clones' = { keepDays = 14; maxSize = "20G"; } // clones;
   badLimits = lib.attrNames (removeAttrs limits [ "memoryMax" "tasksMax" ]) ++ lib.attrNames (removeAttrs clones [ "keepDays" "maxSize" ]);
-  reservedContexts = [ "explain" "why" "grant" "review" "init" "run" "serve" "runs" "doctor" ];
+  reservedContexts = [ "explain" "why" "grant" "review" "init" "run" "serve" "runs" "doctor" "exports" ];
   badContexts = lib.filter (n: lib.elem n reservedContexts) (lib.attrNames contexts);
 
   # §8: the standard set, first on every run's PATH (a root adds any other command to `tools`;

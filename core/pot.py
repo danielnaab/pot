@@ -32,6 +32,7 @@ import runs as R  # noqa: E402
 import pins as P  # noqa: E402
 import status as ST  # noqa: E402
 import fg as F  # noqa: E402
+import facts as FX  # noqa: E402
 
 # pot's version, set here alone (CHANGELOG.md names it; pot doctor prints it; pot init pins it), and the flake
 # reference pot init's root takes pot from (POT_INIT_URL replaces the whole reference, tag included)
@@ -39,7 +40,7 @@ VERSION = "0.14.1"
 URL = "github:danielnaab/pot"
 INSIDE_POLICY = "/run/pot/policy.json"
 FLAG_ARGS = {"--package", "--read", "--write", "--net", "--env", "--access", "--mode", "--repo", "--from",
-             "--instance", "--account", "--backend", "--resume", "--manifest", "--recipe"}
+             "--instance", "--account", "--backend", "--resume", "--manifest", "--recipe", "--params"}
 FLAG_BOOL = {"--clone", "--detach"}
 USAGE = """usage: pot [VERB | CONTEXT] [FLAGS] [--] [CMD [ARGS...]]
 
@@ -55,8 +56,11 @@ USAGE = """usage: pot [VERB | CONTEXT] [FLAGS] [--] [CMD [ARGS...]]
                                 asking for no more) on one answer, then the rest one by one
   pot dispatch [--from REF] [--detach] CMD
                                 run CMD in a throwaway clone; its commits come back by pot review RUN --fetch
-  pot dispatch [--from REF] [--detach] --recipe NAME
-                                the same, running a kit recipe's fixed words (no CMD or ARGS)
+  pot dispatch [--from REF] [--detach] --recipe NAME [--params JSON]
+                                the same, running a kit recipe: its words, then its typed params' (no CMD or ARGS)
+  pot exports --json            this repository's kits' recipes (exports/1, as exports.facts.json)
+  pot exports --argv NAME [--params JSON]
+                                the argv pot dispatch --recipe NAME would run, as JSON
   pot runs [RUN] [--json] [--follow] [--all]
                                 runs, from their logs (runs/2): running, exited, stopped, review
   pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [--flags] [--json]
@@ -1521,7 +1525,7 @@ def parse(argv, root):
             flags["help"] = True
             j += 1
             continue
-        if (verb == "explain" and a in ("--json", "--backend-command")) or (verb in ("why", "doctor") and a == "--json"):
+        if (verb == "explain" and a in ("--json", "--backend-command")) or (verb in ("why", "doctor", "exports") and a == "--json"):
             flags[a[2:]] = True
             j += 1
             continue
@@ -1539,6 +1543,12 @@ def parse(argv, root):
                 j += 1
             flags[n[2:]] = v
             j += 1
+            continue
+        if verb == "exports" and a == "--argv":
+            if j + 1 >= len(rest):
+                raise Usage("--argv needs a value")
+            flags["argv"] = rest[j + 1]
+            j += 2
             continue
         if verb == "run" and a == "--sibling":
             if j + 1 >= len(rest):
@@ -1612,6 +1622,9 @@ def parse(argv, root):
     if flags.get("recipe") is not None and cmd:
         # 0.7.0: the recipe's words are fixed; a workflow names the recipe, never its argv
         raise Usage("--recipe NAME runs the recipe's own words: give no command or arguments after it")
+    if flags.get("params") is not None and flags.get("recipe") is None and flags.get("argv") is None:
+        # 0.15.0: a recipe's typed params (kit 1.3), as one JSON object
+        raise Usage("--params JSON goes with --recipe NAME" + (" (pot exports --argv NAME --params JSON)" if verb == "exports" else ""))
     if flags.get("clone"):
         flags["mode"] = "clone"
     if flags.get("access") not in (None, "read", "write"):
@@ -2976,17 +2989,100 @@ def prepare_clone(host, root, rid, rundir, ctxname, flags):
     return info
 
 
-def recipe_cmd(host, ctxname, cinfo, name, system=None):
-    """pot dispatch --recipe NAME: the recipe's argv, from the clone's bundle (pot-kits/1), built as the run's own start
-    builds it (the same cache key, so the run builds nothing twice)."""
-    top = cinfo["path"]
+def workspace_bundle(host, top, ctxname, clone, system=None):
+    """The checked pot-kits bundle (kit.json) of the repository at TOP, built as a run's own start builds it (the same
+    cache key, so the run builds nothing twice); None when it has none."""
     rel = flake_dir(host, top)
-    b = None
-    if rel is not None:
-        out, bundle = repo_kit(host, {"top": top, "clone": True}, rel, ctxname, system)
-        if out is not None:
-            b = read_bundle(host, out, bundle, os.path.join(top, rel) if rel else top, ctxname)
-    return C.recipe_argv(b, name, ctxname)
+    if rel is None:
+        return None
+    out, bundle = repo_kit(host, {"top": top, "clone": clone}, rel, ctxname, system)
+    if out is None:
+        return None
+    return read_bundle(host, out, bundle, os.path.join(top, rel) if rel else top, ctxname)
+
+
+def parse_params(flags, ctxname):
+    """--params JSON (0.15.0): the value as given, for C.resolve_params; None without the flag."""
+    raw = flags.get("params")
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise C.Refusal(f"pot ({ctxname}): --params is a JSON object of the recipe's params ({{\"name\": value, …}})", 2) from None
+
+
+def recipe_cmd(host, ctxname, cinfo, name, system=None, flags=None):
+    """pot dispatch --recipe NAME [--params JSON]: the recipe's plan (C.recipe_plan: argv, kit, values, params_digest,
+    produces), from the clone's bundle (pot-kits/1) at the base, never the working tree's."""
+    given = parse_params(flags or {}, ctxname)
+    return C.recipe_plan(workspace_bundle(host, cinfo["path"], ctxname, True, system), name, ctxname, given)
+
+
+def exports_cmd(host, flags, cmd):
+    """pot exports --json: exports/1 for this repository's kits (the working tree's bundle, as pot grant reads it);
+    pot exports --argv NAME [--params JSON]: the argv pot dispatch --recipe NAME would run, as JSON."""
+    ctxname = "exports"
+    if cmd or bool(flags.get("json")) == (flags.get("argv") is not None):
+        raise Usage("pot exports --json, or pot exports --argv NAME [--params JSON]")
+    src = repo_of(host, os.path.realpath(os.getcwd()))
+    if src is None:
+        raise C.Refusal(f"pot ({ctxname}): {C.canon_path(os.getcwd(), host.home)} is not inside a git repository", 2)
+    b = workspace_bundle(host, src["top"], ctxname, False, run_system(host, C.resolve_context(host.root, host.root.get("defaultContext") or "work")))
+    if flags.get("json"):
+        sys.stdout.write(C.exports_text(b, VERSION))
+        return 0
+    plan = C.recipe_plan(b, flags["argv"], ctxname, parse_params(flags, ctxname))
+    print(json.dumps(plan["argv"], ensure_ascii=False))
+    return 0
+
+
+def recipe_start_keys(host, plan, cinfo):
+    """The start event's keys for pot dispatch --recipe (0.15.0): export and params_digest; for a recipe that produces a
+    contract, produces and subject, the base's commit and tree (check/1's note goes on that tree)."""
+    if not plan:
+        return {}
+    keys = {"export": plan["export"], "params_digest": plan["params_digest"]}
+    if plan.get("produces") and cinfo:
+        tree = run_git(host, cinfo["source"], "rev-parse", "--verify", f"{cinfo['base']}^{{tree}}").stdout.strip()
+        keys.update(produces=plan["produces"], subject={"commit": cinfo["base"], "tree": tree})
+    return keys
+
+
+def utc_of(local_iso):
+    """An event's local time (now_iso) as check/1's UTC time, YYYY-MM-DDTHH:MM:SSZ."""
+    return FX.utc(datetime.datetime.fromisoformat(local_iso).timestamp())
+
+
+def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
+    """check/1's writer (contracts/check-1.md), for after_event: called with the backend's after event, before it is
+    logged. It writes the note's line into the repository dispatch ran from (never the clone) on the base's tree, and
+    returns {} then, else {"no_fact": WHY}: interrupted (pot passed a hang-up or SIGTERM on), head moved (the run's HEAD,
+    as staged, is not the base), write failed (said on stderr too). A clone is clean by construction: never dirty."""
+    def fact(ev):
+        if interrupted:
+            return {"no_fact": "interrupted"}
+        base = cinfo["base"]
+        sd = staging_of(rundir)
+        if sd is None or ev.get("fetch_failed"):
+            err(f"pot: run {rid}: no check/1 note: the run's staging failed, so the HEAD it left is not known")
+            return {"no_fact": "write failed"}
+        head = run_git(host, sd, "rev-parse", "--verify", "--quiet", "refs/pot/head^{commit}").stdout.strip()
+        if head != base:
+            return {"no_fact": "head moved"}
+        tree = (sev.get("subject") or {}).get("tree") or ""
+        line = FX.check_line(VERSION, plan["export"], plan["kit"], plan["params_digest"], host.machine, rid,
+                             xev["status"], utc_of(sev["time"]), utc_of(xev["time"]))
+        short = lambda o: run_git(host, cinfo["source"], "rev-parse", "--short", o).stdout.strip() or o[:7]  # noqa: E731
+        msg = FX.message(plan["export"], short(tree), short(base), "pass" if xev["status"] == 0 else "fail", rid,
+                         host.machine)
+        try:
+            FX.write_check(host.git, cinfo["source"], base, line, msg, f"{rid}-{os.getpid()}")
+        except FX.FactError as e:
+            err(f"pot: run {rid}: no check/1 note: {e}")
+            return {"no_fact": "write failed"}
+        return {}
+    return fact
 
 
 def clone_notes(report, cinfo):
@@ -3055,6 +3151,7 @@ def run(host, root, context, flags, cmd):
             reported.append(state)
     background = False
     cinfo = None
+    plan = None         # pot dispatch --recipe: C.recipe_plan's argv, kit, values, params_digest and produces
     bprog = used_fd = None
     relay = None        # HUP and TERM while the backend runs and pot logs its end (fg.Relay)
     try:
@@ -3064,7 +3161,8 @@ def run(host, root, context, flags, cmd):
         if flags.get("recipe") is not None:
             # 0.7.0: the recipe's words, from the clone's bundle at the base (the kits this run gets), never the working
             # tree's; a refusal here leaves no clone or run folder (finally, below)
-            cmd = argv0 = recipe_cmd(host, ctx["name"], cinfo, flags["recipe"], run_system(host, ctx, flags))
+            plan = recipe_cmd(host, ctx["name"], cinfo, flags["recipe"], run_system(host, ctx, flags), flags)
+            cmd = argv0 = plan["argv"]
         clones_map = {cinfo["source"]: cinfo["path"]} if cinfo else (sib or {}).get("clones")
         try:
             inp, policy, report, bprog, ws = gather(host, root, context, flags, argv0, rundir, rid, clones_map, scope)
@@ -3228,6 +3326,7 @@ def run(host, root, context, flags, cmd):
             sev["resources"] = policy["backend"]["resources"]   # C1: this run's limits, or why it has none
         if sib:
             sev.update(via="sibling", invoker="run", caller=sib["callerId"], depth=sib["depth"])
+        sev.update(recipe_start_keys(host, plan, cinfo))
         log_start(rundir, sev)
         show("working", run_label(rid, ctx, ws))
         if detach:
@@ -3258,9 +3357,13 @@ def run(host, root, context, flags, cmd):
                 signal.signal(signal.SIGINT, was)
             if status < 0:
                 status = 128 - status       # killed by a signal (a scope's systemd-run): as the backend records it
-        log(rundir, {"ev": "exit", "by": "host", "status": status, "time": now_iso(),
-                     **({"killed": "caller"} if never else {})})
-        ev = after_event(bprog, rundir)
+        xev = {"ev": "exit", "by": "host", "status": status, "time": now_iso(), **({"killed": "caller"} if never else {})}
+        log(rundir, xev)
+        # check/1 (0.15.0): a recipe that produces it gets its note after the exit is logged, before the after event,
+        # which then says why there is none (no_fact)
+        fact = check_fact(host, rundir, rid, plan, cinfo, sev, xev, bool(relay and relay.got)) \
+            if plan and plan.get("produces") == "check/1" and cinfo else None
+        ev = after_event(bprog, rundir, fact=fact)
         if ev is None:
             # not final (the backend still held the run, or a recovery to retry): nothing logged, so the next pot runs
             # completes the after event
@@ -3766,7 +3869,7 @@ AFTER_PENDING = 75  # a backend's after: not final, ask again later (busy, or a 
 PENDING = {}        # run dir: the line of the backend's last after that left it pending (pot runs, pot review show it)
 
 
-def after_event(bprog, rundir, recovered=False):
+def after_event(bprog, rundir, recovered=False, fact=None):
     """The backend's after event (for a clone: the staging fetch and what it found), logged. None, with nothing
     logged, when the backend says it is not final (exit AFTER_PENDING, nothing on stdout): its own run still holds the
     run (pot-msb's run goes on after a pot killed alone), or a recovery it can retry (msb unreachable, a collection
@@ -3790,6 +3893,8 @@ def after_event(bprog, rundir, recovered=False):
         log(rundir, e)
     if recovered:
         ev["recovered"] = True
+    if fact:
+        ev.update(fact(ev))
     log(rundir, ev)
     return ev
 
@@ -6484,6 +6589,8 @@ def inner(root, verb, flags, cmd, context=None):
         raise C.Refusal(f"pot ({ctxn}): pot review is the host's: a run's output is reviewed outside it", 2)
     if verb == "doctor":
         raise C.Refusal("pot doctor runs on the host; inside a run, pot explain and pot why", 2)
+    if verb == "exports":
+        raise C.Refusal("pot exports runs on the host: it builds the repository's kits", 2)
     if context == "dispatch" or flags.get("mode") == "clone" or flags.get("detach") or flags.get("from"):
         # decision 19 (v2.20.0): nested dispatch and --detach are gone; dispatch is the host's
         raise C.Refusal(f"pot ({ctxn}): pot dispatch is the host's: a run starts no clone inside it; run it on the host")
@@ -6531,6 +6638,8 @@ def main(argv):
             return runs_cmd(host, root, flags, cmd)
         if verb == "doctor":
             return doctor(host, root, argv[0], bool(flags.get("json")))
+        if verb == "exports":
+            return exports_cmd(host, flags, cmd)
         if verb == "explain":
             return explain(host, root, context, flags, cmd)
         if verb == "why":
