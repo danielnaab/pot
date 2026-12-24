@@ -389,6 +389,16 @@ a default that is no date|1.3 { run = "c"; params.d = { type = "date"; flag = "-
 options on an int|1.3 { run = "c"; params.a = { type = "int"; flag = "-a"; options = [ "x" ]; }; }|pot: s/kit.nix: recipes.r.params.a.options: for enum and set
 a set positional before another|1.3 { run = "c"; params.a = { type = "set"; options = [ "x" ]; position = 1; }; params.b = { type = "string"; position = 2; required = true; }; }|pot: s/kit.nix: recipes.r.params.a: a set positional comes last
 a flag default that starts with -|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; default = "--evil"; }; }|pot: s/kit.nix: recipes.r.params.a.default: a value that starts with - (give a pattern that allows it)
+params that are no attribute set|1.3 { run = "c"; params = [ ]; }|pot: s/kit.nix: recipes.r.params: { NAME = { type; … }; }
+a description on two lines|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; description = "x\ny"; }; }|pot: s/kit.nix: recipes.r.params.a.description: one line of text
+a required that is no boolean|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; required = "yes"; }; }|pot: s/kit.nix: recipes.r.params.a.required: true or false
+a flag of another form|1.3 { run = "c"; params.a = { type = "string"; flag = "a"; }; }|pot: s/kit.nix: recipes.r.params.a.flag: -X or --NAME (letters, digits and -)
+a position of 0|1.3 { run = "c"; params.a = { type = "string"; position = 0; }; }|pot: s/kit.nix: recipes.r.params.a.position: an integer from 1
+a pattern on an int|1.3 { run = "c"; params.a = { type = "int"; flag = "-a"; pattern = "[0-9]+"; }; }|pot: s/kit.nix: recipes.r.params.a.pattern: for string and path
+a pattern that is no string|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; pattern = 1; }; }|pot: s/kit.nix: recipes.r.params.a.pattern: a regular expression, matched against the whole value
+an enum with no options|1.3 { run = "c"; params.a = { type = "enum"; flag = "-a"; options = [ ]; }; }|pot: s/kit.nix: recipes.r.params.a.options: a list of distinct strings, at least one
+required with a default|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; required = true; default = "x"; }; }|pot: s/kit.nix: recipes.r.params.a: required, or a default: not both
+an optional positional before another|1.3 { run = "c"; params.a = { type = "string"; position = 1; }; params.b = { type = "string"; position = 2; required = true; }; }|pot: s/kit.nix: recipes.r.params.a: an optional positional with no default comes last
 EOF
   refused "kits: kitsJust refuses a malformed param too" kfx "$(kr 1.3 '{ run = "c"; params.A = { type = "string"; flag = "-a"; }; }')" kitsJust /dev/null
   expect "with pot's check" holds 'pot: s/kit.nix: recipes.r.params.A: a param'"'"'s name is lowercase letters, digits and _ (starting with a letter)'

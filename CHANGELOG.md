@@ -47,7 +47,7 @@ v2.14.0's `sandbox` on).
   moved (the staged `refs/pot/head` is not the base; under bubblewrap none is a moved `HEAD` too), when pot passed it
   a hang-up or `SIGTERM`, or when the write failed (then on stderr: `pot: run RID: no check/1 note: WHY`: git's first
   error line, `the run's staging failed, so the HEAD it left is not known`, or `its after event is pending (pot runs
-  RID completes it)`). Git's calls have no terminal and end after 120 seconds, so a key that waits for a passphrase
+  RID completes it)`). Git's calls get no stdin and end after 120 seconds, so a key that waits for a passphrase
   never holds the run's end. `just NAME` in place writes no note.
 - **`exports.facts.json` in the bundle, and kitsFor's `passthru.exportsFacts`** ([pot-kits/1](contracts/pot-kits-1.md),
   [pot-lib/1](contracts/pot-lib-1.md)). The bundle holds exports/1's canonical bytes beside `kits.just`, and

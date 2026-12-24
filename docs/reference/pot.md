@@ -501,7 +501,7 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
   `interrupted` or `write failed` ([runs/2](../../contracts/runs-2.md)). A failed write also says why on stderr:
   `pot: run 1ac1: no check/1 note: WHY` (git's first error line, such as a held `refs/notes/facts/check-1.lock`; `refs/notes/facts/check-1 kept moving: 10 attempts lost to other writers`; or `the run's staging failed, so the HEAD it left
   is not known`; or `its after event is pending (pot runs RID completes it)`). A signing key that waits for a
-  passphrase gets no terminal: git's call ends after 120 seconds, and the write failed. A `lost` or `stopped` run
+  passphrase gets no stdin: git's call ends after 120 seconds, and the write failed. A `lost` or `stopped` run
   writes nothing, and an `after` that `pot runs` completed later (`recovered`) has `no_fact` `write failed`: pot
   writes a note only at the run's own end.
 - **Append only.** The new note is the old one plus a line, so the lines of several runs and hosts stay; another
