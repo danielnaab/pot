@@ -558,7 +558,7 @@ class Callers(Tmp):
             seen.append(system)
             return None, None
         with mock.patch.object(pot, "repo_kit", rk), mock.patch.object(pot, "flake_dir", return_value=""), \
-                mock.patch.object(C, "recipe_argv", return_value=["x"]):
+                mock.patch.object(C, "recipe_plan", return_value={"argv": ["x"]}):
             pot.recipe_cmd(h, "vm", {"path": "/x"}, "r", LINUX)
         self.assertEqual(seen, [LINUX])
 
