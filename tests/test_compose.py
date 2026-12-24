@@ -587,6 +587,18 @@ class Compose(unittest.TestCase):
                                ({"protect": ["b", "a"], "requests": {"network": ["y"]}}, "g")])
         self.assertEqual(m, {"protect": ["a", "b"], "requests": {"network": ["x", "y"]}})
 
+    def test_merge_manifests_null_is_not_given(self):
+        # as validate_kit reads it, a null is a field not given: a later manifest's null leaves the earlier value,
+        # and an earlier null takes the later one
+        m = C.merge_manifests([({"protect": ["a"], "requests": {"network": ["x"], "read": None},
+                                 "commands": {"c": {"program": "/nix/store/p", "requests": {"network": ["z"]}}}}, "f"),
+                               ({"protect": None, "env": None, "requests": {"network": None, "read": ["~/r"]},
+                                 "commands": {"c": {"requests": None}}}, "g")])
+        self.assertEqual(m, {"protect": ["a"], "requests": {"network": ["x"], "read": ["~/r"]},
+                             "commands": {"c": {"program": "/nix/store/p", "requests": {"network": ["z"]}}}})
+        m = C.merge_manifests([({"protect": None}, "f"), ({"protect": ["b"]}, "g")])
+        self.assertEqual(m, {"protect": ["b"]})
+
     def test_explain_text(self):
         p, rep = C.compose(inp(flags={"net": ["x.org"]}))
         t = C.explain_text(p, rep, root())
@@ -883,6 +895,19 @@ class Kit11(unittest.TestCase):
             "~/.c/projects/{workspace}/memory": {"from": "~/.cfg/projects/{workspace}/memory", "mode": "mirror",
                                                  "copy": ["MEMORY.md"], "label": "memory"}})
         C.validate_kit({**k, "version": "1.1"}, "k", HOME)
+
+    def test_one_point_oh_memory_malformed(self):
+        # a kit 1.0 memory that is not { at; host; } is a manifest error naming the kit and the field, not a KeyError
+        # in normalise_kit, at run start (compose) as in pot grant (validate_kit, then merge_manifests)
+        for bad in [{"at": "~/.c/projects"}, {"host": "~/.cfg/projects"}, "~/.c/projects", [],
+                    {"at": "~/.c/projects", "host": "~/.cfg/projects", "label": "x"},
+                    {"at": 1, "host": "~/.cfg/projects"}, {"at": "/abs", "host": "~/.cfg/projects"}]:
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(C.KitError, r"^k: commands\.c\.memory: "):
+                    C.validate_kit({"commands": {"c": {"memory": bad}}}, "k", HOME)
+                with self.assertRaisesRegex(C.Refusal, r"flake\.nix \(perSystem\) \(repo:example\.com/o/r\): commands\.c\.memory: "):
+                    C.compose(inp(workspace=[ws(kit={"commands": {"c": {"memory": bad}}})]))
+        C.validate_kit({"commands": {"c": {"memory": None}}}, "k", HOME)
 
 
 if __name__ == "__main__":

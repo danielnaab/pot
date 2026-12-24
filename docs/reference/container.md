@@ -285,7 +285,7 @@ script, workmux's clear, the `credential` and `mcp` bindings (their `capability`
 `selector`, `env`, `from` and `via`: references, never a value), and the kind (file or folder) of every file of the
 run's that the plan binds, but for the pipe and the sockets, which `run`'s helpers make. It holds no secret's value.
 `prepare --print` shows them, and the helpers' commands ([transcript](container/prepare.md#the-relays)). pot's default hidden list holds `~/.config/containers` and
-`~/.docker/config.json` (unreleased): no run can read or change the configuration of a later container run.
+`~/.docker/config.json` (0.3.0): no run can read or change the configuration of a later container run.
 
 ## Policy to flags
 

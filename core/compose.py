@@ -889,6 +889,15 @@ def validate_kit(kit, where, home, root=True):
         for at in fd:
             if not norm_path(at, f"{where}: commands.{name}.fixedDirs").startswith("~/"):
                 raise KitError(f"{where}: commands.{name}.fixedDirs: {at} must be in the run's HOME")
+        mem = c.get("memory")
+        if mem is not None:
+            # kit 1.0's memory (normalise_kit reads it as a mirror dir): { at = "~/run/path"; host = "~/host/dir"; }
+            if not isinstance(mem, dict) or set(mem) != {"at", "host"} \
+                    or not all(isinstance(mem[f], str) for f in ("at", "host")):
+                raise KitError(f"{where}: commands.{name}.memory: {{ at = \"~/run/path\"; host = \"~/host/dir\"; }}")
+            if not norm_path(mem["at"], f"{where}: commands.{name}.memory.at").startswith("~/"):
+                raise KitError(f"{where}: commands.{name}.memory: at must be in the run's HOME")
+            norm_path(mem["host"], f"{where}: commands.{name}.memory.host")
         check_dirs(c.get("dirs"), f"{where}: commands.{name}.dirs")
         if c.get("access", "write") not in ("read", "write"):
             raise KitError(f"{where}: commands.{name}.access: read or write")
@@ -2076,7 +2085,8 @@ def merged_version(ms):
 def merge_manifests(ms):
     """A repo kit from its perSystem `kit` and the root's repoKits matches, each as written: union of lists, M2
     for values, normalised (normalise_kit), at the newest version of the merged ones (merged_version). One
-    manifest is only normalised, at that version."""
+    manifest is only normalised, at that version. A null, at any depth the merge walks, is a field not given (as
+    validate_kit reads it): it neither replaces nor conflicts with another manifest's value."""
     if not ms:
         return {}
     ver = merged_version(ms)
@@ -2086,19 +2096,23 @@ def merge_manifests(ms):
     out = {"version": ver} if ver != "1.0" else {}
     for m, f in ms:
         for k, v in m.items():
-            if k in ("file", "version"):
+            if k in ("file", "version") or v is None:
                 continue
             if isinstance(v, list):
                 out[k] = out.get(k, []) + [x for x in v if x not in out.get(k, [])]
             elif isinstance(v, dict):
                 cur = out.setdefault(k, {})
                 for kk, vv in v.items():
+                    if vv is None:
+                        continue
                     if isinstance(vv, list):
                         cur[kk] = cur.get(kk, []) + [x for x in vv if x not in cur.get(kk, [])]
                     elif isinstance(vv, dict):
                         if not isinstance(cur.setdefault(kk, {}), dict):
                             raise KitError(f"{f}: {k}.{kk} has two values")
                         for kkk, vvv in vv.items():
+                            if vvv is None:
+                                continue
                             if kkk in cur.setdefault(kk, {}) and cur[kk][kkk] != vvv:
                                 raise KitError(f"{f}: {k}.{kk}.{kkk} has two values")
                             cur[kk][kkk] = vvv
