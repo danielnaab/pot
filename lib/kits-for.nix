@@ -289,7 +289,10 @@ let
 '';
 in
 if !builtins.isAttrs recipes || badRecipes != [ ]
-then throw "pot: kitsFor: recipes.${lib.head (badRecipes ++ [ "?" ])} is \"<command> <args>\" or { run; description; }"
+then throw (let b = lib.head (badRecipes ++ [ "?" ]); r = recipes.${b} or null;
+    newer = if builtins.isAttrs r then lib.findFirst (k: r ? ${k}) null [ "params" "produces" ] else null; in
+  if newer != null then "pot: kitsFor: recipes.${b}.${newer}: only a kit's recipe takes params and produces (a producer's own recipe is not an export)"
+  else "pot: kitsFor: recipes.${b} is \"<command> <args>\" or { run; description; }")
 else if twice != { }
 then throw "pot: kitsFor: two kits ship a command named ${lib.head (lib.attrNames twice)} (${lib.concatStringsSep " and " twice.${lib.head (lib.attrNames twice)}}): a wrapper has one name"
 else if recipeTwice != { }
