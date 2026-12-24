@@ -202,6 +202,8 @@ let
     then throw "${where}: runs ${cmd}, which is not one of this kit's commands (${lib.concatStringsSep ", " cmds})"
     else if produces != null && produces != "check/1"
     then throw "${where}.produces: \"check/1\", the one contract pot writes (or leave it out)"
+    else if builtins.seq params (params != [ ] && lib.elem "--" words)
+    then throw "${where}: a recipe with params has no -- in its run (pot inserts it before the positionals)"
     else builtins.seq params {
       inherit n from desc cmd; args = lib.drop 1 words;
       # its exports/1 entry (a kit's recipe only)

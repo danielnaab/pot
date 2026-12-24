@@ -388,6 +388,7 @@ positions with a gap|1.3 { run = "c"; params.a = { type = "string"; position = 2
 a default that is no date|1.3 { run = "c"; params.d = { type = "date"; flag = "-d"; default = "2025-02-29"; }; }|pot: s/kit.nix: recipes.r.params.d.default: a date (YYYY-MM-DD)
 options on an int|1.3 { run = "c"; params.a = { type = "int"; flag = "-a"; options = [ "x" ]; }; }|pot: s/kit.nix: recipes.r.params.a.options: for enum and set
 a set positional before another|1.3 { run = "c"; params.a = { type = "set"; options = [ "x" ]; position = 1; }; params.b = { type = "string"; position = 2; required = true; }; }|pot: s/kit.nix: recipes.r.params.a: a set positional comes last
+a -- in the run of a recipe with params|1.3 { run = "c --"; params.a = { type = "bool"; flag = "-a"; }; }|pot: s/kit.nix: recipes.r: a recipe with params has no -- in its run (pot inserts it before the positionals)
 a flag default that starts with -|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; default = "--evil"; }; }|pot: s/kit.nix: recipes.r.params.a.default: a value that starts with - (give a pattern that allows it)
 params that are no attribute set|1.3 { run = "c"; params = [ ]; }|pot: s/kit.nix: recipes.r.params: { NAME = { type; … }; }
 a description on two lines|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; description = "x\ny"; }; }|pot: s/kit.nix: recipes.r.params.a.description: one line of text

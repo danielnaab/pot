@@ -211,6 +211,12 @@ class Param(unittest.TestCase):
 
 
 class RecipeParams(unittest.TestCase):
+    def test_no_double_dash_with_params(self):
+        k = kit({"r": {"run": "mk run --", "params": {"a": {"type": "bool", "flag": "-a"}}}})
+        refused(self, k, "f: recipes.r: a recipe with params has no -- in its run (pot inserts it before the positionals)")
+        # without params, -- is a literal word as before
+        C.validate_kit(kit({"r": {"run": "mk run --"}}), "f", HOME)
+
     def test_positions(self):
         refused(self, with_params({"a": {"type": "string", "position": 1}, "b": {"type": "string", "position": 3}}),
                 "f: recipes.r.params: positions are 1 to 2, each once")

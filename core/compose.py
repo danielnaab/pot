@@ -939,6 +939,10 @@ def validate_kit(kit, where, home, root=True):
             if attrs.get("produces") is not None and attrs["produces"] not in PRODUCES:
                 raise KitError(f'{where}: recipes.{n}.produces: "check/1", the one contract pot writes (or leave it out)')
             check_params(attrs.get("params"), f"{where}: recipes.{n}.params")
+            if attrs.get("params") and "--" in words:
+                # pot inserts -- before the positionals: one in the words would end the options before the flag params
+                raise KitError(f"{where}: recipes.{n}: a recipe with params has no -- in its run "
+                               "(pot inserts it before the positionals)")
     return reqs
 
 

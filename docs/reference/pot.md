@@ -367,7 +367,8 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   against the recipe's params in the bundle at the base, fills in each default, and builds the argv: the recipe's
   words, then each flag param in the order of its name (the flag and the value; a `bool` the flag alone, when true;
   a `set` the flag once for each value, in the options' order), then, when a positional has a value, `--` and the
-  positionals by position (a `set` one word for each value). The argv is a list, never a shell string, and a value
+  positionals by position (a `set` one word for each value); so a recipe with params has no `--` of its own in
+  `run` ([kit/1](../../contracts/kit-1.md#params)). The argv is a list, never a shell string, and a value
   never adds reach: a `path` is a word in the argv, never a binding. Without `--params` the recipe gets `{}`. Refused
   with exit 2, before anything starts:
   - not a JSON object: `pot (dispatch): --params is a JSON object of the recipe's params ({"name": value, …})`;

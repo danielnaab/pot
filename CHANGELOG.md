@@ -18,8 +18,9 @@ v2.14.0's `sandbox` on).
   (`pot: FILE: recipes.N.params.P.type: one of string, bool, int, date, path, enum, set`); `params` or `produces` in
   a 1.2 kit: `pot: FILE: recipes.N.params is kit 1.3's (version = "1.3")`. Values never add reach: a `path` is a word
   in the argv, and params change no grant item or digest. A flag's `string` or `path` value (or default) that starts
-  with `-` needs a `pattern` that allows it (`a value that starts with - (give a pattern that allows it)`), so no value
-  is read as an option; a `set` positional comes last (`pot: FILE: recipes.N.params.P: a set positional comes last`),
+  with `-` needs a `pattern` that allows it (`a value that starts with - (give a pattern that allows it)`), so no string or
+  path value is read as an option; a recipe with params has no `--` in its `run` (`pot: FILE: recipes.N: a recipe
+  with params has no -- in its run (pot inserts it before the positionals)`); a `set` positional comes last (`pot: FILE: recipes.N.params.P: a set positional comes last`),
   as does an optional positional with no default; a description, option or pattern holds no ASCII control character
   (C0 or DEL), the same in kitsFor's evaluation and at build. A producer's own recipe (kitsFor's `recipes`) takes
   neither: `pot: kitsFor: recipes.N.params: only a kit's recipe takes params and produces (a producer's own recipe is

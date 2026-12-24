@@ -164,6 +164,8 @@ pot refuses a malformed param where it checks recipes (kitsFor, the bundle's bui
 - `pot: FILE: recipes.N.params.P: a set positional comes last` (it gives any number of words)
 - `pot: FILE: recipes.N.params.P: an optional positional with no default comes last`
 - `pot: FILE: recipes.N.params: two params give the flag F (P and Q)`
+- `pot: FILE: recipes.N: a recipe with params has no -- in its run (pot inserts it before the positionals)`: a `--`
+  in the words would end the options before the flag params pot appends
 
 The values a dispatch is given are refused with exit 2, and nothing starts ([pot's reference](../docs/reference/pot.md#recipes)).
 
