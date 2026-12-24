@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 import compose as C
 import facts as FX
@@ -58,6 +59,47 @@ class Parse(unittest.TestCase):
             pot.parse_params({"params": "{nope"}, "dispatch")
         self.assertEqual((e.exception.message, e.exception.status),
                          ('pot (dispatch): --params is a JSON object of the recipe\'s params ({"name": value, …})', 2))
+
+
+class Exports(unittest.TestCase):
+    """pot exports' forms and refusals (its output, from a real bundle, is in tests/run.sh's sibling section)."""
+
+    def setUp(self):
+        self.host = types.SimpleNamespace(git="git", machine="hostx", root={}, home="/h")
+
+    def test_usage(self):
+        for flags, cmd in (({}, []), ({"json": True, "argv": "x"}, []), ({"json": True}, ["extra"])):
+            with self.assertRaises(pot.Usage) as e:
+                pot.exports_cmd(self.host, flags, cmd)
+            self.assertEqual(str(e.exception), "pot exports --json, or pot exports --argv NAME [--params JSON]")
+
+    def test_outside_a_repository(self):
+        d = tempfile.mkdtemp()
+        was = os.getcwd()
+        try:
+            os.chdir(d)
+            with self.assertRaises(C.Refusal) as e:
+                pot.exports_cmd(self.host, {"json": True}, [])
+        finally:
+            os.chdir(was)
+            os.rmdir(d)
+        self.assertEqual(e.exception.status, 2)
+        self.assertTrue(e.exception.message.startswith("pot (exports): ")
+                        and e.exception.message.endswith(" is not inside a git repository"), e.exception.message)
+
+    def test_inside_a_run(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "policy.json")
+        with open(p, "w") as f:
+            json.dump({"context": "work"}, f)
+        with unittest.mock.patch.object(pot, "inside_run", return_value=True), \
+                unittest.mock.patch.object(pot, "inside_policy", return_value=p):
+            with self.assertRaises(C.Refusal) as e:
+                pot.inner({}, "exports", {"json": True}, [])
+        os.remove(p)
+        os.rmdir(d)
+        self.assertEqual((e.exception.message, e.exception.status),
+                         ("pot exports runs on the host: it builds the repository's kits", 2))
 
 
 class Repo(unittest.TestCase):

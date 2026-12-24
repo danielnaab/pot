@@ -2662,8 +2662,8 @@ EOF
 
 sec_sibling() {
   # v2.18.0: wrapped kit commands (D4) and the children table (§10); v2.20.0: siblings, not nesting (decisions
-  # 11-22, docs/reference/pot-siblings.md). nkp: a provider whose kit 1.2 declares commands with no requests (a
-  # check, a hook command), and one that needs reach, in its kit.nix; a fixture flake hands it to kitsFor as a
+  # 11-22, docs/reference/pot-siblings.md). nkp: a provider whose kit 1.3 declares commands with no requests (a
+  # check, a hook command, a gate with typed params), and one that needs reach, in its kit.nix; a fixture flake hands it to kitsFor as a
   # producer would, and gives tools with the wrappers over the programs (as tuteur's mkFlake does).
   prov nkp
   cat > "$work/src/nkp/kit.nix" <<'EOF'
@@ -2848,7 +2848,7 @@ EOF
 
   # the children table (explain)
   ran "sibling: explain agent" nb_ explain agent
-  expect "lists the siblings" holds "nk-chk nk-hook nk-net (nkp): sibling · agent (agent): exec"
+  expect "lists the siblings" holds "nk-chk nk-gate nk-hook nk-net (nkp): sibling · agent (agent): exec"
   expect "refuses what needs reach the run lacks" holds "  nk-wide: refused (needs WIDE_TOK)"
   refuse "no dispatch rows (decision 19)" holds "dispatch agent"
   ran "sibling: explain --json agent" nb_ explain --json agent
@@ -2858,7 +2858,7 @@ EOF
   expect "names its hook" has "pre-commit"
   expect "no row has a sub-table (each sibling's is composed at its start)" test "$(jq '[.children[] | select(has("children"))] | length' "$work/nexp.json")" = 0
   ran "sibling: explain true (no command kit)" nb_ explain true
-  expect "only the workspace's commands" holds "children   nk-chk nk-hook (nkp): sibling"
+  expect "only the workspace's commands" holds "children   nk-chk nk-gate nk-hook (nkp): sibling"
   expect "and a sibling with network, from a run with none, is refused" holds "  nk-net: refused (needs nothing.invalid:1)"
 
   # inside a run: a wrapped command is a sibling the host starts, under its own policy alone

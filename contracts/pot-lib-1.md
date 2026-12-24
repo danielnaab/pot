@@ -109,7 +109,7 @@ is written)`.
   says so ([pot-kits/1](pot-kits-1.md#finding-the-flake-directory)).
 - **Kit 1.3's recipes** (`params`, `produces`) are checked in the evaluation that gives `kitsJust` and
   `exportsFacts`, with [kit/1's](kit-1.md#params) messages, and again when the bundle builds (a pattern that is not a
-  regular expression is the build's alone).
+  regular expression, and a `string` or `path` default that its `pattern` does not match, are the build's alone).
 - **A kit with `packages` fails the build:** `pot: FILE: packages is tools' old name, gone in v2.17.0: give tools`
   ([kit/1](kit-1.md#compatibility)).
 
