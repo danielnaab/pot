@@ -138,9 +138,10 @@ Both read the logs again every half second.
   since `pot runs --all` reads every log still in pot's state.
 - [runs-2.event.schema.json](runs-2.event.schema.json) is one line of a run's log. Every event needs `ev` and `by`;
   each known kind's keys have their types, and the kinds and keys that this version may add are allowed.
-- [fixtures/runs-2/](fixtures/runs-2/) holds four runs' logs (`<id>.log.jsonl`: a clone in review, a stop for a
-  grant, a `pot host` run with its signatures, a sibling whose caller went away), each run's record as pot computes
-  it from that log (`<id>.record.json`), the list of the four (`list.json`), and a record as `pot runs --json`
+- [fixtures/runs-2/](fixtures/runs-2/) holds five runs' logs (`<id>.log.jsonl`: a clone in review, a stop for a
+  grant, a `pot host` run with its signatures, a sibling whose caller went away, and since 0.15.0 a gate's
+  `pot dispatch --recipe` run that was interrupted, with its `export`, `params_digest`, `produces`, `subject` and
+  `no_fact`), each run's record as pot computes it from that log (`<id>.record.json`), the list of the five (`list.json`), and a record as `pot runs --json`
   prints it inside a run (`inside-run.record.json`). Readers test against these.
 - pot's tests hold pot to them: `tests/run.sh contracts` validates the fixtures and checks that each record is
   what `core/runs.py` computes from its log; the `pot`, `dispatch`, `sibling` and `pi` sections validate every
