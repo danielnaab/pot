@@ -40,12 +40,16 @@ pot.lib.pot.kitsFor {
 | `scions.<name>` | `{ kit; file; }` | each submodule kit (a git submodule at a release tag), by its folder name. pot ties it to its submodule from `.gitmodules`, never from this name alone ([kit/1: Identity](kit-1.md#identity)). The argument's name is version 1's. |
 | `tools` | list of packages | the workspace's tools, for the bundle's `bin/`. A producer passes its merged tools and its own command. |
 | `files` | list of strings | what every run here sees read-only: paths relative to the flake directory, or `**/NAME` anywhere in the repository. A producer passes its own files (tuteur: `**/tuteur.nix`, `**/graft.nix` and its submodules folder). |
-| `recipes` | attrs, default `{ }` | the producer's own recipes, in [kit/1's recipe form](kit-1.md#recipes), written into the same `kits.just` as the kits' recipes (tuteur's are `outdated`, `upgrade` and a check). Unlike a kit's, a producer's recipe may run any tool. Written into `kits.just` since v2.18.0. Another shape: `pot: kitsFor: recipes.X is "<command> <args>" or { run; description; }`. |
+| `recipes` | attrs, default `{ }` | the producer's own recipes, in [kit/1's recipe form](kit-1.md#recipes) without kit 1.3's `params` and `produces` (`pot: kitsFor: recipes.X.params: only a kit's recipe takes params and produces (a producer's own recipe is not an export)`), written into the same `kits.just` as the kits' recipes (tuteur's are `outdated`, `upgrade` and a check). Unlike a kit's, a producer's recipe may run any tool. Written into `kits.just` since v2.18.0. Another shape: `pot: kitsFor: recipes.X is "<command> <args>" or { run; description; }`. |
 
 The result has `passthru.wrappers`, the declared commands' wrappers as one package, which a producer puts over the
 programs in its tools (tuteur's mkFlake does, keeping the tools without them as `tools.passthru.unwrapped`), and
 `passthru.kitsJust`, the text of `kits.just`, a plain string with no store paths, so a producer can write the file
-and compare it from `nix eval` alone. In graft v2.17.x `wrappers` was an empty package.
+and compare it from `nix eval` alone. In graft v2.17.x `wrappers` was an empty package. Since pot 0.15.0 it also has
+`passthru.exportsFacts`, the bytes of the bundle's `exports.facts.json` ([exports/1](exports-1.md)) as a string:
+`nix eval --raw .#packages.SYSTEM.pot-kits.exportsFacts` gives it without a build. `""` means no file: the kits
+declare no recipe, and the producer writes nothing. `producer.version` in it is the pot kitsFor comes from; a copy
+that differs only there is current ([exports/1](exports-1.md#shape)).
 
 tuteur's mkFlake's call, for a consumer whose submodules folder is `.patterns`:
 
@@ -103,6 +107,9 @@ is written)`.
 - **No `pot-kits`, no kits.** A producer that calls kitsFor only when the repository brings pot (tuteur's mkFlake
   with no `inputs.pot`) gives no bundle; pot then runs with no repo kit, submodule kits or protections from it, and
   says so ([pot-kits/1](pot-kits-1.md#finding-the-flake-directory)).
+- **Kit 1.3's recipes** (`params`, `produces`) are checked in the evaluation that gives `kitsJust` and
+  `exportsFacts`, with [kit/1's](kit-1.md#params) messages, and again when the bundle builds (a pattern that is not a
+  regular expression, and a `string` or `path` default that its `pattern` does not match, are the build's alone).
 - **A kit with `packages` fails the build:** `pot: FILE: packages is tools' old name, gone in v2.17.0: give tools`
   ([kit/1](kit-1.md#compatibility)).
 

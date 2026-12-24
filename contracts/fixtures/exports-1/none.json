@@ -1,0 +1,17 @@
+{
+  "contract": "exports/1",
+  "exports": [
+    {
+      "command": "tuteur",
+      "description": null,
+      "kit": "scions.tuteur",
+      "name": "status",
+      "params": [],
+      "produces": null
+    }
+  ],
+  "producer": {
+    "tool": "pot",
+    "version": "0.15.0"
+  }
+}

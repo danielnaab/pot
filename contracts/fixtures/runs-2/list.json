@@ -3,6 +3,69 @@
  "runs": [
   {
    "version": 2,
+   "id": "5e1a",
+   "state": "exited",
+   "context": "dispatch",
+   "mode": "clone",
+   "command": {
+    "name": "nk-gate",
+    "kit": "git:https://example.org/gates.git",
+    "instance": null,
+    "typed": [
+     "nk-gate",
+     "--mode",
+     "pass",
+     "--",
+     "docs"
+    ]
+   },
+   "argv": [
+    "/nix/store/0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f-nk-gate/bin/nk-gate",
+    "--mode",
+    "pass",
+    "--",
+    "docs"
+   ],
+   "workspace": [
+    {
+     "id": "repo:platform-vm:2222/daniel/notes",
+     "path": "/home/daniel/src/notes",
+     "name": "notes"
+    }
+   ],
+   "invoker": "person",
+   "detached": false,
+   "pane": null,
+   "rexBlock": null,
+   "thread": null,
+   "via": null,
+   "parent": null,
+   "started": "2026-12-24T10:02:11",
+   "ended": "2026-12-24T10:03:40",
+   "exit": 129,
+   "lost": false,
+   "stop": null,
+   "clone": {
+    "base": "d41a7c3e9b0f",
+    "branch": "main",
+    "commits": 0,
+    "submoduleCommits": 0,
+    "unsigned": 0,
+    "refs": {},
+    "uncommitted": 0,
+    "nested": [],
+    "fetchFailed": null,
+    "size": 1048576,
+    "fetched": null,
+    "discarded": null,
+    "keptUntil": null,
+    "agentConfig": []
+   },
+   "attention": [],
+   "children": []
+  },
+  {
+   "version": 2,
    "id": "7d21",
    "state": "exited",
    "context": "work",

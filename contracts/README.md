@@ -3,7 +3,7 @@ status: working
 ---
 # pot's contracts
 
-pot meets other parties through ten contracts. A contract gets a version when its producer and its reader are
+pot meets other parties through twelve contracts. A contract gets a version when its producer and its reader are
 pinned by different parties: a provider's tag and a repository's producer, a repository's `inputs.pot` and a root's
 pot, or the pots of two machines that share one grants file. A file that one build both writes and reads stays
 internal, so the root manifest has no version. A run's `policy.json` and `launch.json` have one
@@ -20,11 +20,11 @@ what graft v2.21.0's pot does ([CHANGELOG](../CHANGELOG.md)).
 **What a contract is.** Prose, a JSON Schema (2020-12) and golden fixtures, all owned by the producer: the prose
 says what the values mean, the schema what this release emits, and the fixtures are what readers test against.
 The producer tests that what it really emits validates; a reader tests against the fixtures, never against the
-producer's live output. `runs/2`, `trailer/1`, `policy.json/1`, `launch.json/1` and `doctor/1` have all three; the others are prose until their next change.
+producer's live output. `runs/2`, `trailer/1`, `policy.json/1`, `launch.json/1`, `doctor/1`, `check/1` and `exports/1` have all three; the others are prose until their next change.
 
 | Contract | Version | Producer | Reader | Owner |
 |---|---|---|---|---|
-| [`kit`](kit-1.md) | 1.x (1.0, 1.1 and 1.2) | providers (in tuteur's `tuteur.nix`, graft's `graft.nix`), a producer's repo kit, root kits | pot | pot |
+| [`kit`](kit-1.md) | 1.x (1.0, 1.1, 1.2 and 1.3) | providers (in tuteur's `tuteur.nix`, graft's `graft.nix`), a producer's repo kit, root kits | pot | pot |
 | [`pot-lib`](pot-lib-1.md) | 1 | pot (`pot.lib.pot.kitsFor`) | any producer of a bundle: tuteur's mkFlake, through the repository's `inputs.pot`; a flake of your own | pot |
 | [`pot-kits`](pot-kits-1.md) | 1 | `pot.lib.pot.kitsFor`, in the repository's evaluation | pot, at run start | pot |
 | [`grants`](grants-1.md) | 1, canonical 1 (frozen) | `pot grant` | pot, on each machine | pot |
@@ -34,6 +34,8 @@ producer's live output. `runs/2`, `trailer/1`, `policy.json/1`, `launch.json/1` 
 | [`launch.json`](launch-1.md) | 1 | pot, for each run (a backend's `prepare` adds its keys) | pot's backends (bubblewrap, Seatbelt, a backend built apart), pot | pot |
 | [`trailer`](trailer-1.md) | 1 | `pot trailer` | tuteur's `ci signers`, later grove, any program that reads commits | pot |
 | [`doctor`](doctor-1.md) | 1 (since 0.7.0) | `pot doctor --json` | grove's host report, any program that asks a host about its pot | pot |
+| [`check`](check-1.md) | 1 (draft, from the release with kit 1.3) | pot's host side, at the end of a run of a recipe that produces it: a line in a note on the checked commit's tree in `refs/notes/facts/check-1` | grove (`check.failed`, `check.unrun`), any program that reads a commit's notes | pot |
+| [`exports`](exports-1.md) | 1 (draft, from the release with kit 1.3) | `pot.lib.pot.kitsFor`, as `exports.facts.json`, which a producer copies into the repository beside `kits.just` | grove, any program that shows or starts recipes without Nix | pot |
 
 ## How the arrows point
 
@@ -45,6 +47,7 @@ providers ──▶ a producer (tuteur's mkFlake) ──pot-lib/1 (the repositor
 tuteur check, inside a run ──run-env/1 (pot why URL --json)──▶ pot
 tuteur ci signers ──trailer/1 (git log)──▶ the commits pot trailer marked
 grove here --report ──doctor/1 (pot doctor --json)──▶ pot, on each host
+grove ──check/1 (refs/notes/facts/check-1), exports/1 (exports.facts.json at HEAD)──▶ what pot wrote
 pot ──▶ git facts: .gitmodules and gitlinks at HEAD, the tags at a submodule's URL
 ```
 

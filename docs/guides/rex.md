@@ -69,7 +69,9 @@ names the repository's pot-kits bundle (the `package` item its kit gives as `too
 holds each kit's `recipes`. A producer's own recipes are only in `kits.just`, so they are not listed, and dispatch
 does not run them either. A name that two kits have is listed with `two kits have it (…): pot dispatch refuses it`.
 
-Choosing a recipe is safe as one choice: a recipe's words are fixed, and dispatch refuses arguments. The split below
+Choosing a recipe is safe as one choice: a recipe's words are fixed, and dispatch refuses arguments. The picker
+gives no `--params` (kit 1.3's typed params, 0.15.0): a param gets its default, and a recipe with a required param
+is refused (`recipe NAME needs param P`). The split below
 the focused pane takes the focus. It runs `pot dispatch --recipe NAME --detach`, which prints the run's id, and
 waits for Enter. If a kit needs a grant, the dispatch asks in that pane before it detaches, where you answer it. The
 pane is focused because a `--detach` run writes no [terminal status](../reference/pot.md#terminal-status): an

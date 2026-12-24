@@ -1,0 +1,1 @@
+{"contract":"check/1","producer":{"tool":"pot","version":"0.15.0"},"export":"gate","kit":"self","params_digest":"sha256-RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o=","host":"platform-vm","run":"7c1e","outcome":"not run","exit":0,"started_at":"2026-12-24T10:02:11Z","ended_at":"2026-12-24T10:03:40Z"}

@@ -112,7 +112,7 @@ pot.lib.mkRoot {
 ```
 
 Its arguments are the options below. It checks every kit manifest when it builds, so a bad kit fails the root's
-build. A context named like a verb (`runs` and `doctor` included) is an evaluation error:
+build. A context named like a verb (`runs`, `doctor` and, since 0.15.0, `exports` included) is an evaluation error:
 `pot: mkRoot: a context may not be named like a pot verb: …`.
 
 You run the `pot` on your `PATH`. The home-manager module also writes `<home>/.config/pot/launcher`, a link to its
@@ -339,7 +339,7 @@ when you fetch them with [`pot review ID --fetch`](#pot-review), as `refs/remote
 
 ```
 pot dispatch [FLAGS] [--from REF] [--detach] [--] CMD [ARGS...]
-pot dispatch [FLAGS] [--from REF] [--detach] --recipe NAME
+pot dispatch [FLAGS] [--from REF] [--detach] --recipe NAME [--params JSON]
 pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode clone
 ```
 
@@ -347,7 +347,7 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   (or `--mode clone`) puts another in-place context with write access in clone mode, keeping that context's name
   and state, so `pot --clone claude` resumes `work`'s transcripts. Clone mode requires `same-path-clone`.
 - **`--recipe NAME`** (0.7.0) runs a kit [recipe](#schema) instead of a command: its fixed words (`recipes.NAME`, its
-  `run` in kit 1.2's attrs form), from the bundle built from the clone at the base, as the run's kits are, never
+  `run` in the attrs form of kit 1.2 and 1.3), from the bundle built from the clone at the base, as the run's kits are, never
   from your working tree. So a workflow names the recipe, never its argv (`pot dispatch --recipe meeting-triage`).
   The recipes are the repo kit's and each submodule kit's in the bundle's `kit.json`; a producer's own recipes are
   only in `kits.just`. The record and `pot runs` show the command the recipe ran (`command.typed`, `argv`). Refused
@@ -362,6 +362,31 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   - with a verb (`pot explain --recipe NAME`): `pot: --recipe NAME goes with a run: pot dispatch --recipe NAME`.
 
   A refused recipe leaves no clone or run folder.
+- <a id="recipes"></a>**`--params JSON`** (0.15.0) gives a recipe's typed params ([kit 1.3](../../contracts/kit-1.md#params)) as one
+  JSON object, `pot dispatch --recipe meeting-briefing --params '{"meeting": "2026-12-24-standup"}'`. pot checks it
+  against the recipe's params in the bundle at the base, fills in each default, and builds the argv: the recipe's
+  words, then each flag param in the order of its name (the flag and the value; a `bool` the flag alone, when true;
+  a `set` the flag once for each value, in the options' order), then, when a positional has a value, `--` and the
+  positionals by position (a `set` one word for each value); so a recipe with params has no `--` of its own in
+  `run` ([kit/1](../../contracts/kit-1.md#params)). The argv is a list, never a shell string, and a value
+  never adds reach: a `path` is a word in the argv, never a binding. Without `--params` the recipe gets `{}`. Refused
+  with exit 2, before anything starts:
+  - not a JSON object: `pot (dispatch): --params is a JSON object of the recipe's params ({"name": value, …})`;
+  - a key the recipe has no param for (the first, sorted): `pot (dispatch): recipe N has no param K (its params: a,
+    b)`, or `(it has none)`;
+  - a required param with no value (the first, sorted): `pot (dispatch): recipe N needs param K`;
+  - a value that is not one of the param's: `pot (dispatch): param K of recipe N: REASON`, REASON being `a string`,
+    `a path (a string)`, `the whole value must match PATTERN` (a `pattern` is matched against the whole value,
+    never searched), `a value that starts with - (give a pattern that allows it)` (a flag's `string` or `path` with
+    no `pattern`, which a program could read as an option; a positional follows `--`), `true or false`, `an int`, `a date (YYYY-MM-DD)`, `one of A, B, C` or `a list of distinct
+    values among A, B, C`;
+  - without `--recipe`: `pot: --params JSON goes with --recipe NAME`.
+
+  The run's `start` event carries `export` (the recipe's name) and `params_digest`, the SHA-256 of the values after
+  defaults ([check/1](../../contracts/check-1.md#params-digest); `{}` gives
+  `sha256-RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o=`), and for a recipe that produces a contract `produces`
+  (`"check/1"`) and `subject`, the base's full commit and tree ids ([runs/2](../../contracts/runs-2.md)).
+  `pot exports --argv NAME --params JSON` prints the argv without a run ([pot exports](#pot-exports)).
 - **The base** is `--from REF`, default `HEAD`, resolved in your repository: `pot (dispatch): --from X: not a commit
   in DIR` otherwise. The clone's branch is the base's branch (`--from main`, `--from origin/x` gives `x`, `HEAD` on a
   branch gives that branch); a tag, a commit or a detached `HEAD` gives a branch `pot-<id>`. The clone keeps only
@@ -454,6 +479,58 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   clone of its own (nested dispatch); v2.20.0 removed it, with no nested child in 60 runs on platform-vm. An agent
   that hands off work asks you to run `pot dispatch` on the host.
 
+#### The check/1 note
+
+A recipe that `produces = "check/1"` (kit 1.3) is a gate, and since 0.15.0 its `pot dispatch --recipe` run leaves
+its result in git: one line of [check/1](../../contracts/check-1.md) in the git note on the base commit's tree, in
+`refs/notes/facts/check-1` of the repository you ran `pot dispatch` from, never in the clone. The line says whether
+the gate passed (`exit` 0) or failed, with the export, its kit, the params digest, the host, the run's id and its
+start and end times in UTC. Read it with:
+
+```sh
+git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
+```
+
+- **When.** Host code writes the line after the run's `exit` is logged and before its `after` event; the run itself
+  never touches the notes ref. A clone is clean at its base, so the result is a fact about that tree.
+- **No line when in doubt:** a line is a verdict on the tree. The `after` event then has `no_fact`
+  ([runs/2](../../contracts/runs-2.md)):
+  - `interrupted`: pot passed the run a hang-up or `SIGTERM` (a closed pane is not a verdict; bubblewrap only, since
+    under another backend pot ends at once and the run reads `lost`), or a ^C ended it: pot got it, or the command
+    ended of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGKILL` (an OOM kill too) or `SIGTERM` (129, 130, 131, 137, 143). At a terminal the run is its own foreground group, so
+    the command gets the ^C: one that catches it and exits with another status is read as its own exit;
+  - `not started`: the backend failed before it ran the sandbox (bubblewrap, Seatbelt and the container backend
+    write `status` only once they ran bwrap, sandbox-exec or the container engine), the container engine's own
+    failure (its exit 125), or the command could not be run (126, 127). A failure inside the sandbox or the engine's own run, before the command's exec, is the command's
+    `fail`;
+  - `submodules missing`: a submodule with no checkout in the clone (one never initialised in the repository's main
+    git dir, including one initialised only in a linked worktree, or a nested one). pot's clone does not yet check out
+    nested submodules, so a repository with nested submodules gets no check/1 line;
+  - `head unknown`: the backend cannot report the clone's `HEAD`. msb's bundle leaves `HEAD` out when the base
+    holds it, so under msb pot writes no line at all;
+  - `head moved`: the staged `refs/pot/head` is not the base (bubblewrap, Seatbelt and the container stage `HEAD`
+    always: none is an unborn `HEAD`, moved too);
+  - `write failed`: the note could not be written. It also says why on stderr, `pot: run 1ac1: no check/1 note:
+    WHY`: git's first error line (such as a held `refs/notes/facts/check-1.lock`), `refs/notes/facts/check-1 kept
+    moving: 10 attempts lost to other writers`, `the run's staging failed, so the HEAD it left is not known`, or `its
+    after event is pending (pot runs RID completes it)`. A signing key that waits for a passphrase gets no stdin:
+    git's call ends after 120 seconds, and the write failed.
+
+  A producing run that wrote no line ends with one stderr line that names its `no_fact`, `pot: run RID: no check/1
+  note: REASON` (for `write failed`, the line above, with git's reason). A `lost` or `stopped` run writes nothing,
+  and an `after` that `pot runs` completed later (`recovered`) has
+  `no_fact` `write failed`: pot writes a note only at the run's own end.
+- **Append only.** The new note is the old one plus a line, so the lines of several runs and hosts stay; another
+  writer that moved the ref first makes pot read it again and append again.
+- **Signed** as your commits are: when `commit.gpgsign` is true in the repository, pot builds the notes commit itself
+  and signs it (`git notes` cannot sign), with your `user.signingkey` and `gpg.format`, as your identity
+  (`user.name` and `user.email`, or `GIT_AUTHOR_*` and `GIT_COMMITTER_*`). Replace refs never choose the tree. Its message is
+  `check/1: EXPORT on tree SHORT of COMMIT-SHORT (pass|fail), run RUN on HOST`.
+- **Never pushed.** pot writes the note locally; grove shows notes the remote lacks, and pushes
+  `refs/notes/facts/*` when you confirm.
+
+Out of scope: a recipe run in place, `just NAME`, writes no note. Only `pot dispatch --recipe` does.
+
 ### Root repositories
 
 A root's source repositories (`rootRepos`) decide what every run may do, so a run never writes one in place.
@@ -510,7 +587,7 @@ pot ships agent kits as functions that a root calls, such as `pot.kits.claude-co
 
 ```nix
 kit = {
-  version = "1.2";                             # optional: "1.0" when missing
+  version = "1.3";                             # optional: "1.0" when missing
   # see
   tools = [ ];                                 # packages on PATH
   env.set = { };
@@ -529,6 +606,9 @@ kit = {
   commands.meeting-kit = { program = "${pkg}/bin/meeting-kit"; access = "write"; requests = { }; };
   # recipes: data from which pot generates just recipes (kits.just)
   recipes.meeting-run = "meeting-kit run";
+  # 1.3: typed params, and the fact a recipe produces
+  recipes.check = { run = "meeting-kit check"; produces = "check/1";
+                    params.meeting = { type = "string"; required = true; flag = "--meeting"; }; };
   # 1.1, a root's kit only: how pot recognises this agent and its instances
   agent = { markers = [ "CLAUDECODE" ]; select.env.CLAUDE_CONFIG_DIR = "~/.claude-accounts/flexion"; };
 };
@@ -536,7 +616,7 @@ kit = {
 
 | Field | Kind | Meaning |
 |---|---|---|
-| `version` | | `"1.0"` (when missing), `"1.1"` or `"1.2"`. A newer minor is refused: `pot: FILE: kit version 1.3 is newer than this pot reads (1.0, 1.1, 1.2): take a newer pot`. |
+| `version` | | `"1.0"` (when missing), `"1.1"`, `"1.2"` or `"1.3"` (0.15.0). A newer minor is refused: `pot: FILE: kit version 1.4 is newer than this pot reads (1.0, 1.1, 1.2, 1.3): take a newer pot`. |
 | `tools` | see | On `PATH`. A repo kit's tools reach every run in its workspace; a submodule kit's do not. Its old name, `packages`, is refused when a kit is built: `pot: FILE: packages is tools' old name, gone in v2.17.0: give tools`; pot still reads it in a bundle that graft v2.16.x built. |
 | `agent` | | Kit 1.1, a root's kit only (elsewhere: `agent: only a root's kit may declare it`): `markers` (variables that mean the caller is this agent), `select.env` (the caller's variables that choose this instance), `resume` (`transcripts`, a `~/…/**/*.SUFFIX` glob in the run; `args`, with `{id}`; `render`, a program that prints a transcript's text) and `hooks` (explain's rows). |
 | `env.set` | see | Fixed values, for the kit's own commands. Names that `pot` owns are refused: `BASH_ENV`, `PATH`, `HOME`, `POT*` and v2.14.0's `GRAFT_SANDBOX*`, the proxy variables, `NIX_REMOTE`, `SSL_CERT_FILE`, `TZ`. |
@@ -544,7 +624,7 @@ kit = {
 | `protect` | limits | Workspace paths, read-only inside. A path relative to the repository's top, or `**/NAME`. |
 | `requests.*` | reach | Requests, inert until [granted](#grants). |
 | `commands.<name>` | | A program the kit ships: `program` (a store path, or `{ host = "~/…"; }`), `args` (strings or store paths), `access`, `requests`, and in kit 1.1 `dirs`: `{ "~/run/path" = { from; mode; real; copy; label; }; }`. Mode `links` (the default): a read-only folder of the host folder's links (one level deep), plus the real entries `real` names (`true`: all). Mode `mirror`: the host folder's files read-only, `copy` ones writable copies, what the run adds copied out at exit to `<label>-out/`; `{workspace}` is each workspace as a key. Kit 1.0's `fixedDirs`, `realDirs`, `skillDirs` and `memory` are read as `dirs`. In kit 1.2, `hook`: the git hook the command serves (`pre-commit`, `commit-msg`, `prepare-commit-msg`, `pre-push`, `post-checkout`, `post-merge`): see [Hook commands](#hook-commands). |
-| `recipes.<name>` | | A just recipe: `"<command> <args>"`, or in kit 1.2 `{ run = "<command> <args>"; description = "…"; }`. The name is letters, digits, `_` and `-`, starting with a letter; the first word is a command of the same kit, and the rest are literal words (letters, digits and `. _ / = : , @ + % -`, one space apart). pot generates the bundle's `kits.just` from them ([pot-kits/1](../../contracts/pot-kits-1.md)), which the producer writes beside the submodules. `pot dispatch --recipe NAME` runs one in a clone ([dispatch](#dispatch)). |
+| `recipes.<name>` | | A just recipe: `"<command> <args>"`, or in kit 1.2 `{ run = "<command> <args>"; description = "…"; }`, and in kit 1.3 `{ run; description; params; produces; }`: typed `params` for `pot dispatch --recipe NAME --params JSON`, and `produces = "check/1"` for a gate whose run leaves a [check/1 note](#the-check1-note) ([kit/1: Params](../../contracts/kit-1.md#params)). The name is letters, digits, `_` and `-`, starting with a letter; the first word is a command of the same kit, and the rest are literal words (letters, digits and `. _ / = : , @ + % -`, one space apart). pot generates the bundle's `kits.just` from them ([pot-kits/1](../../contracts/pot-kits-1.md)), which the producer writes beside the submodules. `pot dispatch --recipe NAME` runs one in a clone ([dispatch](#dispatch)). |
 
 - **Requests are literal.** A kit may compute them from its consumer's Nix arguments, never from a workspace
   file at run time. They are part of the digest. With tuteur, a provider's `tuteur.nix` function that names
@@ -566,7 +646,8 @@ kit = {
   repository's flake declares `inputs.pot`): `kit.json` (`{ version = 1; self; scions.<name>; protect; }`, each kit with its `file`),
   `bin/` (the workspace's tools, and the repo kit's `tools`, with each declared command's wrapper in place of its
   program), `closure` (their store paths), `wrappers/bin/`, `commands/` (each wrapper's manifest, which only
-  `pot run` reads) and `kits.just`. `pot` builds it with `path:`, never
+  `pot run` reads), `kits.just`, and since 0.15.0 `exports.facts.json`, the kits' recipes as
+  [exports/1](../../contracts/exports-1.md) (no file when they have none). `pot` builds it with `path:`, never
   `git+file:`, and caches it by the flake directory's tree. A flake with v2.15.0's `graft-kits` and no `pot-kits`
   is refused: `pot (work): ~/DIR has graft-kits only: its graft predates v2.16.0, and this pot reads pot-kits: take
   graft v2.16.0 or later there (nix flake update graft), or run pot host CMD`. A newer bundle is refused: `pot (work): …#pot-kits:
@@ -1484,7 +1565,7 @@ An interactive run has no limits.
 pot [VERB | CONTEXT] [FLAGS] [--] [CMD [ARGS...]]
 ```
 
-The verbs are `explain`, `why`, `grant`, `review`, `runs`, `doctor`, `init` and `run` (the
+The verbs are `explain`, `why`, `grant`, `review`, `runs`, `doctor`, `exports` (0.15.0), `init` and `run` (the
 [wrappers'](#wrapped-commands) entry, which works by hand too). `serve` is reserved. A first word that is
 not a verb is a context if it names one, and otherwise the command. `--` forces a command. Flags after `CMD`
 belong to the command; a known `pot` flag found there is warned about:
@@ -1535,6 +1616,7 @@ and the exit line names each one's permanent form. `--flag=value` works too.
 | `--from REF` | | Clone mode: the base commit, default `HEAD`. Without clone mode: `pot (work): --from is clone mode: pot dispatch --from REF CMD, or pot --clone --from REF CMD` (exit 2). |
 | `--detach` | | Clone mode: run in the background, and print the run's id ([dispatch](#dispatch)). Refused inside a run. Without clone mode, refused as `--from` is. |
 | `--recipe NAME` | `recipes` | Clone mode, in place of `CMD`: runs a kit recipe's fixed words, from the bundle at the base (0.7.0, [dispatch](#dispatch)). A command or arguments beside it, a verb, or a run not in clone mode is refused (exit 2). |
+| `--params JSON` | `recipes.<name>.params` | With `--recipe NAME` (or `pot exports --argv NAME`): the recipe's typed params, one JSON object, checked and appended to its words (0.15.0, [dispatch](#dispatch)). Alone: `pot: --params JSON goes with --recipe NAME` (exit 2). |
 | `--instance NAME` | | Chooses an agent kit instance, as `CMD@NAME` does. Its old name, `--account`, is refused: `pot: --account is gone (v2.17.0): --instance NAME, or CMD@NAME` (exit 2). |
 | `--backend NAME` | | Chooses a backend that the root offers ([Which backend](#which-backend)). |
 | `--resume RUN`, `--resume last` | | Only with `host`: passes the transcript of run `RUN` (`last`: the newest run that left one) into a new host conversation as quoted data, never as history ([Resume on the host](#resume-on-the-host)). Elsewhere: `pot: --resume RUN goes with pot host (pot host --resume RUN CMD)`. |
@@ -2069,6 +2151,30 @@ for an msb run `(discarded with the VM)`), for a `pot host` run `commits    N on
 - Inside a run, `pot runs` shows that run alone (`run        ID · running · CTX · WORKSPACE`), and `pot runs OTHER`
   says `pot runs: inside a run, pot runs shows this run (ID) only`.
 
+### pot exports
+
+```
+pot exports --json
+pot exports --argv NAME [--params JSON]
+```
+
+Since 0.15.0. On the host only. It reads the bundle of the working tree's repository, as `pot grant` does (built
+and cached as a run's start builds it), never a commit's.
+
+- **`--json`** prints [exports/1](../../contracts/exports-1.md) for the repository's kits, in its canonical bytes
+  (sorted keys, two-space indent, a trailing newline): one export per recipe of the repo kit and each submodule kit,
+  with its typed params and what it produces, never a producer's own recipes. It computes the document from
+  `kit.json`, so a bundle that an older pot's kitsFor built, with no `exports.facts.json`, works too. With no
+  recipes, it prints the document with `"exports": []`.
+- **`--argv NAME [--params JSON]`** prints, as one JSON list, the argv that `pot dispatch --recipe NAME --params JSON`
+  would run from this bundle, after the same checks and with the same refusals ([dispatch](#dispatch)), named
+  `pot (exports)`. It starts nothing.
+
+Neither form, both, or a command after it: `pot: pot exports --json, or pot exports --argv NAME [--params JSON]`
+(exit 2). `--params` without `--argv`: `pot: --params JSON goes with --recipe NAME (pot exports --argv NAME --params
+JSON)`. Outside a git repository: `pot (exports): DIR is not inside a git repository` (exit 2). Inside a run it is
+refused (exit 2): `pot exports runs on the host: it builds the repository's kits`.
+
 ### pot doctor
 
 ```
@@ -2294,7 +2400,8 @@ run stopped at a grant too. An Axel session's `AXEL_THREAD` is kept beside it, a
   `pot review`, `pot review is the host's: a run's output is reviewed outside it` (exit 2); `pot dispatch`,
   `--clone` and `--detach` ([dispatch](#dispatch)); `pot CONTEXT CMD`, `pot inside a run starts no run: a kit
   command's wrapper starts it beside this run; run anything else on the host` (exit 1); `pot doctor`, `pot doctor runs on the host; inside a run, pot explain and pot why`
-  (exit 2); `pot grant`, `pot grant is for people, on the host: a run never writes its root's grants file`.
+  (exit 2); `pot exports`, `pot exports runs on the host: it builds the repository's kits` (exit 2); `pot grant`,
+  `pot grant is for people, on the host: a run never writes its root's grants file`.
 
 ## Environment
 
@@ -3015,7 +3122,9 @@ first on `PATH` wins; `command -v pot` says which.
 
 ## Sources
 
-- [core/pot.py](../../core/pot.py): the command line, grants prompt, startup and exit lines, `pot why`, `pot init`
+- [core/pot.py](../../core/pot.py): the command line, grants prompt, startup and exit lines, `pot why`, `pot init`,
+  `pot exports`, `--params` and the check/1 writer's place in a run's end (`check_fact`)
+- [core/facts.py](../../core/facts.py): the check/1 note's line and its signed, append-only notes commit
 - [core/seatbelt.py](../../core/seatbelt.py): the Seatbelt backend (macOS)
 - [core/runs.py](../../core/runs.py): runs/2 records from a run's log
 - [core/status.py](../../core/status.py): the terminal status (OSC 7501)

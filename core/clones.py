@@ -90,6 +90,15 @@ def submodules_at(gitbin, top, commit):
     return sorted(out, key=lambda s: s["path"])
 
 
+def gitlinks(gitbin, repo, commit):
+    """Every gitlink in COMMIT's tree (mode 160000), by path, whether .gitmodules names it or not; None when git
+    could not list the tree (no answer is never "no gitlinks")."""
+    r = git(gitbin, repo, "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", commit)
+    if r.returncode != 0:
+        return None
+    return sorted(e.split("\t", 1)[1] for e in r.stdout.split("\0") if "\t" in e and e.startswith("160000 "))
+
+
 def drop_heads(gitbin, repo, keep=None):
     """Delete every local branch of a fresh clone but KEEP, so only refs a run moves come back."""
     out = git(gitbin, repo, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.split()
@@ -154,7 +163,7 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
     if r.returncode != 0:
         raise CloneError(f"git checkout of {base[:12]} failed: {r.stderr.strip()}")
     drop_heads(gitbin, dest, keep=name)     # F1: the clone has the base's branch only
-    scions, nested = [], []
+    scions, nested, checked = [], [], set()
     subs = submodules_at(gitbin, dest, base)
     if subs:
         git(gitbin, dest, "submodule", "--quiet", "init")
@@ -175,7 +184,8 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
         r = git(gitbin, dest, "clone", "-q", "--no-hardlinks", "--no-checkout", src, wt)
         if r.returncode != 0:
             continue
-        git(gitbin, wt, "checkout", "-q", "--detach", s["commit"])
+        if git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0:
+            checked.add(s["path"])
         drop_heads(gitbin, wt)                  # F1: a scion's clone has its gitlink only (a detached HEAD)
         if s.get("url"):
             git(gitbin, wt, "remote", "set-url", "origin", without_credentials(s["url"]))
@@ -186,8 +196,16 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
         # the submodules' git directories into .git/modules, linked by relative paths, so they resolve at the
         # original path inside the run
         git(gitbin, dest, "submodule", "--quiet", "absorbgitdirs")
+    # check/1: every gitlink of the base's tree that has no checkout here at its commit, nested ones included (a
+    # clone checks out the first level only): a gate's result is no fact about a tree it did not see whole
+    top = gitlinks(gitbin, dest, base)
+    missing = ["."] if top is None else [p for p in top if p not in checked]     # ".": the base's tree, unlisted
+    for s in scions:
+        if s["path"] in checked:
+            inner = gitlinks(gitbin, os.path.join(dest, s["path"]), s["commit"])
+            missing += [s["path"]] if inner is None else [f"{s['path']}/{p}" for p in inner]
     return {"base": base, "branch": name, "path": dest, "scions": scions, "nested": nested,
-            "objects": os.path.join(common, "objects")}
+            "objects": os.path.join(common, "objects"), "missing": sorted(missing)}
 
 
 def parse_size(s):

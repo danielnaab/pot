@@ -196,7 +196,7 @@ end)
 
 test("runs_of takes runs/2, and names another version", function()
   local list = fixture("runs-2/list.json")
-  eq(#assert(pot.runs_of(list, "pot runs --json")), 4)
+  eq(#assert(pot.runs_of(list, "pot runs --json")), 5)
   local _, why = pot.runs_of({ version = 1, runs = {} }, "pot runs --json")
   eq(why, "pot runs --json printed version 1, not runs/2")
   _, why = pot.runs_of(fixture("runs-2/inside-run.record.json"), "pot runs --json")
@@ -247,7 +247,7 @@ end)
 test("review_rows: id, state, context and workspace; the typed command; the attention", function()
   local runs = fixture("runs-2/list.json").runs
   local rows = pot.review_rows(runs)
-  eq(#rows, 4)
+  eq(#rows, 5)
   local r9
   for _, r in ipairs(rows) do if r.id == "9b0e" then r9 = r end end
   eq(r9.title, "9b0e · review · dispatch · notes")
@@ -578,7 +578,7 @@ test("Review: else a picker over pot review --json", function()
   local _, log = run_action({ cwd = "/home/daniel/src/other", outputs = { ["pot runs --json"] = LIST, ["pot review --json"] = review },
     picks = { "c0f3" } }, "pot_review")
   eq(log.execs[2].cmd, "pot review --json")
-  eq(#log.picks[1].items, 4)
+  eq(#log.picks[1].items, 5)
   eq(log.splits[1].layout.block.options.command[7], "c0f3")
 end)
 

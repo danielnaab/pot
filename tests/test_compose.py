@@ -813,9 +813,9 @@ class Kit11(unittest.TestCase):
         C.validate_kit({}, "k", HOME)
         C.validate_kit({"version": "1.0"}, "k", HOME)
         C.validate_kit({"version": "1.1", "agent": {}}, "k", HOME)
-        with self.assertRaisesRegex(C.KitError, r"k: kit version 1.3 is newer than this pot reads \(1.0, 1.1, 1.2\): take a newer pot"):
-            C.validate_kit({"version": "1.3", "anything": 1}, "k", HOME)
-        with self.assertRaisesRegex(C.KitError, "kit version '2.0': this pot reads kit 1.0, 1.1 and 1.2"):
+        with self.assertRaisesRegex(C.KitError, r"k: kit version 1.4 is newer than this pot reads \(1.0, 1.1, 1.2, 1.3\): take a newer pot"):
+            C.validate_kit({"version": "1.4", "anything": 1}, "k", HOME)
+        with self.assertRaisesRegex(C.KitError, "kit version '2.0': this pot reads kit 1.0, 1.1, 1.2 and 1.3"):
             C.validate_kit({"version": "2.0"}, "k", HOME)
         with self.assertRaisesRegex(C.KitError, "agent is not a kit field"):
             C.validate_kit({"agent": {}}, "k", HOME)

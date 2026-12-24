@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/danielnaab/pot/contracts/exports-1.schema.json",
+  "title": "exports/1: exports.facts.json",
+  "description": "Every recipe a repository's kits declare, with its typed params and the fact it produces: a copy of the Nix kits that kitsFor generates and the repository commits. The prose is contracts/exports-1.md. This schema is what this release emits: every object is closed (additionalProperties: false). A new field, or a changed meaning, is exports/2.",
+  "type": "object",
+  "required": ["contract", "producer", "exports"],
+  "additionalProperties": false,
+  "properties": {
+    "contract": { "const": "exports/1" },
+    "producer": {
+      "type": "object",
+      "required": ["tool", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "tool": { "const": "pot" },
+        "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" }
+      }
+    },
+    "exports": { "type": "array", "items": { "$ref": "#/$defs/export" } }
+  },
+  "$defs": {
+    "export": {
+      "type": "object",
+      "required": ["name", "description", "kit", "command", "params", "produces"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]*$" },
+        "description": { "type": ["string", "null"] },
+        "kit": { "type": "string", "pattern": "^(self|scions\\.[^/\\s]+)$" },
+        "command": { "type": "string", "minLength": 1, "description": "the kit command the recipe runs, for display only" },
+        "params": { "type": "array", "items": { "$ref": "#/$defs/param" } },
+        "produces": { "enum": ["check/1", null] }
+      }
+    },
+    "param": {
+      "type": "object",
+      "required": ["name", "type", "description", "required", "default", "pattern", "options", "flag", "position"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "type": { "enum": ["string", "bool", "int", "date", "path", "enum", "set"] },
+        "description": { "type": ["string", "null"] },
+        "required": { "type": "boolean" },
+        "default": {},
+        "pattern": { "type": ["string", "null"] },
+        "options": { "type": ["array", "null"], "items": { "type": "string" } },
+        "flag": { "type": ["string", "null"], "pattern": "^--?[A-Za-z0-9][A-Za-z0-9-]*$" },
+        "position": { "type": ["integer", "null"], "minimum": 1 }
+      },
+      "oneOf": [
+        { "properties": { "flag": { "type": "string" }, "position": { "type": "null" } } },
+        { "properties": { "flag": { "type": "null" }, "position": { "type": "integer" } } }
+      ]
+    }
+  }
+}

@@ -5,7 +5,7 @@ status: working
 
 | | |
 |---|---|
-| Version | 1.x: the field `version`, `"1.0"`, `"1.1"` or `"1.2"`. A missing `version` means `"1.0"`. |
+| Version | 1.x: the field `version`, `"1.0"`, `"1.1"`, `"1.2"` or `"1.3"`. A missing `version` means `"1.0"`. |
 | Producer | a provider (`kit` in tuteur's `tuteur.nix`, graft's `graft.nix`), a repository's own kit (tuteur's `perSystem.kit`), a root's `programs.pot.kits.<name>` and `repoKits."<origin>"` |
 | Reader | pot: [kitsFor](pot-lib-1.md) when it writes a bundle, mkRoot when it builds a root, and pot at run start |
 | Owner | pot |
@@ -17,7 +17,7 @@ part of it: pot establishes that from host facts ([Identity](#identity)).
 
 ```nix
 kit = {
-  version = "1.2";                       # optional; "1.0" when missing
+  version = "1.3";                       # optional; "1.0" when missing
   # see
   tools = [ ];                           # packages on PATH
   env.set = { };
@@ -35,6 +35,7 @@ kit = {
   };
   commands.<name> = { program; args; access; requests; description; settings; dirs; hook; };
   recipes.<name> = "<command> <args>";   # or, in 1.2, { run = "<command> <args>"; description = "…"; }
+                                         # 1.3 adds params.<p> = { type; …; flag | position; } and produces
   agent = { markers; select; resume; hooks; };   # 1.1, a root's kit only
 };
 ```
@@ -49,7 +50,7 @@ kit = {
 | `protect` | 1.0 | list of strings | Workspace paths, read-only inside: relative to the repository's top, or `**/NAME`. |
 | `requests.<kind>` | 1.0 | per kind | Requests, inert until granted ([Requests](#requests)). |
 | `commands.<name>` | 1.0 | attrs | A program the kit ships ([Commands](#commands)). |
-| `recipes.<name>` | 1.0; attrs form 1.2 | string, or `{ run; description; }` | A just recipe that runs one of the kit's commands ([Recipes](#recipes)), generated into `kits.just`. |
+| `recipes.<name>` | 1.0; attrs form 1.2; `params` and `produces` 1.3 | string, or `{ run; description; params; produces; }` | A just recipe that runs one of the kit's commands ([Recipes](#recipes)), generated into `kits.just`; in 1.3 with typed params for `pot dispatch --recipe NAME --params JSON` ([Params](#params)), and the fact it produces ([Produces](#produces)). |
 | `agent` | 1.1 | attrs | How pot recognises an agent and its instances ([Agent kits](#agent-kits)). Only a root's kit may declare it. |
 
 The `files` modes: `fixed`, bound read-only; `seed`, copied into state on first use, then the run's own; and
@@ -99,7 +100,80 @@ version, when kitsFor builds, at run start, and inside the generated text itself
   digits and . _ / = : , @ + % -, one space apart)`;
 - the first word is one of the kit's commands: `pot: FILE: recipes.N: runs X, which is not one of this kit's
   commands (A, B)`;
-- the attrs form in a 1.0 or 1.1 kit: `pot: FILE: recipes.N: { run; description; } (kit 1.2), or one line`.
+- the attrs form in a 1.0 or 1.1 kit: `pot: FILE: recipes.N: { run; description; } (kit 1.2), or one line`;
+- in a 1.2 kit, a field other than `run` and `description`: the same text; `params` or `produces` there:
+  `pot: FILE: recipes.N.params is kit 1.3's (version = "1.3")` (and `recipes.N.produces is kit 1.3's …`);
+- in a 1.3 kit, another field: `pot: FILE: recipes.N: { run; description; params; produces; } (kit 1.3), or one line`.
+
+### Params
+
+Kit 1.3 gives a recipe typed params, which `pot dispatch --recipe NAME --params JSON` checks and appends to the
+recipe's words ([exports/1](exports-1.md) lists them for readers that do not evaluate Nix):
+
+```nix
+recipes.meeting-briefing = {
+  run = "meeting-kit briefing"; description = "Brief one meeting";
+  params.meeting = { type = "string"; pattern = "[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+"; required = true; flag = "--meeting"; };
+  params.dry_run = { type = "bool"; default = true; flag = "--dry-run"; description = "Print it, write nothing"; };
+};
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `type` | one of `string`, `bool`, `int`, `date`, `path`, `enum`, `set` | the closed type set: no free JSON |
+| `description` | string or null | one line: no ASCII control character (C0, such as a newline or a tab, and DEL) |
+| `required` | boolean, default false | a value must be given; never with a `default` |
+| `default` | a value of `type`, or null | filled in when no value is given |
+| `pattern` | string, for `string` and `path` | a regular expression **matched against the whole value** (Python's `re.fullmatch`), never a search: a value never widens what a recipe does, and an unanchored pattern would be a trap |
+| `options` | list of distinct strings, for `enum` and `set` (needed there) | the values allowed, each without an ASCII control character |
+| `flag` | `-X` or `--NAME` | pot emits the flag, then the value as its own word (`bool`: the flag alone, when true) |
+| `position` | integer from 1 | a positional: pot inserts `--`, then the positionals by position; a `set` positional comes last |
+
+Exactly one of `flag` and `position`. **Values never add reach:** a `path` is a word in the argv, never a binding,
+and `params` change no canonical grant item and no digest, as `recipes` do not. A value is checked by its type: a
+`string` or `path` is a string with no NUL that matches `pattern` when there is one, and a flag's with no `pattern`
+does not start with `-` (a program may read `--evil` as an option: a pattern that allows it, such as `-.*`, decides
+alone; a positional follows `--`, so it may); a `bool` is `true` or `false`; an
+`int` an integer (not a boolean); a `date` a real `YYYY-MM-DD` date; an `enum` one of `options`; a `set` a list of
+distinct `options`, which pot puts in the options' order.
+
+**The argv** is a list, never a shell string: the recipe's words, then each flag param by name (`string`, `path`,
+`int`, `date`, `enum`: the flag and the value; `bool`: the flag when true; `set`: the flag and a value for each value),
+then, when a positional has a value, `--` and each positional by position (a `set`: one word per value).
+
+pot refuses a malformed param where it checks recipes (kitsFor, the bundle's build, run start); P is the param:
+
+- `pot: FILE: recipes.N.params: { NAME = { type; … }; }`
+- `pot: FILE: recipes.N.params.P: a param's name is lowercase letters, digits and _ (starting with a letter)`
+- `pot: FILE: recipes.N.params.P: { type; description; required; default; pattern; options; flag | position; }`
+- `pot: FILE: recipes.N.params.P.type: one of string, bool, int, date, path, enum, set`
+- `pot: FILE: recipes.N.params.P.description: one line of text`
+- `pot: FILE: recipes.N.params.P.required: true or false`
+- `pot: FILE: recipes.N.params.P: exactly one of flag and position`
+- `pot: FILE: recipes.N.params.P.flag: -X or --NAME (letters, digits and -)`
+- `pot: FILE: recipes.N.params.P.position: an integer from 1`
+- `pot: FILE: recipes.N.params.P: a bool is a flag (position is for values)`
+- `pot: FILE: recipes.N.params.P.pattern: for string and path`
+- `pot: FILE: recipes.N.params.P.pattern: a regular expression, matched against the whole value`
+- `pot: FILE: recipes.N.params.P.options: for enum and set`
+- `pot: FILE: recipes.N.params.P.options: a list of distinct strings, at least one`
+- `pot: FILE: recipes.N.params.P: required, or a default: not both`
+- `pot: FILE: recipes.N.params.P.default: REASON`, REASON as for a value given (`an int`, `one of a, b`,
+  `a value that starts with - (give a pattern that allows it)`, …)
+- `pot: FILE: recipes.N.params: positions are 1 to K, each once`
+- `pot: FILE: recipes.N.params.P: a set positional comes last` (it gives any number of words)
+- `pot: FILE: recipes.N.params.P: an optional positional with no default comes last`
+- `pot: FILE: recipes.N.params: two params give the flag F (P and Q)`
+- `pot: FILE: recipes.N: a recipe with params has no -- in its run (pot inserts it before the positionals)`: a `--`
+  in the words would end the options before the flag params pot appends
+
+The values a dispatch is given are refused with exit 2, and nothing starts ([pot's reference](../docs/reference/pot.md#recipes)).
+
+### Produces
+
+`produces` names a contract that pot's host side writes when a `pot dispatch --recipe` run of the recipe ends. In
+this release the one value is `"check/1"`: a line in a git note on the base commit's tree ([check/1](check-1.md)).
+Another value: `pot: FILE: recipes.N.produces: "check/1", the one contract pot writes (or leave it out)`.
 
 Kits 1.0 and 1.1 take the string form only. pot's kitsFor generates one file, `kits.just`, from every kit's recipes
 ([pot-kits/1](pot-kits-1.md#shape)), which the producer writes into the repository; before v2.18.0 it checked them
@@ -222,14 +296,15 @@ identity.
 
 ## Compatibility
 
-- **Reader first.** pot reads a minor before any producer writes it. v2.17.0 reads 1.2; a producer writes 1.2 from
+- **Reader first.** pot reads a minor before any producer writes it. pot 0.15.0 reads 1.3 (its kitsFor too); a producer
+  writes 1.3 once the roots that read its kits are on 0.15.0 or later. v2.17.0 reads 1.2; a producer writes 1.2 from
   v2.18.0, once the roots that read its kits are on v2.17.0 or later. A kit that writes 1.1 needs roots on v2.16.0
   or later. The claude-code kit writes 1.1. A kit's `commands` (any minor) are wrapped once its consumer's
   producer calls a kitsFor from graft v2.18.0 or pot 0.1.0 on; under a root older than that, the wrappers run their programs unwrapped
   ([pot-kits/1](pot-kits-1.md#shape)).
 - **A newer minor gets one refusal, checked before any other field:**
-  `pot: FILE: kit version 1.3 is newer than this pot reads (1.0, 1.1, 1.2): take a newer pot`. Another major, or a
-  `version` that is not a string: `pot: FILE: kit version 'X': this pot reads kit 1.0, 1.1 and 1.2`; a number such
+  `pot: FILE: kit version 1.4 is newer than this pot reads (1.0, 1.1, 1.2, 1.3): take a newer pot`. Another major, or a
+  `version` that is not a string: `pot: FILE: kit version 'X': this pot reads kit 1.0, 1.1, 1.2 and 1.3`; a number such
   as `version = 1.1`: `FILE: version is a string: "1.1"`. At run start, a bundle's refusal ends `, or run pot host
   CMD`.
 - **Unknown fields within a known minor are errors:** `pot: FILE: FIELD is not a kit field (…)`, listing that
@@ -256,11 +331,15 @@ identity.
   `pi` kit is written in 1.1's fields, so neither changes kit/1. This is what lets v2.18.0 and v2.19.0 be the two
   releases with `kit/1` unchanged that pot's split waits for ([pot's contracts](README.md#how-a-contract-changes)).
   v2.18.0 left it unchanged.
+- **1.3 (pot 0.15.0)** is a new minor after pot's split: a recipe's `params` and `produces`, for repository facts
+  ([check/1](check-1.md), [exports/1](exports-1.md)). It adds recipe fields only; kit and command fields are 1.2's.
 
 ## Sources
 
 - [core/compose.py](../core/compose.py): `kit_version`, `validate_kit`, `check_dirs`, `check_agent`,
-  `normalise_kit`, `merge_manifests`, `merged_version`, `normalise_origin`, `repo_identity`, `scion_identity`
+  `normalise_kit`, `merge_manifests`, `merged_version`, `normalise_origin`, `repo_identity`, `scion_identity`;
+  kit 1.3's `check_params`, `param_value`, `resolve_params`, `recipe_plan`
+- [lib/kits-for.nix](../lib/kits-for.nix): `recipeOf` and `paramsOf`, the same recipe and param checks at evaluation
 - [core/pot.py](../core/pot.py): choosing the instance, mirrors, resume
 - [kits/claude-code.nix](../kits/claude-code.nix): a 1.1 kit
 - [kits/pi.nix](../kits/pi.nix): a 1.1 kit (v2.19.0)

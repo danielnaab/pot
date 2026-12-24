@@ -228,6 +228,35 @@ print(json.dumps(rec))' "$src/core" "$f")
   for f in "$dx"/invalid/*.json; do
     refuse "contracts: doctor/1 refuses invalid/$(basename "$f")" quiet valid "$ds" "$f"
   done
+  # check/1: a gate's result as a note line in refs/notes/facts/check-1 (repository facts, step 2)
+  local cs=contracts/check-1.schema.json cx=$src/contracts/fixtures/check-1
+  expect "contracts: check/1's schema is a 2020-12 schema" quiet jsv --check-metaschema "$src/$cs"
+  expect "contracts: check/1's notes validate, line by line" valid_lines "$cs" "$cx"/*.jsonl
+  expect "contracts: check/1's notes hold a pass, a fail, two hosts and a run with params" quiet \
+    jq -se 'any(.[]; .outcome == "pass") and any(.[]; .outcome == "fail") and ([.[].host] | unique | length > 1)
+      and any(.[]; .params_digest != "sha256-RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o=")' "$cx"/*.jsonl
+  expect "contracts: check/1's digest of no params is the digest of {}" test \
+    "$(py -c 'import base64, hashlib; print("sha256-" + base64.b64encode(hashlib.sha256(b"{}").digest()).decode())')" \
+    = "sha256-RBNvo1WzZ4oRRq0W9+hknpT7T8If536DEMBg9hyq/4o="
+  expect "contracts: check/1 has invalid fixtures" test -n "$(find "$cx/invalid" -name '*.json')"
+  for f in "$cx"/invalid/*.json; do
+    refuse "contracts: check/1 refuses invalid/$(basename "$f")" quiet valid "$cs" "$f"
+  done
+  # exports/1: exports.facts.json, the kits' recipes for readers that do not evaluate Nix
+  local xs=contracts/exports-1.schema.json xx=$src/contracts/fixtures/exports-1
+  expect "contracts: exports/1's schema is a 2020-12 schema" quiet jsv --check-metaschema "$src/$xs"
+  expect "contracts: exports/1's fixtures validate" valid "$xs" "$xx"/*.json
+  expect "contracts: exports/1's fixtures hold a gate that produces check/1, a flag param and a submodule kit's recipe" quiet \
+    jq -se 'any(.[].exports[]; .produces == "check/1") and any(.[].exports[].params[]; .flag != null)
+      and any(.[].exports[]; .kit | startswith("scions."))' "$xx"/*.json
+  for f in "$xx"/*.json; do
+    expect "contracts: exports/1's $(basename "$f") is in its canonical form (sorted keys, two-space indent)" \
+      cmp -s "$f" <(jq -S --indent 2 . "$f")
+  done
+  expect "contracts: exports/1 has invalid fixtures" test -n "$(find "$xx/invalid" -name '*.json')"
+  for f in "$xx"/invalid/*.json; do
+    refuse "contracts: exports/1 refuses invalid/$(basename "$f")" quiet valid "$xs" "$f"
+  done
 }
 # runs_valid STATE CMD...: every line of every run log under STATE, and CMD's `runs --json --all`, validate against
 # runs/2's schemas (contracts/runs-2*.schema.json): what pot really wrote, in each section that runs it
@@ -298,6 +327,9 @@ sec_kits() {
   expect "has the kit's recipe, its words quoted" holds 'exec "{{tools}}/bin/kk-tool" '"'"'--all'"'"' "$@"'
   expect "and the producer's own" holds 'exec "{{tools}}/bin/hello" '"'"'-g'"'"' '"'"'hi'"'"' "$@"'
   expect "with its description" has "# The producer's own"
+  # exports/1: the kits' recipes, never the producer's own
+  ran "kits: exports.facts.json" jq -c '.exports' "$b/exports.facts.json"
+  expect "lists the kit's recipe alone (the producer's mine is not an export)" test "$out" = '[{"command":"kk-tool","description":null,"kit":"scions.kk","name":"kk","params":[],"produces":null}]'
   ran "kits: passthru.kitsJust is the same text, without a build" stdout_of nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs;
     scions.kk = { file = \"scions/kk/kit.nix\"; kit = { commands.kk-tool.program = \"/bin/true\"; recipes.kk = \"kk-tool --all\"; }; };
     recipes.mine = { run = \"hello -g hi\"; description = \"The producer's own\"; }; }).passthru.kitsJust"
@@ -305,9 +337,77 @@ sec_kits() {
   ran "kits: passthru.wrappers" nix build --no-link --print-out-paths --impure --expr "$ex (p.lib.pot.kitsFor { inherit pkgs;
     scions.kk = { file = \"f\"; kit.commands.kk-tool.program = \"/bin/true\"; }; }).passthru.wrappers"
   expect "holds the wrapper alone" test "$(ls "$(tail -1 <<<"$out")/bin")" = kk-tool
+  # exports/1 (kit 1.3's params and produces): passthru.exportsFacts, the bytes of exports.facts.json, by nix eval alone.
+  # kfx ARGS ATTR FILE: the bundle's ATTR (a string), evaluated from kitsFor's arguments (Nix text), into FILE
+  # shellcheck disable=SC2317 # run through ran and refused
+  kfx() { nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs; $1 }).$2" > "$3"; }
+  # the kits of contracts/fixtures/exports-1/gate.json, and a producer recipe of their own
+  local gate='self = { file = "flake.nix"; kit = { version = "1.3"; commands.check.program = "/bin/true";
+      recipes.gate = { run = "check"; description = "The repository'"'"'s gate"; produces = "check/1"; }; }; };
+    scions.meeting-kit = { file = "scions/meeting-kit/kit.nix"; kit = { version = "1.3"; commands.meeting-kit.program = "/bin/true";
+      recipes.meeting-briefing = { run = "meeting-kit brief"; description = "Brief one meeting";
+        params.meeting = { type = "string"; description = "The meeting'"'"'s id"; required = true; flag = "--meeting";
+          pattern = "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]+$"; };
+        params.dry_run = { type = "bool"; description = "Print the briefing without writing it"; default = true; flag = "--dry-run"; }; }; }; };
+    recipes.mine = { run = "hello -g hi"; description = "The producer'"'"'s own"; };'
+  local ef=$work/exports.facts.json
+  ran "kits: passthru.exportsFacts, without a build" kfx "$gate" exportsFacts "$ef"
+  expect "is the exports/1 fixture, byte for byte (producer.version aside)" cmp -s \
+    <(sed 's/^    "version": "[^"]*"$/    "version": "0.15.0"/' "$ef") "$src/contracts/fixtures/exports-1/gate.json"
+  expect "its producer is this pot" test "$(jq -r '"\(.producer.tool) \(.producer.version)"' "$ef")" = "pot $(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$src/core/pot.py")"
+  expect "the producer's recipe is not an export" test "$(jq -c '[.exports[].name]' "$ef")" = '["gate","meeting-briefing"]'
+  expect "it is exports/1" valid contracts/exports-1.schema.json "$ef"
+  ran "kits: a bundle of kit 1.3's recipes" kf "$gate"
+  local gb && gb=$(tail -1 <<<"$out")
+  expect "its exports.facts.json is passthru.exportsFacts" cmp -s "$gb/exports.facts.json" "$ef"
+  expect "its kits.just has no params" test "$(grep -c '^\(gate\|meeting-briefing\|mine\) \*args:$' "$gb/kits.just")" = 3
+  local nr='self = { file = "flake.nix"; kit.tools = [ ]; }; recipes.mine = "hello";'
+  ran "kits: kits with no recipe" kfx "$nr" exportsFacts "$ef"
+  expect "give \"\" as exportsFacts" test ! -s "$ef"
+  ran "kits: their bundle" kf "$nr"
+  expect "has no exports.facts.json" test ! -e "$(tail -1 <<<"$out")/exports.facts.json"
+  # kit 1.3's recipe checks, at evaluation (each as compose.py's, naming the kit's file)
+  local r13 n t
+  # kr VERSION RECIPE: kitsFor's arguments, a kit of VERSION with RECIPE as recipes.r
+  # shellcheck disable=SC2317 # run through the loop below
+  kr() { echo "scions.s = { file = \"s/kit.nix\"; kit = { version = \"$1\"; commands.c.program = \"/bin/true\"; recipes.r = $2; }; };"; }
+  while IFS='|' read -r n r13 t; do
+    refused "kits: exportsFacts refuses $n" kfx "$(kr "${r13%% *}" "${r13#* }")" exportsFacts /dev/null
+    expect "with pot's check" holds "$t"
+  done <<'EOF'
+produces check/2|1.3 { run = "c"; produces = "check/2"; }|pot: s/kit.nix: recipes.r.produces: "check/1", the one contract pot writes (or leave it out)
+params in a 1.2 kit|1.2 { run = "c"; params = { }; }|pot: s/kit.nix: recipes.r.params is kit 1.3's (version = "1.3")
+produces in a 1.2 kit|1.2 { run = "c"; produces = "check/1"; }|pot: s/kit.nix: recipes.r.produces is kit 1.3's (version = "1.3")
+another recipe field in 1.3|1.3 { run = "c"; shell = "x"; }|pot: s/kit.nix: recipes.r: { run; description; params; produces; } (kit 1.3), or one line
+both flag and position|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; position = 1; }; }|pot: s/kit.nix: recipes.r.params.a: exactly one of flag and position
+a bad type|1.3 { run = "c"; params.a = { type = "float"; flag = "-a"; }; }|pot: s/kit.nix: recipes.r.params.a.type: one of string, bool, int, date, path, enum, set
+a duplicate flag|1.3 { run = "c"; params.b = { type = "string"; flag = "-x"; }; params.a = { type = "int"; flag = "-x"; }; }|pot: s/kit.nix: recipes.r.params: two params give the flag -x (a and b)
+a param field it does not know|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; regex = "x"; }; }|pot: s/kit.nix: recipes.r.params.a: { type; description; required; default; pattern; options; flag | position; }
+a bool at a position|1.3 { run = "c"; params.a = { type = "bool"; position = 1; }; }|pot: s/kit.nix: recipes.r.params.a: a bool is a flag (position is for values)
+positions with a gap|1.3 { run = "c"; params.a = { type = "string"; position = 2; }; }|pot: s/kit.nix: recipes.r.params: positions are 1 to 1, each once
+a default that is no date|1.3 { run = "c"; params.d = { type = "date"; flag = "-d"; default = "2025-02-29"; }; }|pot: s/kit.nix: recipes.r.params.d.default: a date (YYYY-MM-DD)
+options on an int|1.3 { run = "c"; params.a = { type = "int"; flag = "-a"; options = [ "x" ]; }; }|pot: s/kit.nix: recipes.r.params.a.options: for enum and set
+a set positional before another|1.3 { run = "c"; params.a = { type = "set"; options = [ "x" ]; position = 1; }; params.b = { type = "string"; position = 2; required = true; }; }|pot: s/kit.nix: recipes.r.params.a: a set positional comes last
+a -- in the run of a recipe with params|1.3 { run = "c --"; params.a = { type = "bool"; flag = "-a"; }; }|pot: s/kit.nix: recipes.r: a recipe with params has no -- in its run (pot inserts it before the positionals)
+a flag default that starts with -|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; default = "--evil"; }; }|pot: s/kit.nix: recipes.r.params.a.default: a value that starts with - (give a pattern that allows it)
+params that are no attribute set|1.3 { run = "c"; params = [ ]; }|pot: s/kit.nix: recipes.r.params: { NAME = { type; … }; }
+a description on two lines|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; description = "x\ny"; }; }|pot: s/kit.nix: recipes.r.params.a.description: one line of text
+a required that is no boolean|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; required = "yes"; }; }|pot: s/kit.nix: recipes.r.params.a.required: true or false
+a flag of another form|1.3 { run = "c"; params.a = { type = "string"; flag = "a"; }; }|pot: s/kit.nix: recipes.r.params.a.flag: -X or --NAME (letters, digits and -)
+a position of 0|1.3 { run = "c"; params.a = { type = "string"; position = 0; }; }|pot: s/kit.nix: recipes.r.params.a.position: an integer from 1
+a pattern on an int|1.3 { run = "c"; params.a = { type = "int"; flag = "-a"; pattern = "[0-9]+"; }; }|pot: s/kit.nix: recipes.r.params.a.pattern: for string and path
+a pattern that is no string|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; pattern = 1; }; }|pot: s/kit.nix: recipes.r.params.a.pattern: a regular expression, matched against the whole value
+an enum with no options|1.3 { run = "c"; params.a = { type = "enum"; flag = "-a"; options = [ ]; }; }|pot: s/kit.nix: recipes.r.params.a.options: a list of distinct strings, at least one
+required with a default|1.3 { run = "c"; params.a = { type = "string"; flag = "-a"; required = true; default = "x"; }; }|pot: s/kit.nix: recipes.r.params.a: required, or a default: not both
+an optional positional before another|1.3 { run = "c"; params.a = { type = "string"; position = 1; }; params.b = { type = "string"; position = 2; required = true; }; }|pot: s/kit.nix: recipes.r.params.a: an optional positional with no default comes last
+EOF
+  refused "kits: kitsJust refuses a malformed param too" kfx "$(kr 1.3 '{ run = "c"; params.A = { type = "string"; flag = "-a"; }; }')" kitsJust /dev/null
+  expect "with pot's check" holds 'pot: s/kit.nix: recipes.r.params.A: a param'"'"'s name is lowercase letters, digits and _ (starting with a letter)'
   # the bundle's checks, each naming the kit's file
   refused "kits: a malformed recipe" nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs; recipes.x = { shell = 1; }; }).drvPath"
   expect "is named" holds 'pot: kitsFor: recipes.x is "<command> <args>" or { run; description; }'
+  refused "kits: a producer's own recipe with params" nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs; recipes.x = { run = \"hello\"; params.a = { type = \"bool\"; flag = \"-a\"; }; }; }).kitsJust"
+  expect "is a kit's alone" holds "pot: kitsFor: recipes.x.params: only a kit's recipe takes params and produces (a producer's own recipe is not an export)"
   refused "kits: a kit with an unknown field" kf 'scions.kkbad = { file = "scions/kkbad/kit.nix"; kit.paths = [ ]; };'
   expect "pot's check names the field and the file" holds "pot: scions/kkbad/kit.nix: paths is not a kit field"
   refused "kits: a unit that is not { kit; file; }" kf 'scions.x = { kit = { }; };'
@@ -2577,8 +2677,8 @@ EOF
 
 sec_sibling() {
   # v2.18.0: wrapped kit commands (D4) and the children table (§10); v2.20.0: siblings, not nesting (decisions
-  # 11-22, docs/reference/pot-siblings.md). nkp: a provider whose kit 1.2 declares commands with no requests (a
-  # check, a hook command), and one that needs reach, in its kit.nix; a fixture flake hands it to kitsFor as a
+  # 11-22, docs/reference/pot-siblings.md). nkp: a provider whose kit 1.3 declares commands with no requests (a
+  # check, a hook command, a gate with typed params), and one that needs reach, in its kit.nix; a fixture flake hands it to kitsFor as a
   # producer would, and gives tools with the wrappers over the programs (as tuteur's mkFlake does).
   prov nkp
   cat > "$work/src/nkp/kit.nix" <<'EOF'
@@ -2611,21 +2711,35 @@ let
     echo "nk-hook POT=$POT index=''${GIT_INDEX_FILE:-unset} staged=$(git diff --cached --name-only | tr '\n' ' ')"
   '';
   wide = pkgs.writeShellScriptBin "nk-wide" "echo nk-wide ran tok=\${WIDE_TOK:-none}";
+  # 0.15.0: a gate (kit 1.3's produces = "check/1"); --mode fail fails, --mode commit moves the clone's HEAD
+  gate = pkgs.writeShellScriptBin "nk-gate" ''
+    echo "nk-gate args=$*"
+    case "''${2:-}" in
+      fail) exit 7 ;;
+      commit) git -c user.name=t -c user.email=t@example.com commit -q --no-verify --allow-empty -m moved; exit 0 ;;
+    esac
+  '';
   net = pkgs.writeShellScriptBin "nk-net" ''
     for p in "$@"; do curl -s --noproxy "" --proxy "$HTTP_PROXY" -o /dev/null -w "nk-net $p %{http_code}\n" "http://nothing.invalid:$p/"; done
     cat /run/pot/denials
   '';
 in
 {
-  tools = { inherit chk hook wide net; };
+  tools = { inherit chk hook wide net gate; };
   kit = {
-    version = "1.2";
+    version = "1.3";
     commands.nk-chk = { program = "${chk}/bin/nk-chk"; access = "read"; description = "the check"; };
     commands.nk-hook = { program = "${hook}/bin/nk-hook"; access = "read"; hook = "pre-commit"; };
     commands.nk-wide = { program = "${wide}/bin/nk-wide"; requests.env = [ "WIDE_TOK" ]; };
     commands.nk-net = { program = "${net}/bin/nk-net"; access = "read"; requests.network = [ "nothing.invalid:1" ]; };
     recipes.check = { run = "nk-chk --all"; description = "Run the check"; };
     recipes.wide = "nk-wide";
+    commands.nk-gate = { program = "${gate}/bin/nk-gate"; };
+    recipes.gate = {
+      run = "nk-gate"; description = "The gate"; produces = "check/1";
+      params.mode = { type = "enum"; options = [ "pass" "fail" "commit" ]; default = "pass"; flag = "--mode"; };
+      params.target = { type = "string"; pattern = "[a-z]+"; position = 1; description = "What to check"; };
+    };
   };
 }
 EOF
@@ -2749,7 +2863,7 @@ EOF
 
   # the children table (explain)
   ran "sibling: explain agent" nb_ explain agent
-  expect "lists the siblings" holds "nk-chk nk-hook nk-net (nkp): sibling · agent (agent): exec"
+  expect "lists the siblings" holds "nk-chk nk-gate nk-hook nk-net (nkp): sibling · agent (agent): exec"
   expect "refuses what needs reach the run lacks" holds "  nk-wide: refused (needs WIDE_TOK)"
   refuse "no dispatch rows (decision 19)" holds "dispatch agent"
   ran "sibling: explain --json agent" nb_ explain --json agent
@@ -2759,7 +2873,7 @@ EOF
   expect "names its hook" has "pre-commit"
   expect "no row has a sub-table (each sibling's is composed at its start)" test "$(jq '[.children[] | select(has("children"))] | length' "$work/nexp.json")" = 0
   ran "sibling: explain true (no command kit)" nb_ explain true
-  expect "only the workspace's commands" holds "children   nk-chk nk-hook (nkp): sibling"
+  expect "only the workspace's commands" holds "children   nk-chk nk-gate nk-hook (nkp): sibling"
   expect "and a sibling with network, from a run with none, is refused" holds "  nk-net: refused (needs nothing.invalid:1)"
 
   # inside a run: a wrapped command is a sibling the host starts, under its own policy alone
@@ -2998,7 +3112,7 @@ EOF
   refused "sibling: --recipe with arguments" nb_ dispatch --recipe check extra
   expect "is usage" holds "pot: --recipe NAME runs the recipe's own words: give no command or arguments after it"
   refused "sibling: an unknown recipe" nb_ dispatch --recipe nosuch
-  expect "names the recipes there" holds "pot (dispatch): no recipe nosuch in this repository's kits (check, wide)"
+  expect "names the recipes there" holds "pot (dispatch): no recipe nosuch in this repository's kits (check, gate, wide)"
   refused "sibling: --recipe in place" nb_ --recipe check
   expect "is clone mode" holds "pot (work): --recipe is clone mode: pot dispatch --recipe NAME, or pot --clone --recipe NAME"
   refused "sibling: --recipe on the host" nb_ host --recipe check
@@ -3012,6 +3126,67 @@ EOF
   ran "sibling: --recipe with the working tree changed" nb_ dispatch --recipe check
   expect "runs the base's words" holds "args=--all"
   git_ -C scions/nkp checkout -q -- kit.nix
+
+  # 0.15.0: kit 1.3's typed params, pot exports and check/1's note (repository facts, step 2)
+  expect "sibling: pot exports --json is the bundle's exports.facts.json" cmp -s <(nb_ exports --json 2>/dev/null) "$work/ncpk/exports.facts.json"
+  expect "which validates (exports/1)" valid contracts/exports-1.schema.json "$work/ncpk/exports.facts.json"
+  expect "lists the kits' recipes, not the producer's" test "$(jq -c '[.exports[] | [.name, .kit, .produces]]' "$work/ncpk/exports.facts.json")" \
+    = '[["check","scions.nkp",null],["gate","scions.nkp","check/1"],["wide","scions.nkp",null]]'
+  ran "sibling: pot exports --argv" stdout_of nb_ exports --argv gate --params '{"target":"abc"}'
+  expect "is the recipe's words, its flag params, then -- and its positionals" test "$(jq -c . <<<"$out")" = '["nk-gate","--mode","pass","--","abc"]'
+  refused "sibling: pot exports with no form" nb_ exports
+  expect "is usage" holds "pot exports --json, or pot exports --argv NAME [--params JSON]"
+  nruns=$(find "$work/nstate/runs" -mindepth 1 -maxdepth 1 | wc -l)
+  refused "sibling: --params with an unknown param" nb_ dispatch --recipe gate --params '{"nosuch":1}'
+  expect "names the recipe's params" holds "pot (dispatch): recipe gate has no param nosuch (its params: mode, target)"
+  refused "sibling: --params with a value not among the options" nb_ dispatch --recipe gate --params '{"mode":"maybe"}'
+  expect "names them" holds "pot (dispatch): param mode of recipe gate: one of pass, fail, commit"
+  refused "sibling: --params with a value its pattern matches only in part" nb_ dispatch --recipe gate --params '{"target":"abc-1"}'
+  expect "is matched against the whole value" holds "pot (dispatch): param target of recipe gate: the whole value must match [a-z]+"
+  refused "sibling: --params that is not an object" nb_ dispatch --recipe gate --params '[1]'
+  expect "says what it is" holds "pot (dispatch): --params is a JSON object of the recipe's params"
+  refused "sibling: --params without --recipe" nb_ dispatch --params '{}' agent -c true
+  expect "is usage" holds "pot: --params JSON goes with --recipe NAME"
+  expect "a refused --params leaves no run folder or clone" test "$(find "$work/nstate/runs" -mindepth 1 -maxdepth 1 | wc -l)" = "$nruns"
+  local tree note=refs/notes/facts/check-1 gid
+  tree=$(git_ rev-parse 'HEAD^{tree}')
+  ran "sibling: a gate that passes" nb_ dispatch --recipe gate --params '{"target":"abc"}'
+  expect "runs with its params" holds "nk-gate args=--mode pass -- abc"
+  gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
+  ran "sibling: its check/1 note, on the base's tree in the repository dispatch ran from" git_ notes --ref "$note" show "$tree"
+  printf '%s\n' "$out" > "$work/note.jsonl"
+  expect "is one line" test "$(wc -l < "$work/note.jsonl")" = 1
+  expect "check/1: which validates" valid_lines contracts/check-1.schema.json "$work/note.jsonl"
+  local dig && dig=$(py -c 'import base64, hashlib, sys; print("sha256-" + base64.b64encode(hashlib.sha256(sys.argv[1].encode()).digest()).decode())' '{"mode":"pass","target":"abc"}')
+  # shellcheck disable=SC2016 # jq's variables
+  expect "names the run, the export, its kit and its params' digest" jq -e --arg r "$gid" --arg d "$dig" \
+    '.outcome == "pass" and .exit == 0 and .export == "gate" and .kit == "scions.nkp" and .run == $r and .params_digest == $d' "$work/note.jsonl"
+  # shellcheck disable=SC2016 # jq's variables
+  expect "the start event names the export, its params' digest and its subject" jq -se --arg d "$dig" --arg t "$tree" --arg c "$(git_ rev-parse HEAD)" \
+    'map(select(.ev == "start"))[0] | .export == "gate" and .params_digest == $d and .produces == "check/1" and .subject == {commit: $c, tree: $t}' "$work/nstate/runs/$gid/log.jsonl"
+  expect "the after event has no no_fact" jq -se 'map(select(.ev == "after"))[0] | has("no_fact") | not' "$work/nstate/runs/$gid/log.jsonl"
+  expect "the notes commit is unsigned where the repository signs nothing" test "$(git_ cat-file commit "$note" | grep -c '^gpgsig')" = 0
+  expect "and its message names the outcome and the run" grep -qF "(pass), run $gid on " <(git_ log -1 --format=%s "$note")
+  refuse "the clone has no notes ref" git_ -C "$work/nstate/runs/$gid/clone" rev-parse --verify -q "$note"
+  refused "sibling: a gate that fails" nb_ dispatch --recipe gate --params '{"mode":"fail"}'
+  ran "sibling: the note again" git_ notes --ref "$note" show "$tree"
+  printf '%s\n' "$out" > "$work/note.jsonl"
+  expect "has a second line, appended" test "$(wc -l < "$work/note.jsonl")" = 2
+  expect "a fail, with the run's exit" jq -se '.[0].outcome == "pass" and .[1].outcome == "fail" and .[1].exit == 7' "$work/note.jsonl"
+  expect "check/1: both validate" valid_lines contracts/check-1.schema.json "$work/note.jsonl"
+  ran "sibling: a gate that moves its clone's HEAD" nb_ dispatch --recipe gate --params '{"mode":"commit"}'
+  gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
+  expect "writes no line" test "$(git_ notes --ref "$note" show "$tree" | wc -l)" = 2
+  expect "and its after event says why" jq -se 'map(select(.ev == "after"))[0].no_fact == "head moved"' "$work/nstate/runs/$gid/log.jsonl"
+  expect "as does its last line" holds "pot: run $gid: no check/1 note: head moved"
+  # signing as the repository signs (commit.gpgsign; the tests' own git config turns it off): a key that is missing
+  git_ config gpg.format ssh && git_ config user.signingkey "$work/no-such-key"
+  GIT_CONFIG_VALUE_3=true ran "sibling: a gate whose note can't be signed" nb_ dispatch --recipe gate
+  gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
+  expect "says so" holds "pot: run $gid: no check/1 note: "
+  expect "writes no line" test "$(git_ notes --ref "$note" show "$tree" | wc -l)" = 2
+  expect "and its after event says why" jq -se 'map(select(.ev == "after"))[0].no_fact == "write failed"' "$work/nstate/runs/$gid/log.jsonl"
+  git_ config --unset gpg.format && git_ config --unset user.signingkey
 
   # H8: a read-only kit command runs in a root repository; a write run there is refused
   git_ clone -q --recurse-submodules "$c" "$work/nrr"
