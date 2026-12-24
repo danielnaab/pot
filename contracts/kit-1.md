@@ -83,7 +83,7 @@ Each request has one canonical string, which the [grants file](grants-1.md#canon
 | `access` | 1.0 | `"read"` or `"write"` | can only narrow the context's |
 | `requests` | 1.0 | as the kit's | the command's own reach |
 | `description`, `settings` | 1.0 | string, attrs | shown by `pot explain` |
-| `fixedDirs`, `realDirs`, `skillDirs`, `memory` | 1.0 only | | host folders the command sees; pot reads them as `dirs`. A 1.1 or 1.2 kit that gives one is refused: `… commands.NAME.fixedDirs is not a command field (kit 1.1: dirs)`. |
+| `fixedDirs`, `realDirs`, `skillDirs`, `memory` | 1.0 only | `memory`: `{ at = "~/…"; host = "~/…"; }` | host folders the command sees; pot reads them as `dirs`. A 1.1 or 1.2 kit that gives one is refused: `… commands.NAME.fixedDirs is not a command field (kit 1.1: dirs)`. |
 | `dirs` | 1.1 | attrs | host folders the command sees, read-only ([below](#dirs)) |
 | `hook` | 1.2 | one of `pre-commit`, `commit-msg`, `prepare-commit-msg`, `pre-push`, `post-checkout`, `post-merge` | the git hook this command serves ([Hook commands](#hook-commands)) |
 
@@ -317,7 +317,8 @@ identity.
   VERSION: write it as commands.NAME.dirs (version = "1.1")`, or for `skillDirs` or `realDirs` without
   `fixedDirs` or `memory`, `…: remove it (without fixedDirs it gives no dirs)`. This is how pot reads, not a
   field; up to v0.14.0 the merge dropped `version` and read every merged repo kit as 1.0
-  ([Merge rules](../docs/reference/pot.md#merge-rules)).
+  ([Merge rules](../docs/reference/pot.md#merge-rules)). A `null` in any of them is a field not given, as in one
+  kit: up to v0.14.1 a later one's `null` replaced the merged value (`protect = null` erased `protect`).
 - **Values are added, not fields,** within a minor. A new field is a new minor. (v2.16.0 was the one exception: it
   widened what a 1.0 reader accepts with `tools` and `version`.)
 - **`packages`, removed at the source.** Since v2.17.0, kitsFor and mkRoot refuse a kit that gives `packages`:

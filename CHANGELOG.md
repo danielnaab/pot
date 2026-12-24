@@ -75,6 +75,18 @@ v2.14.0's `sandbox` on).
 - **The kit version refusals list 1.3:** `pot: FILE: kit version 1.4 is newer than this pot reads (1.0, 1.1, 1.2,
   1.3): take a newer pot`, and `pot: FILE: kit version 'X': this pot reads kit 1.0, 1.1, 1.2 and 1.3`.
 
+### Fixed
+
+- **A kit 1.0's malformed `memory` is a manifest error**, at start and in `pot grant`: `pot: FILE (KIT):
+  commands.NAME.memory: { at = "~/run/path"; host = "~/host/dir"; }` (or `…: at must be in the run's HOME`), where a
+  `memory` without `at` or `host`, or not an attribute set, stopped pot with a traceback.
+- **A `null` in a merged repo kit's part is a field not given**
+  ([Merge rules](docs/reference/pot.md#merge-rules)): a `repoKits` entry's `protect = null` erased the `protect`
+  merged from the repository's own kit, and a `null` nested in `requests` or a command conflicted with, or broke
+  on, another part's value. A single kit always read `null` so.
+- **The docs no longer call the container backend unreleased.** It, `defaultBackend`, its siblings and
+  `~/.config/containers` in the default hidden list shipped in 0.3.0; the reference now says so.
+
 ## v0.14.1 - 2026-12-23
 
 ### Fixed
