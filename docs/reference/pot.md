@@ -519,7 +519,8 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
 - **Append only.** The new note is the old one plus a line, so the lines of several runs and hosts stay; another
   writer that moved the ref first makes pot read it again and append again.
 - **Signed** as your commits are: when `commit.gpgsign` is true in the repository, pot builds the notes commit itself
-  and signs it (`git notes` cannot sign), with your `user.signingkey` and `gpg.format`. Its message is
+  and signs it (`git notes` cannot sign), with your `user.signingkey` and `gpg.format`, as your identity
+  (`user.name` and `user.email`, or `GIT_AUTHOR_*` and `GIT_COMMITTER_*`). Replace refs never choose the tree. Its message is
   `check/1: EXPORT on tree SHORT of COMMIT-SHORT (pass|fail), run RUN on HOST`.
 - **Never pushed.** pot writes the note locally; grove shows notes the remote lacks, and pushes
   `refs/notes/facts/*` when you confirm.

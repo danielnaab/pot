@@ -40,8 +40,10 @@ def _env():
     (GIT_CONFIG_GLOBAL and the like) stays, as it does for the host's own commits."""
     keep = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_",
             "GIT_CONFIG_VALUE_")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k.startswith(keep)}
-    env.update({"GIT_EDITOR": "false", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
+    who = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")    # as the host commits
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k.startswith(keep) or k in who}
+    # replace refs never decide which tree a note annotates (refs/replace/* would swap the base's commit or tree)
+    env.update({"GIT_EDITOR": "false", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_NO_REPLACE_OBJECTS": "1"})
     return env
 
 

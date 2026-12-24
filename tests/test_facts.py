@@ -66,6 +66,8 @@ class Facts(unittest.TestCase):
     def setUp(self):
         self.patch = mock.patch.dict(os.environ, ISOLATE)
         self.patch.start()
+        for k in [k for k in os.environ if k.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+            del os.environ[k]       # restored with the rest by the patch's stop
         self.tmp = tempfile.TemporaryDirectory()
         self.d = self.tmp.name
         self.repo = make_repo(self.d)
@@ -186,19 +188,35 @@ class Facts(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", F.NOTES_REF).strip(), before)
         self.no_tmp()
 
+    def test_the_hosts_identity_from_the_environment(self):
+        git(self.repo, "config", "--unset", "user.name")
+        git(self.repo, "config", "--unset", "user.email")
+        git(self.repo, "config", "user.useConfigOnly", "true")
+        # the host commits with GIT_AUTHOR_* and GIT_COMMITTER_*: the notes commit does too
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_NAME": "x", "GIT_COMMITTER_EMAIL": "x@x",
+                                          "GIT_AUTHOR_NAME": "x", "GIT_AUTHOR_EMAIL": "x@x"}):
+            self.write(line())
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%an %ae %cn %ce", F.NOTES_REF).strip(), "x x@x x x@x")
+        self.no_tmp()
+
     def test_no_identity(self):
         git(self.repo, "config", "--unset", "user.name")
         git(self.repo, "config", "--unset", "user.email")
         git(self.repo, "config", "user.useConfigOnly", "true")
-        # a surrounding identity is not the repository's: pot drops it
-        with mock.patch.dict(os.environ, {"GIT_COMMITTER_NAME": "x", "GIT_COMMITTER_EMAIL": "x@x",
-                                          "GIT_AUTHOR_NAME": "x", "GIT_AUTHOR_EMAIL": "x@x"}):
-            with self.assertRaises(F.FactError) as e:
-                self.write(line())
+        with self.assertRaises(F.FactError) as e:
+            self.write(line())
         self.assertNotIn("\n", str(e.exception))
         self.assertEqual(subprocess.run(["git", "-C", self.repo, "rev-parse", "--verify", "-q", F.NOTES_REF],
                                         env=env(), capture_output=True).returncode, 1)
         self.no_tmp()
+
+    def test_replace_refs_never_choose_the_tree(self):
+        real = git(self.repo, "rev-parse", "HEAD^{tree}").strip()
+        other = git(self.repo, "commit-tree", git(self.repo, "mktree", input=b"").strip(), "-m", "other").strip()
+        git(self.repo, "replace", self.head, other)
+        self.write(line())
+        self.assertEqual(git(self.repo, "--no-replace-objects", "notes", "--ref", F.NOTES_REF, "list").split(),
+                         [git(self.repo, "--no-replace-objects", "notes", "--ref", F.NOTES_REF, "list", real).strip(), real])
 
     def test_lost_race(self):
         real = F._git

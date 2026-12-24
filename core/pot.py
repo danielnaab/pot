@@ -3049,7 +3049,8 @@ def recipe_start_keys(host, plan, cinfo):
         return {}
     keys = {"export": plan["export"], "params_digest": plan["params_digest"]}
     if plan.get("produces") and cinfo:
-        tree = run_git(host, cinfo["source"], "rev-parse", "--verify", f"{cinfo['base']}^{{tree}}").stdout.strip()
+        tree = run_git(host, cinfo["source"], "--no-replace-objects", "rev-parse", "--verify",
+                       f"{cinfo['base']}^{{tree}}").stdout.strip()
         keys.update(produces=plan["produces"], subject={"commit": cinfo["base"], "tree": tree})
     return keys
 

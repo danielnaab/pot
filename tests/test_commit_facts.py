@@ -134,6 +134,8 @@ class Repo(unittest.TestCase):
                      "values": {"mode": "pass"}, "params_digest": C.params_digest({"mode": "pass"}), "produces": "check/1"}
         self.env = dict(os.environ)
         os.environ.update(ENV)
+        for k in [k for k in os.environ if k.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+            del os.environ[k]       # the caller's git config (tests/run.sh sets some) never reaches these repositories
 
     def tearDown(self):
         os.environ.clear()
@@ -158,6 +160,12 @@ class Repo(unittest.TestCase):
 
 
 class StartKeys(Repo):
+    def test_replace_refs_never_choose_the_tree(self):
+        empty = git(self.src, "hash-object", "-w", "-t", "tree", "/dev/null")    # the empty tree
+        other = git(self.src, "commit-tree", empty, "-m", "other")
+        git(self.src, "replace", self.base, other)
+        self.assertEqual(self.start()["subject"]["tree"], self.tree)
+
     def test_a_producing_recipe(self):
         self.assertEqual(self.start(), {"ev": "start", "time": "2026-12-24T10:02:11", "export": "gate",
                                         "params_digest": self.plan["params_digest"], "produces": "check/1",

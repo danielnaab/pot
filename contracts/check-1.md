@@ -80,7 +80,9 @@ The run never touches the notes ref: host code writes it after the run's `exit` 
   fan-out, a commit signed as the host signs its commits (`commit-tree -S` when the repository's `commit.gpgsign` is
   true, with its `user.signingkey` and `gpg.format`; unsigned otherwise), then `update-ref` with the old value. When
   another writer moved the ref first, or holds its lock, pot reads it again and appends again, backing off, and stops
-  after 10 attempts (`write failed`). Each git call gets no stdin and ends after 120 seconds. The notes commit's message is
+  after 10 attempts (`write failed`). Each git call gets no stdin and ends after 120 seconds. The commit carries the host's identity as its commits do
+(`user.name` and `user.email`, or `GIT_AUTHOR_*` and `GIT_COMMITTER_*`), and replace refs (`refs/replace/*`) never
+decide which tree the note annotates. The notes commit's message is
   `check/1: EXPORT on tree SHORT of COMMIT-SHORT (pass|fail), run RUN on HOST`: the commit is in the message
 for people only.
 
