@@ -1,38 +1,46 @@
 ---
 status: draft
 ---
-# check/1: a gate's result at a commit, as a git note
+# check/1: a gate's result for a tree, as a git note
 
-When a recipe that `produces = "check/1"` ends, pot's host side writes one line into a git note on the commit the
-run checked: whether the gate passed there, which run says so, and on which host. A program that shows a
-repository's state (grove) reads the notes instead of a CI service or pot's per-host run log, and sees the same
-result on every machine the notes reach.
+When a recipe that `produces = "check/1"` ends, pot's host side writes one line into a git note on the tree of
+the commit the run checked: whether the gate passed on that tree, which run says so, and on which host. A program
+that shows a repository's state (grove) reads the notes instead of a CI service or pot's per-host run log, and
+sees the same result on every machine the notes reach.
 
 | | |
 |---|---|
 | Version | 1: the `contract` field, `"check/1"`, and the notes ref's suffix `check-1` |
 | Producer | pot's host side, at the end of a run of a recipe that `produces = "check/1"` (kit 1.3), from the release that adds it |
-| Reader | grove (`check.failed`, `check.unrun`), any program that reads a commit's notes |
+| Reader | grove (`check.failed`, `check.unrun`), any program that reads git notes |
 | Owner | pot |
 | Schema | [check-1.schema.json](check-1.schema.json) (JSON Schema 2020-12): one line |
 | Fixtures | [fixtures/check-1/](fixtures/check-1/) |
 
 ## Where
 
-The note on the checked commit in `refs/notes/facts/check-1`, one of the repository facts notes refs
-(`refs/notes/facts/<name>-<major>`). The note is JSON Lines: one object per line, each line ending in `\n`, one line
-per run. The subject is the annotated commit; no line names it.
+The note on the checked commit's **tree** (`COMMIT^{tree}`) in `refs/notes/facts/check-1`, one of the repository
+facts notes refs (`refs/notes/facts/<name>-<major>`). The note is JSON Lines: one object per line, each line ending in
+`\n`, one line per run. The subject is the annotated tree; no line names it, or the commit.
 
-pot writes the note locally and never pushes it. The tools that land a branch push `refs/notes/facts/*` with it; a
-reader fetches them into `refs/notes/remotes/<remote>/facts/*` and reads its local and remote refs together, so a
-fetch never overwrites a line that has not been pushed.
+**Why the tree.** A gate's result depends on the files alone: submodules are gitlinks in the tree, and the tools are
+pinned by the tree's flake lock. A merge, squash or rebase makes a new commit, but when its tree is the one that was
+checked (an up-to-date branch merged), the result still holds, and a reader of the default branch's head finds it
+with `git notes --ref refs/notes/facts/check-1 show HEAD^{tree}`. A changed tree needs a new run. Daniel,
+2026-12-24.
+
+pot writes the note locally and never pushes it. grove shows local notes the remote lacks as an item whose step
+pushes `refs/notes/facts/*`, confirmed by the person. A reader fetches them into
+`refs/notes/remotes/<remote>/facts/*` and reads its local and remote refs together, so a fetch never overwrites a
+line that has not been pushed.
 
 ## When pot writes a line
 
-Only for a result that is a fact about the commit:
+Only for a result that is a fact about the tree:
 
 - the run's workspace is clean when the run starts (no change to a tracked file, no untracked file that is not
-  ignored, submodules included), and `HEAD` is the same commit when the run ends;
+  ignored, submodules included), and `HEAD` is the same commit when the run ends. A `pot dispatch` run's clone
+  is clean at its base by construction, so that rule only refuses a run that moved `HEAD`;
 - the run ended with an `exit` event in [runs/2](runs-2.md), and pot passed it no hang-up or `SIGTERM` (a closed
   pane is not a verdict).
 
@@ -49,7 +57,8 @@ The run never touches the notes ref: host code writes it after the run's `exit` 
   fan-out, a commit signed as the host signs its commits (`commit-tree -S`, from the repository's `user.signingkey`
   and `gpg.format`; unsigned where it signs nothing), then `update-ref` with the old value. When another writer moved
   the ref first, pot reads it again and appends again. The notes commit's message is
-  `check/1: EXPORT at SHORT (pass|fail), run RUN on HOST`.
+  `check/1: EXPORT on tree SHORT of COMMIT-SHORT (pass|fail), run RUN on HOST`: the commit is in the message
+for people only.
 
 ## Shape
 
@@ -72,10 +81,10 @@ One line:
 | `exit` | integer | the run's exit status, as runs/2's `exit` event records it |
 | `started_at`, `ended_at` | string | UTC, `YYYY-MM-DDTHH:MM:SSZ`: the run's `start` and `exit` times |
 
-There is no `not run` value. A commit with no line for an export has not been checked there, and a reader says so.
+There is no `not run` value. A tree with no line for an export has not been checked, and a reader says so.
 
-A time is allowed in a note line, unlike in a committed facts document: a note is an event beside the commit, and
-writing it never changes the commit.
+A time is allowed in a note line, unlike in a committed facts document: a note is an event beside the tree, and
+writing it never changes the tree or a commit.
 
 ### Params digest
 
@@ -86,12 +95,13 @@ after defaults, keys sorted, no whitespace, UTF-8. A recipe with no params has t
 
 ## Reading
 
-- **Several lines are several runs.** A reader that wants one answer for (commit, `export`, `params_digest`) takes
+- **Several lines are several runs.** A reader that wants one answer for (tree, `export`, `params_digest`) takes
   the line with the latest `ended_at`, and may show the others (a fail on one host after a pass on another).
 - **A line that does not validate** is reported as invalid and gives no result; the note's other lines still count.
 - **The facts are the host's own.** Every field is what pot's host side observed; nothing comes from the run.
   Provenance is the signed notes commit and the run in `host`'s log, not the line's `producer`.
-- A rebased or squashed commit has no notes, which is right: a new commit needs its own result.
+- A commit's result is its tree's: two commits with one tree share it. pot never writes a note on a commit
+  object.
 
 ## Fixtures
 

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/danielnaab/pot/contracts/check-1.schema.json",
   "title": "check/1: one line of a refs/notes/facts/check-1 note",
-  "description": "A gate's result at the annotated commit, as pot's host side observed it at the end of a run. The prose is contracts/check-1.md. This schema is what this release emits: the line is closed (additionalProperties: false). A new field, or a changed meaning, is check/2.",
+  "description": "A gate's result for the annotated tree (a commit's tree), as pot's host side observed it at the end of a run. The prose is contracts/check-1.md. This schema is what this release emits: the line is closed (additionalProperties: false). A new field, or a changed meaning, is check/2.",
   "type": "object",
   "required": ["contract", "producer", "export", "kit", "params_digest", "host", "run", "outcome", "exit",
                "started_at", "ended_at"],

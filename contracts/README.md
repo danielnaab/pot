@@ -34,7 +34,7 @@ producer's live output. `runs/2`, `trailer/1`, `policy.json/1`, `launch.json/1`,
 | [`launch.json`](launch-1.md) | 1 | pot, for each run (a backend's `prepare` adds its keys) | pot's backends (bubblewrap, Seatbelt, a backend built apart), pot | pot |
 | [`trailer`](trailer-1.md) | 1 | `pot trailer` | tuteur's `ci signers`, later grove, any program that reads commits | pot |
 | [`doctor`](doctor-1.md) | 1 (since 0.7.0) | `pot doctor --json` | grove's host report, any program that asks a host about its pot | pot |
-| [`check`](check-1.md) | 1 (draft, from the release with kit 1.3) | pot's host side, at the end of a run of a recipe that produces it: a line in a note in `refs/notes/facts/check-1` | grove (`check.failed`, `check.unrun`), any program that reads a commit's notes | pot |
+| [`check`](check-1.md) | 1 (draft, from the release with kit 1.3) | pot's host side, at the end of a run of a recipe that produces it: a line in a note on the checked commit's tree in `refs/notes/facts/check-1` | grove (`check.failed`, `check.unrun`), any program that reads a commit's notes | pot |
 | [`exports`](exports-1.md) | 1 (draft, from the release with kit 1.3) | `pot.lib.pot.kitsFor`, as `exports.facts.json`, which a producer copies into the repository beside `kits.just` | grove, any program that shows or starts recipes without Nix | pot |
 
 ## How the arrows point
