@@ -64,7 +64,7 @@ the kits themselves.
 | `description` | string or null | |
 | `required` | boolean | |
 | `default` | a value of `type`, or null | |
-| `pattern` | string or null | for `string` and `path` |
+| `pattern` | string or null | for `string` and `path`: a regular expression matched against the whole value (Python's `re.fullmatch`), never a search |
 | `options` | list of strings or null | for `enum` and `set` |
 | `flag` | string or null | the flag pot emits before the value (`bool`: the flag alone) |
 | `position` | integer or null | a positional's place, after a `--` pot inserts; exactly one of `flag` and `position` is set |
