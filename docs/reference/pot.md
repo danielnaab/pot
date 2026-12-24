@@ -498,7 +498,7 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
   hang-up or `SIGTERM` (a closed pane is not a verdict; bubblewrap only, since under another backend pot ends at
   once and the run reads `lost`), or when the write failed. The `after` event then has `no_fact`: `head moved`,
   `interrupted` or `write failed` ([runs/2](../../contracts/runs-2.md)). A failed write also says why on stderr:
-  `pot: run 1ac1: no check/1 note: WHY` (git's first error line; or `the run's staging failed, so the HEAD it left
+  `pot: run 1ac1: no check/1 note: WHY` (git's first error line, such as a held `refs/notes/facts/check-1.lock`; `refs/notes/facts/check-1 kept moving: 10 attempts lost to other writers`; or `the run's staging failed, so the HEAD it left
   is not known`; or `its after event is pending (pot runs RID completes it)`). A signing key that waits for a
   passphrase gets no terminal: git's call ends after 120 seconds, and the write failed. A `lost` or `stopped` run
   writes nothing, and an `after` that `pot runs` completed later (`recovered`) has `no_fact` `write failed`: pot

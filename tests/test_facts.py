@@ -232,6 +232,33 @@ class Facts(unittest.TestCase):
         self.assertEqual(self.show().count(b"\n"), 3)
         self.no_tmp()
 
+    def test_a_stale_lock_is_named_and_keeps_the_lines(self):
+        self.write(line())
+        lock = os.path.join(self.repo, ".git", "refs", "notes", "facts", "check-1.lock")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        open(lock, "w").close()
+        with self.assertRaises(F.FactError) as e:
+            F.write_check("git", self.repo, self.head, line(run="beef"), "m", "t1", attempts=2)
+        self.assertIn("cannot lock ref", str(e.exception))
+        os.remove(lock)
+        self.assertEqual(self.show().count(b"\n"), 1)
+        self.no_tmp()
+
+    def test_a_note_lookup_that_fails_is_no_empty_note(self):
+        self.write(line())
+        real = F._git
+
+        def broken(gitbin, repo, *args, **kw):
+            if args[:1] == ("notes",) and "list" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: broken")
+            return real(gitbin, repo, *args, **kw)
+        with mock.patch.object(F, "_git", broken):
+            with self.assertRaises(F.FactError) as e:
+                F.write_check("git", self.repo, self.head, line(run="beef"), "m", "t1")
+        self.assertEqual(str(e.exception), "fatal: broken")
+        self.assertEqual(self.show().count(b"\n"), 1)
+        self.no_tmp()
+
     def test_fanout_matches_git(self):
         plain = make_repo(self.d, "plain")
         trees = []

@@ -17,7 +17,13 @@ v2.14.0's `sandbox` on).
   `"check/1"`. A malformed param is refused where recipes are checked, naming the field
   (`pot: FILE: recipes.N.params.P.type: one of string, bool, int, date, path, enum, set`); `params` or `produces` in
   a 1.2 kit: `pot: FILE: recipes.N.params is kit 1.3's (version = "1.3")`. Values never add reach: a `path` is a word
-  in the argv, and params change no grant item or digest.
+  in the argv, and params change no grant item or digest. A flag's `string` or `path` value (or default) that starts
+  with `-` needs a `pattern` that allows it (`a value that starts with - (give a pattern that allows it)`), so no value
+  is read as an option; a `set` positional comes last (`pot: FILE: recipes.N.params.P: a set positional comes last`),
+  as does an optional positional with no default; a description, option or pattern holds no ASCII control character
+  (C0 or DEL), the same in kitsFor's evaluation and at build. A producer's own recipe (kitsFor's `recipes`) takes
+  neither: `pot: kitsFor: recipes.N.params: only a kit's recipe takes params and produces (a producer's own recipe is
+  not an export)`.
 - **`pot dispatch --recipe NAME --params JSON`** ([dispatch](docs/reference/pot.md#dispatch)). One JSON object of the
   recipe's params, checked against the kit in the bundle at the base, defaults filled in, appended to the recipe's
   words as a list (flag params by name, then `--` and the positionals by position). Without it the recipe gets `{}`.
@@ -29,16 +35,20 @@ v2.14.0's `sandbox` on).
   tree's bundle, as `pot grant` reads it: the repo kit's and submodule kits' recipes, never a producer's own, with
   their params and what each produces, computed from `kit.json` (so an older bundle works too), `"exports": []` with
   none. `--argv` prints the argv a dispatch of the recipe would run, after the same checks, and starts nothing.
-  Usage: `pot exports --json, or pot exports --argv NAME [--params JSON]` (exit 2); inside a run: `pot exports runs
-  on the host: it builds the repository's kits`.
+  Usage: `pot exports --json, or pot exports --argv NAME [--params JSON]` (exit 2); outside a repository: `pot
+  (exports): DIR is not inside a git repository` (exit 2); inside a run: `pot exports runs on the host: it builds the
+  repository's kits`.
 - **check/1's writer: a gate's result as a git note** ([The check/1 note](docs/reference/pot.md#the-check1-note),
   [check/1](contracts/check-1.md), a new contract, with a schema and fixtures). When a `pot dispatch --recipe` run of
   a recipe that produces `check/1` ends, pot's host side appends one line (pass or fail, the export, its kit, the
   params digest, the host, the run, its UTC times) to the note on the base commit's tree in
   `refs/notes/facts/check-1` of the repository dispatch ran from, never the clone: after the `exit` is logged,
   append only, signed when `commit.gpgsign` is true, never pushed (grove pushes). No line when the run's `HEAD`
-  moved, when pot passed it a hang-up or `SIGTERM`, or when the write failed (then on stderr: `pot: run RID: no
-  check/1 note: WHY`). `just NAME` in place writes no note.
+  moved (the staged `refs/pot/head` is not the base; under bubblewrap none is a moved `HEAD` too), when pot passed it
+  a hang-up or `SIGTERM`, or when the write failed (then on stderr: `pot: run RID: no check/1 note: WHY`: git's first
+  error line, `the run's staging failed, so the HEAD it left is not known`, or `its after event is pending (pot runs
+  RID completes it)`). Git's calls have no terminal and end after 120 seconds, so a key that waits for a passphrase
+  never holds the run's end. `just NAME` in place writes no note.
 - **`exports.facts.json` in the bundle, and kitsFor's `passthru.exportsFacts`** ([pot-kits/1](contracts/pot-kits-1.md),
   [pot-lib/1](contracts/pot-lib-1.md)). The bundle holds exports/1's canonical bytes beside `kits.just`, and
   `passthru.exportsFacts` gives them as a string from `nix eval` alone, for a producer to write and compare as it
@@ -48,7 +58,9 @@ v2.14.0's `sandbox` on).
   `after` event** ([runs/2](contracts/runs-2.md)). A `pot dispatch --recipe` run's `start` names the recipe and the
   digest of its params after defaults, and for a gate the contract it produces and the base's full commit and tree;
   the `after` event, logged after pot's attempt at the note, says why there is none: `head moved`, `interrupted` or
-  `write failed`. These are keys added within runs/2, which stays version 2: the record is unchanged.
+  `write failed` (also when `pot runs` completes the `after` event later: pot writes a note only at the run's own
+  end). A recipe run stopped for a grant (125) names its export too. These are keys added within runs/2, which stays
+  version 2: the record is unchanged.
 - **`exports` is a verb,** so mkRoot refuses a context of that name: `pot: mkRoot: a context may not be named like a
   pot verb: exports`.
 

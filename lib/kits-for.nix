@@ -189,6 +189,8 @@ let
     params = if isA && r ? params && r.params != null then paramsOf where r.params else [ ];
   in
     if builtins.match "[A-Za-z][A-Za-z0-9_-]*" n == null then throw "${where}: a recipe's name is letters, digits, _ and - (starting with a letter)"
+    else if from == "kitsFor" && newer != null
+    then throw "pot: kitsFor: recipes.${n}.${newer}: only a kit's recipe takes params and produces (a producer's own recipe is not an export)"
     else if ver == "1.2" && newer != null && builtins.attrNames (removeAttrs r [ "run" "description" "params" "produces" ]) == [ ]
     then throw "${where}.${newer} is kit 1.3's (version = \"1.3\")"
     else if isA && builtins.attrNames (removeAttrs r fields) != [ ] then throw "${where}: ${shape}"

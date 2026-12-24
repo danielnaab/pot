@@ -395,6 +395,8 @@ EOF
   # the bundle's checks, each naming the kit's file
   refused "kits: a malformed recipe" nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs; recipes.x = { shell = 1; }; }).drvPath"
   expect "is named" holds 'pot: kitsFor: recipes.x is "<command> <args>" or { run; description; }'
+  refused "kits: a producer's own recipe with params" nix eval --impure --raw --expr "$ex (p.lib.pot.kitsFor { inherit pkgs; recipes.x = { run = \"hello\"; params.a = { type = \"bool\"; flag = \"-a\"; }; }; }).kitsJust"
+  expect "is a kit's alone" holds "pot: kitsFor: recipes.x.params: only a kit's recipe takes params and produces (a producer's own recipe is not an export)"
   refused "kits: a kit with an unknown field" kf 'scions.kkbad = { file = "scions/kkbad/kit.nix"; kit.paths = [ ]; };'
   expect "pot's check names the field and the file" holds "pot: scions/kkbad/kit.nix: paths is not a kit field"
   refused "kits: a unit that is not { kit; file; }" kf 'scions.x = { kit = { }; };'

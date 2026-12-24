@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import subprocess
+import time
 
 NOTES_REF = "refs/notes/facts/check-1"
 # git notes prefixes refs/notes/ to a --ref outside it, so the scratch ref that lends git's fan-out lives there too
@@ -87,6 +88,9 @@ def _ref(gitbin, repo, ref):
     return r.stdout.decode().strip() if r.returncode == 0 else None
 
 
+LAST_LOCK = [None]      # git's line when the last attempt found the ref locked (a writer, or a stale .lock)
+
+
 def _attempt(gitbin, repo, tree, line, msg, tmp, sign):
     """One read-append-commit-update. Returns the new notes commit, or None when another writer moved the ref."""
     old = _ref(gitbin, repo, NOTES_REF)
@@ -120,7 +124,9 @@ def _attempt(gitbin, repo, tree, line, msg, tmp, sign):
     r = _git(gitbin, repo, "update-ref", "-m", msg.splitlines()[0], NOTES_REF, commit, old or "0" * len(commit))
     if r.returncode == 0:
         return commit
-    if _ref(gitbin, repo, NOTES_REF) != old or b"cannot lock ref" in r.stderr:
+    locked = b"cannot lock ref" in r.stderr
+    LAST_LOCK[0] = _first_error(r) if locked else None
+    if _ref(gitbin, repo, NOTES_REF) != old or locked:
         return None                                     # lost a race (or another writer holds the lock): again
     raise FactError(_first_error(r))
 
@@ -135,8 +141,11 @@ def write_check(gitbin, repo, commit, line, message, tmpname, attempts=10):
     if _git(gitbin, repo, "check-ref-format", tmp).returncode != 0:
         raise FactError(f"not a usable scratch ref name: {tmp}")
     sign = _signs(gitbin, repo)
-    for _ in range(attempts):
+    for i in range(attempts):
         new = _attempt(gitbin, repo, tree, line, message, tmp, sign)
         if new:
             return new
+        time.sleep(min(0.05 * (2 ** i), 1.0))         # another writer, or its lock: give it a moment
+    if LAST_LOCK[0]:
+        raise FactError(LAST_LOCK[0])
     raise FactError(f"{NOTES_REF} kept moving: {attempts} attempts lost to other writers")

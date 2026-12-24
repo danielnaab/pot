@@ -334,7 +334,9 @@ identity.
 ## Sources
 
 - [core/compose.py](../core/compose.py): `kit_version`, `validate_kit`, `check_dirs`, `check_agent`,
-  `normalise_kit`, `merge_manifests`, `merged_version`, `normalise_origin`, `repo_identity`, `scion_identity`
+  `normalise_kit`, `merge_manifests`, `merged_version`, `normalise_origin`, `repo_identity`, `scion_identity`;
+  kit 1.3's `check_params`, `param_value`, `resolve_params`, `recipe_plan`
+- [lib/kits-for.nix](../lib/kits-for.nix): `recipeOf` and `paramsOf`, the same recipe and param checks at evaluation
 - [core/pot.py](../core/pot.py): choosing the instance, mirrors, resume
 - [kits/claude-code.nix](../kits/claude-code.nix): a 1.1 kit
 - [kits/pi.nix](../kits/pi.nix): a 1.1 kit (v2.19.0)
