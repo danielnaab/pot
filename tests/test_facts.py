@@ -227,8 +227,10 @@ class Facts(unittest.TestCase):
             return real(gitbin, repo, *args, **kw)
 
         with mock.patch.object(F, "_git", racing):
-            with self.assertRaises(F.FactError):
+            with self.assertRaises(F.FactError) as e:
                 F.write_check("git", self.repo, self.head, line(), "m", "t1", attempts=3)
+        # git words a lost race as "cannot lock ref" too: a ref that moved is a race, never a held lock
+        self.assertEqual(str(e.exception), f"{F.NOTES_REF} kept moving: 3 attempts lost to other writers")
         self.assertEqual(self.show().count(b"\n"), 3)
         self.no_tmp()
 

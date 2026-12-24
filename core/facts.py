@@ -124,9 +124,10 @@ def _attempt(gitbin, repo, tree, line, msg, tmp, sign):
     r = _git(gitbin, repo, "update-ref", "-m", msg.splitlines()[0], NOTES_REF, commit, old or "0" * len(commit))
     if r.returncode == 0:
         return commit
-    locked = b"cannot lock ref" in r.stderr
-    LAST_LOCK[0] = _first_error(r) if locked else None
-    if _ref(gitbin, repo, NOTES_REF) != old or locked:
+    # git words a lost race as a lock too ("cannot lock ref …: is at X but expected Y"): a ref that moved is a race
+    moved = _ref(gitbin, repo, NOTES_REF) != old
+    LAST_LOCK[0] = _first_error(r) if not moved and b"cannot lock ref" in r.stderr else None
+    if moved or LAST_LOCK[0]:
         return None                                     # lost a race (or another writer holds the lock): again
     raise FactError(_first_error(r))
 
@@ -141,6 +142,7 @@ def write_check(gitbin, repo, commit, line, message, tmpname, attempts=10):
     if _git(gitbin, repo, "check-ref-format", tmp).returncode != 0:
         raise FactError(f"not a usable scratch ref name: {tmp}")
     sign = _signs(gitbin, repo)
+    LAST_LOCK[0] = None
     for i in range(attempts):
         new = _attempt(gitbin, repo, tree, line, message, tmp, sign)
         if new:

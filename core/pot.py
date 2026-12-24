@@ -1544,7 +1544,11 @@ def parse(argv, root):
             flags[n[2:]] = v
             j += 1
             continue
-        if verb == "exports" and a == "--argv":
+        if verb == "exports" and a.partition("=")[0] == "--argv":
+            if a.startswith("--argv="):
+                flags["argv"] = a.partition("=")[2]
+                j += 1
+                continue
             if j + 1 >= len(rest):
                 raise Usage("--argv needs a value")
             flags["argv"] = rest[j + 1]
@@ -3366,7 +3370,7 @@ def run(host, root, context, flags, cmd):
         log(rundir, xev)
         # check/1 (0.15.0): a recipe that produces it gets its note after the exit is logged, before the after event,
         # which then says why there is none (no_fact)
-        fact = check_fact(host, rundir, rid, plan, cinfo, sev, xev, bool(relay and relay.got)) \
+        fact = check_fact(host, rundir, rid, plan, cinfo, sev, xev, bool(relay and relay.sent)) \
             if plan and plan.get("produces") == "check/1" and cinfo else None
         ev = after_event(bprog, rundir, fact=fact)
         if ev is None and fact:
@@ -3901,11 +3905,15 @@ def after_event(bprog, rundir, recovered=False, fact=None):
     if recovered:
         ev["recovered"] = True
     if fact:
+        import signal
+        was = signal.signal(signal.SIGINT, signal.SIG_IGN)     # ^C at the note's write: the after event still logs
         try:
             ev.update(fact(ev))
         except Exception as e:      # noqa: BLE001 (the after event is logged whatever the note's writer does)
             err(f"pot: run {os.path.basename(rundir)}: no check/1 note: {e!r}"[:400])
             ev["no_fact"] = "write failed"
+        finally:
+            signal.signal(signal.SIGINT, was)
     log(rundir, ev)
     return ev
 

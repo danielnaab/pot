@@ -43,6 +43,8 @@ class Parse(unittest.TestCase):
         self.assertEqual((verb, flags.get("json")), ("exports", True))
         verb, _, flags, _ = pot.parse(["exports", "--argv", "gate", "--params", "{}"], self.root)
         self.assertEqual((verb, flags["argv"], flags["params"]), ("exports", "gate", "{}"))
+        _, _, flags, _ = pot.parse(["exports", "--argv=gate", "--params={}"], self.root)
+        self.assertEqual((flags["argv"], flags["params"]), ("gate", "{}"))
         with self.assertRaises(pot.Usage) as e:
             pot.parse(["exports", "--params", "{}"], self.root)
         self.assertEqual(str(e.exception), "--params JSON goes with --recipe NAME (pot exports --argv NAME --params JSON)")
