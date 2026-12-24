@@ -3069,9 +3069,9 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
         if not head and (sd is None or ev.get("fetch_failed")):
             err(f"pot: run {rid}: no check/1 note: the run's staging failed, so the HEAD it left is not known")
             return {"no_fact": "write failed"}
-        # a staging with no refs/pot/head holds no commit past the base on HEAD: bwrap stages HEAD always; msb's bundle
-        # (HEAD --branches --not BASE) leaves HEAD out when the base holds it
-        if head and head != base:
+        # bwrap stages HEAD always (none: an unborn or orphan HEAD, moved); msb's bundle (HEAD --branches --not BASE)
+        # leaves HEAD out when the base holds it, so there a staging with none is taken as HEAD at the base
+        if head != base and (head or sev.get("backend") != "msb"):
             return {"no_fact": "head moved"}
         tree = (sev.get("subject") or {}).get("tree") or ""
         line = FX.check_line(VERSION, plan["export"], plan["kit"], plan["params_digest"], host.machine, rid,

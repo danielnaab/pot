@@ -1018,11 +1018,21 @@ def check_params(params, where):
             raise KitError(f"{where}: two params give the flag {f} ({flags[f][0]} and {flags[f][1]})")
 
 
+def _utf8(v):
+    """Whether V is text UTF-8 can carry: no lone surrogate (json.loads takes "\\ud800"; argv bytes that are not UTF-8
+    come as surrogates)."""
+    try:
+        v.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def param_value(p, v):
     """One value of param P (a kit 1.3 param, checked): (the value, normalised, None), or (None, the reason)."""
     t = p.get("type")
     if t in ("string", "path"):
-        if not isinstance(v, str) or "\x00" in v:
+        if not isinstance(v, str) or "\x00" in v or not _utf8(v):
             return None, "a string" if t == "string" else "a path (a string)"
         if p.get("pattern") is not None:
             if re.fullmatch(p["pattern"], v) is None:

@@ -492,8 +492,9 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
 
 - **When.** Host code writes the line after the run's `exit` is logged and before its `after` event; the run itself
   never touches the notes ref. A clone is clean at its base, so the result is a fact about that tree.
-- **No line** when the run's `HEAD` moved (the staged `refs/pot/head` is not the base; a staging with none, as msb's
-  bundle leaves when the base holds `HEAD`, has no commit past the base), when pot passed the run a
+- **No line** when the run's `HEAD` moved (the staged `refs/pot/head` is not the base; under bubblewrap, which stages
+  `HEAD` always, none is an unborn `HEAD` and moved too; msb's bundle leaves `HEAD` out when the base holds it, so
+  there none is taken as the base), when pot passed the run a
   hang-up or `SIGTERM` (a closed pane is not a verdict; bubblewrap only, since under another backend pot ends at
   once and the run reads `lost`), or when the write failed. The `after` event then has `no_fact`: `head moved`,
   `interrupted` or `write failed` ([runs/2](../../contracts/runs-2.md)). A failed write also says why on stderr:

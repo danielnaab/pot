@@ -168,9 +168,10 @@ class StartKeys(Repo):
 
 
 class CheckFact(Repo):
-    def fact(self, status=0, interrupted=False):
+    def fact(self, status=0, interrupted=False, backend="bwrap"):
         xev = {"ev": "exit", "status": status, "time": "2026-12-24T10:03:40"}
-        return pot.check_fact(self.host, self.rundir, "5e1a", self.plan, self.cinfo, self.start(), xev, interrupted)
+        sev = {**self.start(), "backend": backend}
+        return pot.check_fact(self.host, self.rundir, "5e1a", self.plan, self.cinfo, sev, xev, interrupted)
 
     def test_a_pass_is_one_line_on_the_base_tree_in_the_source(self):
         self.stage(self.base)
@@ -215,8 +216,14 @@ class CheckFact(Repo):
     def test_an_empty_staging_is_a_head_at_the_base(self):
         # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: an empty staging
         git(self.tmp, "init", "-q", "--bare", os.path.join(self.rundir, "staging", "top.git"))
-        self.assertEqual(self.fact()({}), {})
+        self.assertEqual(self.fact(backend="msb")({}), {})
         self.assertEqual(json.loads(self.note())["outcome"], "pass")
+
+    def test_bwrap_stages_head_always(self):
+        # an empty staging under bwrap: an unborn or orphan HEAD, which ls-remote does not list
+        git(self.tmp, "init", "-q", "--bare", os.path.join(self.rundir, "staging", "top.git"))
+        self.assertEqual(self.fact()({}), {"no_fact": "head moved"})
+        self.assertIsNone(self.note())
 
     def test_a_side_branch_that_failed_to_stage_still_checks_head(self):
         self.stage(self.base)

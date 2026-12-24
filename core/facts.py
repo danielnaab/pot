@@ -94,6 +94,8 @@ def _attempt(gitbin, repo, tree, line, msg, tmp, sign):
         if old:
             _ok(_git(gitbin, repo, "update-ref", "--no-deref", tmp, old, nolog=True))
             r = _git(gitbin, repo, "notes", f"--ref={tmp}", "list", tree)
+            if r.returncode not in (0, 1):              # 1: no note on the tree; anything else is no answer
+                raise FactError(_first_error(r))
             blob = r.stdout.decode().strip() if r.returncode == 0 else ""
         else:
             _ok(_git(gitbin, repo, "update-ref", "-d", tmp, nolog=True))
@@ -118,8 +120,8 @@ def _attempt(gitbin, repo, tree, line, msg, tmp, sign):
     r = _git(gitbin, repo, "update-ref", "-m", msg.splitlines()[0], NOTES_REF, commit, old or "0" * len(commit))
     if r.returncode == 0:
         return commit
-    if _ref(gitbin, repo, NOTES_REF) != old:
-        return None                                     # lost a race: read again and append again
+    if _ref(gitbin, repo, NOTES_REF) != old or b"cannot lock ref" in r.stderr:
+        return None                                     # lost a race (or another writer holds the lock): again
     raise FactError(_first_error(r))
 
 

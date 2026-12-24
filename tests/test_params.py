@@ -415,6 +415,10 @@ class Given(unittest.TestCase):
             C.recipe_plan(plan_bundle(params), "go", "dispatch", given)
         self.assertEqual((e.exception.message, e.exception.status), (msg, 2))
 
+    def test_a_lone_surrogate(self):
+        # json.loads takes "\\ud800", and argv bytes that are not UTF-8 come as surrogates: no text UTF-8 carries
+        self.refused({"target": "\ud800"}, "pot (dispatch): param target of recipe go: a path (a string)")
+
     def test_not_an_object(self):
         for g in ([], "x", 1, True):
             self.refused(g, 'pot (dispatch): --params is a JSON object of the recipe\'s params ({"name": value, …})')
