@@ -152,6 +152,11 @@ class FetchBack(Base):
         self.assertTrue(fetched, errs)
         self.assertEqual(git(gd, "--git-dir", gd, "--work-tree", gd, "rev-parse", "refs/remotes/pot-abcd/detached"), c)
 
+    def test_recorded_scions_take_sha1_and_sha256_ids(self):
+        ok = [{"name": "a", "path": "a", "commit": "1" * 40}, {"name": "a/modules/b", "path": "a/b", "commit": "2" * 64}]
+        bad = [{"name": "c", "path": "c", "commit": "3" * 50}, {"name": "d", "path": "d", "commit": "D" * 40}]
+        self.assertEqual(pot.recorded_scions(ok + bad), ok)
+
     def test_a_recorded_scion_name_that_leaves_the_module_dirs_is_refused(self):
         self.mark()
         c = self.scion(P.scion_key("sub"), "sub", {"refs/pot/head": "x"})

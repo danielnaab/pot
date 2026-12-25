@@ -225,7 +225,10 @@ def clone_submodules(gitbin, repo, commit, gitdir, path, name, chain, links, sci
             continue      # the checkout's folder is taken (a link, a file, another section's checkout): missing
         # F1: a fresh repository that fetches the gitlink's commit alone (no refs, no tags, no other branch's objects),
         # checked out on a detached HEAD; its origin the .gitmodules URL without credentials, never the source's path
-        if git(gitbin, repo, "init", "-q", "--", wt).returncode != 0:
+        # in the module dir's own object format (sha1 or sha256): a repository of another format can't fetch from it
+        # (read from its config file, from the clone: git -C on a module dir needs its worktree)
+        fmt = git(gitbin, repo, "config", "--file", os.path.join(src, "config"), "extensions.objectFormat").stdout.strip().lower() or "sha1"
+        if fmt not in ("sha1", "sha256") or git(gitbin, repo, "init", "-q", f"--object-format={fmt}", "--", wt).returncode != 0:
             continue
         if s.get("url"):
             git(gitbin, wt, "remote", "add", "origin", without_credentials(s["url"]))

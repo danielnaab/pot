@@ -230,6 +230,24 @@ class Missing(unittest.TestCase):
             git(wt, "fsck", "--no-progress")
             git(wt, "gc", "-q")
 
+    def test_sha256_repositories(self):
+        def repo(name, sub=None):
+            p = os.path.join(self.d, name)
+            git(self.d, "init", "-q", "-b", "main", "--object-format=sha256", p)
+            with open(os.path.join(p, "f.txt"), "w") as f:
+                f.write(name + "\n")
+            if sub:
+                git(p, "submodule", "add", "-q", sub, "inner")
+            git(p, "add", "-A")
+            git(p, "commit", "-qm", name)
+            return p
+        src = repo("src", sub=repo("mid", sub=repo("leaf")))
+        git(src, "submodule", "update", "-q", "--init", "--recursive")
+        info = self.clone(src)
+        self.assertEqual(info["missing"], [])
+        self.assertEqual([len(m["commit"]) for m in info["scions"]], [64, 64])
+        self.assertEqual(git(info["path"], "-C", "inner/inner", "rev-parse", "--show-object-format"), "sha256")
+
     def test_nested_scions_keep_the_top_levels_restrictions(self):
         src = self.three()
         secret = "https://user:sekrit-token@forge.example/u/leaf.git?sig=sekrit-q#sekrit-f"

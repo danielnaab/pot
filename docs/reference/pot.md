@@ -391,7 +391,7 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   in DIR` otherwise. The clone's branch is the base's branch (`--from main`, `--from origin/x` gives `x`, `HEAD` on a
   branch gives that branch); a tag, a commit or a detached `HEAD` gives a branch `pot-<id>`. The clone keeps only
   that branch (its other local branches are deleted after the checkout), and each submodule's clone only its gitlink's
-  commit, on a detached `HEAD`: since 0.15.1 a fresh repository that fetches that one commit from your module folder,
+  commit, on a detached `HEAD`: since 0.15.1 a fresh repository, in your module folder's object format (SHA-1 or SHA-256), that fetches that one commit from it,
   with no ref, no tag and no other branch's objects (before, a clone of the module folder whose `origin/*` branches
   and their objects came along). A shallow module folder (`--depth`) gives a shallow clone, with its shallow roots. So only the refs a run moves come back.
 - **What the clone carries:** your `user.name` and `user.email`, the origin URL without what can carry a credential

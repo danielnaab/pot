@@ -6014,6 +6014,14 @@ def review_cmd(host, root, flags, args):
     return 0
 
 
+def recorded_scions(recorded):
+    """launch.json's clone.scions that --fetch may fetch into: a name that stays below .git/modules (R9, G4), a path,
+    and a full commit id, sha1 (40 hex) or sha256 (64)."""
+    return [m for m in recorded if isinstance(m, dict) and isinstance(m.get("name"), str) and CL.safe_rel(m["name"])
+            and isinstance(m.get("path"), str) and isinstance(m.get("commit"), str)
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", m["commit"])]
+
+
 def fetch_back(host, rec, ev, rd):
     rid = rec["id"]
     c = rec.get("clone")
@@ -6065,9 +6073,7 @@ def fetch_back(host, rec, ev, rd):
     except (OSError, ValueError, AttributeError, TypeError):
         pass
     if isinstance(recorded, list):
-        mods = [m for m in recorded if isinstance(m, dict) and isinstance(m.get("name"), str) and CL.safe_rel(m["name"])
-                and isinstance(m.get("path"), str) and isinstance(m.get("commit"), str)
-                and re.fullmatch(r"[0-9a-f]{40}", m["commit"])]
+        mods = recorded_scions(recorded)
     else:
         mods = CL.submodules_at(host.git, src, c["base"]) if scions else []
     paths = set(scions) | {m["path"] for m in mods}
