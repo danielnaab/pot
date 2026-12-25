@@ -32,8 +32,9 @@ root repository such as `~/.workstation`. The terms are in [pot](../reference/po
    pot: dispatch · flexion-assistant · from main (716424f) · pot explain
    ```
 
-   Only the first level of submodules is cloned; `pot runs ID` and `pot review ID` note each submodule whose own
-   submodules are left out.
+   The submodules your repository has initialised are cloned, nested ones too; `pot runs ID` and `pot review ID` note
+   each submodule with a submodule of its own that is left out (one your repository never initialised, or whose
+   commit its module folder lacks).
 
    When it ends, the exit line counts its commits on each branch it moved, and in each submodule:
    `pot: run 1ac1 · 1 commit on main: pot review 1ac1, then pot review 1ac1 --fetch`.
@@ -187,7 +188,7 @@ A path that a repo kit protects (`AGENTS.md` in flexion-assistant, say) stays re
 
 ## What the clone has, and what it doesn't
 
-- Your commit (the base) and its branch, and no other branch of yours; its submodules (the first level) at their gitlinks. The
+- Your commit (the base) and its branch, and no other branch of yours; its submodules, nested ones too, at their gitlinks (those your repository has initialised). The
   submodules folder is read-only when the bundle protects it, as in place; a commit made in a submodule's git directory comes back into that submodule's
   `refs/remotes/pot-<id>/*`, and one on its detached `HEAD` as `pot-<id>/detached`.
 - Your `user.name`, `user.email`, the origin URL (without its user, password, query or fragment), and a relative `core.hooksPath` that names a tracked folder

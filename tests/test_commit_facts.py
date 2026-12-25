@@ -263,6 +263,15 @@ class CheckFact(Repo):
         self.assertEqual(self.fact()({}), {"no_fact": "submodules missing"})
         self.assertIsNone(self.note())
 
+    def test_a_submodule_whose_staging_failed(self):
+        # a commit in a shallow submodule: bwrap's stage refuses it
+        self.stage(self.base)
+        with contextlib.redirect_stderr(io.StringIO()) as e:
+            self.assertEqual(self.fact()({"fetch_failed": "a/b HEAD: warning: rejected refs/pot/head because shallow "
+                                                          "roots are not allowed to be updated"}), {"no_fact": "write failed"})
+        self.assertIn("the run's staging failed (a/b HEAD: ", e.getvalue())
+        self.assertIsNone(self.note())
+
     def test_a_backend_the_root_does_not_name(self):
         self.stage(self.base)
         self.assertEqual(self.fact(backend="nosuch")({}), {"no_fact": "head unknown"})
@@ -288,10 +297,20 @@ class CheckFact(Repo):
         self.assertEqual(self.fact()({}), {"no_fact": "head moved"})
         self.assertIsNone(self.note())
 
-    def test_a_side_branch_that_failed_to_stage_still_checks_head(self):
+    def test_a_side_branch_that_failed_to_stage(self):
+        # any staging failure: what the run left is not known whole, so no line (lead's review, 0.15.1)
         self.stage(self.base)
-        self.assertEqual(self.fact()({"fetch_failed": "refs/heads/side: error"}), {})
-        self.assertIsNotNone(self.note())
+        with contextlib.redirect_stderr(io.StringIO()) as e:
+            self.assertEqual(self.fact()({"fetch_failed": "refs/heads/side: error"}), {"no_fact": "write failed"})
+        self.assertIn("the run's staging failed (refs/heads/side: error)", e.getvalue())
+        self.assertIsNone(self.note())
+
+    def test_a_host_look_that_failed_after_head_was_staged(self):
+        self.stage(self.base)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.fact()({"fetch_failed": "the host's look failed (OSError: gone)"}),
+                         {"no_fact": "write failed"})
+        self.assertIsNone(self.note())
 
     def test_write_failed(self):
         self.stage(self.base)

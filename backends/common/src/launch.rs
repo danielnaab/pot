@@ -65,8 +65,8 @@ pub struct Launch {
     pub guest_store: Option<String>,
 }
 
-/// launch.json's `clone`: the commit the clone was made at, and each first-level submodule's git directory name,
-/// path and the commit the clone records for it.
+/// launch.json's `clone`: the commit the clone was made at, and each submodule's git directory name (below
+/// `.git/modules`: `a/modules/b` for a nested one, since 0.15.1), path and the commit the clone records for it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CloneFacts {
     #[serde(default)]

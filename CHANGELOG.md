@@ -5,6 +5,40 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **A `pot dispatch` clone checks out nested submodules** (a submodule's own, at any depth), so a gate run with
+  `pot dispatch --recipe NAME` in a repository with nested submodules writes its [check/1](contracts/check-1.md) line
+  (0.15.0 refused it, `no_fact: "submodules missing"`). Each nested one is cloned from its parent's module folder in
+  your repository (`.git/modules/a/modules/b`) by the first level's rules: its gitlink's commit alone, on a detached `HEAD`, its
+  URLs without credentials, no hooks; its commits come back with `pot review ID --fetch`, into its own
+  `refs/remotes/pot-<id>/*`. One your repository never initialised (or only in a linked worktree), or whose gitlink
+  commit its module folder lacks, is still left out and still refuses the line, as is one whose `.gitmodules` name
+  equals, contains or lies inside another submodule's module folder. A clone whose submodules' git directories can't
+  be moved into its `.git/modules`, or whose git directory lands under another name than its own (two `.gitmodules`
+  sections for one path), is refused as a whole (`the clone failed: …`). runs/2's `clone.nested` and the
+  `its own submodules are not cloned` note now name only the submodules with such a submodule left out.
+- **A submodule's clone holds its gitlink's commit and nothing else of your module folder**, at every depth. It was
+  a clone of the module folder: your other branches there came along as `refs/remotes/origin/*`, with their tags
+  and objects, so a run could read a branch you never pushed. It is now a fresh repository, in the module folder's object format (SHA-1 or
+  SHA-256), that fetches the gitlink's commit alone (no ref, no tag), checked out on a detached `HEAD`; its `origin` is the `.gitmodules` URL
+  without credentials, and a submodule with no URL there has none (it was your module folder's path). A known
+  limit: a blobless submodule (`--filter=blob:none`) can't give its commit alone, so it is left out (no check/1
+  line), where 0.15.0 cloned it.
+- **A commit a run makes in a shallow repository (the top one or a submodule) is a staging failure, said**, where it
+  was left out silently: git rejects it ("shallow roots are not allowed to be updated") and still exits 0, so the
+  run looked as if it had made no commit there (a shallow top repository's clone is shallow too, the same way). The
+  ref is now checked after each staging fetch, at every level; the commit stays in the clone, the run stays in
+  review with `fetch failed: …`, and a gate's run then writes no check/1 line. Any
+  staging failure now refuses the line (`write failed`: `the run's staging failed (…), so what it left is not
+  known`), a failed host look too; before, one with the top's `HEAD` staged still got a line. A shallow submodule itself is
+  cloned shallow, with its shallow roots, so git can read it.
+- **A SHA-256 repository's run stages its commits.** Each staging repository (bubblewrap, Seatbelt, the container
+  backend and msb) was made SHA-1, so every SHA-256 run's staging failed, the top's included. It now takes the
+  object format of the repository it stages from.
+
 ## v0.15.0 - 2026-12-24
 
 ### Added

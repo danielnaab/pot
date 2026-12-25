@@ -390,8 +390,13 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
 - **The base** is `--from REF`, default `HEAD`, resolved in your repository: `pot (dispatch): --from X: not a commit
   in DIR` otherwise. The clone's branch is the base's branch (`--from main`, `--from origin/x` gives `x`, `HEAD` on a
   branch gives that branch); a tag, a commit or a detached `HEAD` gives a branch `pot-<id>`. The clone keeps only
-  that branch (its other local branches are deleted after the checkout), and each submodule's clone only its gitlink,
-  on a detached `HEAD`, so only the refs a run moves come back.
+  that branch (its other local branches are deleted after the checkout), and each submodule's clone only its gitlink's
+  commit, on a detached `HEAD`: since 0.15.1 a fresh repository, in your module folder's object format (SHA-1 or SHA-256), that fetches that one commit from it,
+  with no ref, no tag and no other branch's objects (before, a clone of the module folder whose `origin/*` branches
+  and their objects came along). A shallow module folder (`--depth`) gives a shallow clone, with its shallow roots. A
+  submodule whose commit can't be fetched alone is left out, as if never initialised (its folder empty, nothing of
+  its module folder in the clone, no check/1 line): one whose module folder lacks the gitlink's commit, and, a known
+  limit, a blobless one (`--filter=blob:none`), which lacks older commits' blobs. So only the refs a run moves come back.
 - **What the clone carries:** your `user.name` and `user.email`, the origin URL without what can carry a credential
   (in a URL with a scheme, its user and password, everything from the first `?` (the query) and from the first `#`
   (the fragment) are dropped: `https://user:token@host/x.git?X-Amz-Signature=…` becomes `https://host/x.git`; an ssh
@@ -402,11 +407,19 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   clone run the repository's [hook commands](#hook-commands), as siblings, as in place. The host's git runs every command
   in a clone with no global or system config and hooks disabled, so no hook or filter of the clone's runs on the
   host, and filters such as git-lfs's never run: LFS files stay pointer files.
-- **Submodules:** the first level of submodules is cloned, from your repository's module folders, at their gitlinks;
-  deeper submodules are not. For each submodule that has its own, `pot runs ID`, `pot review ID` and the run's
-  `explain.txt` have a note: `note       nix/agent-tools/.scions/notebook-kit: its own submodules are not cloned`. The submodules folder stays read-only, as in place, so a run commits in a submodule only
+- **Submodules:** the submodules your repository's main git dir has initialised are cloned, from its module folders, at
+  their gitlinks, and theirs in turn at any depth (since 0.15.1; the first level only before), each nested one from its
+  parent's module folder (`.git/modules/a/modules/b`) by the same rules: its gitlink's commit alone, on a detached `HEAD`, its
+  URLs without credentials, no hooks. A submodule never initialised there (or only in a linked worktree), or one whose
+  gitlink commit its module folder lacks, is left out. So is one whose `.gitmodules` name equals, contains or lies
+  inside another submodule's module folder (crafted content: git never makes one): two never share a git directory,
+  and of two such the first cloned, by path, is kept. For each submodule with a submodule of its own left out, `pot runs
+  ID`, `pot review ID` and the run's `explain.txt` have a note: `note       nix/agent-tools/.scions/notebook-kit: its
+  own submodules are not cloned`. The submodules folder stays read-only, as in place, so a run commits in a submodule only
   through its git directory. Those commits come back too, into that submodule's `refs/remotes/pot-<id>/*`, and a commit
-  on a submodule's detached `HEAD` as `pot-<id>/detached`.
+  on a submodule's detached `HEAD` as `pot-<id>/detached`. `--fetch` finds each submodule's repository in your
+  module folders by what the clone recorded (its folder below `.git/modules`), so a nested one's commits come back
+  even when its parent's folder is gone from your working tree.
 - **Uncommitted changes stay behind.** The clone starts at a commit. With a dirty tree, pot says so before the
   startup line: `pot (dispatch): the clone starts at main (716424f); your 1 uncommitted change stays here, outside
   it` (`N uncommitted changes stay`). The startup line names the base:
@@ -421,7 +434,10 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   clones this repository only` (exit 1). A `--repo` that is or holds a root gets the root refusal first:
   `pot (dispatch): --repo ~/.workstation is the root ~/.workstation: a run never writes a root (…)`; with `--access
   read`, the later-release refusal. Outside a repository: `pot (dispatch): DIR is not inside a git repository:
-  a dispatch clones one`. A failed clone: `pot (dispatch): the clone failed: git clone failed: …`.
+  a dispatch clones one`. A failed clone: `pot (dispatch): the clone failed: git clone failed: …`. Since 0.15.1 also
+  `…: the clone failed: git submodule absorbgitdirs failed: …` when its submodules' git directories could not be moved
+  into its `.git/modules`, and `…: the clone failed: a submodule's git directory is not where its name puts it: PATH
+  (two .gitmodules sections for one path?)` when one landed under another name than the one pot stages it by.
 - **`--detach`** does what can fail in front of you first: composition, the grant check (the prompt at a terminal,
   else 125), the clone, the backend's preparation. Then a background pot runs the command, with its output in the
   run's `output.log`. The foreground prints the run's id alone on stdout, so `id=$(pot dispatch --detach …)` works,
@@ -432,7 +448,10 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   fsck, into host-owned staging repositories in the run's folder. It lists the clone's refs, then fetches each
   branch alone, so one bad object does not hide the good branches. A ref that fails is an ATTENTION item quoting
   git's first `error:` line (else its first line), such as `fetch failed: refs/heads/bad: error: bogus commit object
-  b40ae24…`, a submodule's prefixed with its path, or `fetch failed: listing its refs: …`; git's output goes to stderr
+  b40ae24…`, a submodule's prefixed with its path, or `fetch failed: listing its refs: …`. Since 0.15.1 a ref git rejects while exiting 0 is
+  a failure too, quoting git's `fatal:` line, else its `warning: rejected` line: a commit the run made in a shallow repository, the top one or a submodule (`sub HEAD:
+  warning: rejected refs/pot/head because shallow roots are not allowed to be updated`) is not staged, and stays in
+  the clone; git's output goes to stderr
   as `pot: staging top: error: …`, one line per line. Such a run stays in `review`, and `keepDays` and `maxSize`
   never remove it. If the host's look itself fails, the run is recorded the same way, with `fetch failed: the
   host's look failed (TYPE: MESSAGE)`, and its exit line says `pot: run ID · fetch failed: …: pot review ID`: the
@@ -503,16 +522,20 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
     write `status` only once they ran bwrap, sandbox-exec or the container engine), the container engine's own
     failure (its exit 125), or the command could not be run (126, 127). A failure inside the sandbox or the engine's own run, before the command's exec, is the command's
     `fail`;
-  - `submodules missing`: a submodule with no checkout in the clone (one never initialised in the repository's main
-    git dir, including one initialised only in a linked worktree, or a nested one). pot's clone does not yet check out
-    nested submodules, so a repository with nested submodules gets no check/1 line;
+  - `submodules missing`: a submodule with no checkout in the clone, at any depth (one never initialised in the
+    repository's main git dir, including one initialised only in a linked worktree, or one whose gitlink commit its
+    module folder lacks). Before 0.15.1 the clone checked out the first level only, so a repository with nested
+    submodules got no check/1 line;
   - `head unknown`: the backend cannot report the clone's `HEAD`. msb's bundle leaves `HEAD` out when the base
     holds it, so under msb pot writes no line at all;
   - `head moved`: the staged `refs/pot/head` is not the base (bubblewrap, Seatbelt and the container stage `HEAD`
     always: none is an unborn `HEAD`, moved too);
   - `write failed`: the note could not be written. It also says why on stderr, `pot: run 1ac1: no check/1 note:
     WHY`: git's first error line (such as a held `refs/notes/facts/check-1.lock`), `refs/notes/facts/check-1 kept
-    moving: 10 attempts lost to other writers`, `the run's staging failed, so the HEAD it left is not known`, or `its
+    moving: 10 attempts lost to other writers`, `the run's staging failed, so the HEAD it left is not known`, `the run's staging failed (FETCH_FAILED),
+    so what it left is not known` (since 0.15.1, for any staging failure: a ref, a submodule's commit git refused,
+    such as one in a shallow submodule, or the host's look itself; before, a failure with `HEAD` staged still got a
+    line), or `its
     after event is pending (pot runs RID completes it)`. A signing key that waits for a passphrase gets no stdin:
     git's call ends after 120 seconds, and the write failed.
 
@@ -2127,7 +2150,7 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
   `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files: `N uncommitted (they stay in the clone)`, or
 for an msb run `(discarded with the VM)`), for a `pot host` run `commits    N on HEAD
   · M fetched · pot runs ID --json` (and `note       fetched commits not told apart (no reflog for REF)`), a `note`
-  row for each submodule whose own submodules were not cloned, `attention`, and `next` (for review,
+  row for each submodule with a submodule of its own that was not cloned, `attention`, and `next` (for review,
   `pot review ID · pot review ID --fetch`, or after a failed staging with nothing staged `pot review ID · pot review ID --discard (the staging fetch failed: nothing to fetch)`; for stopped, the fix):
 
   ```
@@ -2289,8 +2312,8 @@ The notes:
   unverified and its grant does not apply` ([What pot checks at start](#what-pot-checks-at-start));
 - each accepted [edge move](#edge-moves): `edge move to pot main@0123456789ab, signed by agent@host (potting-shed)`
   (release moves are in `pot explain` alone);
-- in clone mode, each submodule with submodules of its own: `nix/agent-tools/.scions/notebook-kit: its own submodules
-  are not cloned`;
+- in clone mode, each submodule with a submodule of its own that was not cloned (not initialised in your repository,
+  or at a commit its module folder lacks; see [dispatch](#dispatch)): `nix/agent-tools/.scions/notebook-kit: its own submodules are not cloned`;
 - a run that would get the resource scope where user systemd is missing: `no resource limits (no user systemd: pot
   doctor)`. Over the clones' size cap, a line of its own names the oldest runs in review ([dispatch](#dispatch)).
 

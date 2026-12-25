@@ -1248,6 +1248,27 @@ def host_git_z(cfg, gitdir, *args):
                     "--git-dir", gitdir] + list(args), env=env).stdout
 
 
+def object_format(cfg, gitdir, alternates):
+    """A staging repository's object format: the source's (its objects folder ALTERNATES's repository), else the clone
+    git directory GITDIR's; sha1 or sha256, from the config file (extensions.objectFormat), sha1 when it names none."""
+    base = os.path.dirname(alternates) if alternates else gitdir
+    if not base:
+        return "sha1"
+    r = subprocess.run([cfg["git"], "config", "--file", os.path.join(base, "config"), "extensions.objectFormat"],
+                       capture_output=True, text=True, cwd="/", env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+    return "sha256" if r.stdout.strip().lower() == "sha256" else "sha1"
+
+
+def quoted_line(lines, marks):
+    """The line of git's output a staging failure quotes: the first starting with the first of MARKS any line starts
+    with, else the first line, else None."""
+    for m in marks:
+        hit = next((l for l in lines if l.startswith(m)), None)
+        if hit is not None:
+            return hit
+    return lines[0] if lines else None
+
+
 def stage(cfg, rundir, clone, gitdir, name, alternates):
     """Fetch refs/heads/* of one git directory of the clone into <run dir>/staging/<name>.git (host-owned,
     bare), through the sandboxed upload-pack, with fsck. NAME is `top` or a scion's key (pins.scion_key). Returns the
@@ -1255,7 +1276,8 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     P.mark_staging(rundir)      # before any staging repository is made or reused
     sd = os.path.join(rundir, "staging", f"{name}.git")
     if not os.path.isdir(sd):
-        subprocess.run([cfg["git"], "init", "-q", "--bare", sd], capture_output=True,
+        subprocess.run([cfg["git"], "init", "-q", "--bare", f"--object-format={object_format(cfg, gitdir, alternates)}", sd],
+                       capture_output=True,
                        env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         if alternates and os.path.isdir(alternates):
             with open(os.path.join(sd, "objects", "info", "alternates"), "w") as f:
@@ -1266,11 +1288,11 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     url = "file://" + gitdir
     upq = f"--upload-pack={shlex.quote(up)}"     # git runs it through a shell (R9)
 
-    def failed(what, r):
+    def failed(what, r, marks=("error:",)):
         lines = [l for l in (r.stderr if r else "").strip().splitlines() if l.strip()] if r else []
         for l in lines[-6:]:     # F8: one line per line, never \x0a
             print(visible(f"pot: staging {P.scion_path(name) or name}: {l}"), file=sys.stderr)
-        first = next((l for l in lines if l.startswith("error:")), lines[0] if lines else None)   # git's own error (F8)
+        first = quoted_line(lines, marks)       # git's own error (F8)
         FETCH_FAILED.append((f"{P.scion_path(name)} " if P.scion_path(name) is not None else "") + what + ": "
                             + (visible(first)[:200] if first else ("timed out" if r is None else f"git exit {r.returncode}")))
 
@@ -1282,11 +1304,12 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     if ls.returncode != 0:
         failed("listing its refs", ls)
         return None
-    refs = []
+    refs, sha_of = [], {}
     for l in git_lines(ls.stdout):
         sha, _, ref = l.partition("\t")
         if ref == "HEAD" or ref.startswith("refs/heads/"):
             refs.append(ref)
+            sha_of[ref] = sha
     # F3/R2: branch by branch, so one bad object does not hide the good branches
     good = 0
     for ref in refs:
@@ -1298,6 +1321,13 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
             continue
         if r.returncode != 0:
             failed(ref, r)
+            continue
+        # git exits 0 when it rejects a ref (from a shallow clone: "shallow roots are not allowed to be updated"):
+        # a ref is staged only when it holds the commit the clone listed, else it is a failure, said
+        dest = "refs/pot/head" if ref == "HEAD" else ref
+        if host_git(cfg, sd, "rev-parse", "--verify", "--quiet", dest).stdout.strip() != sha_of[ref]:
+            failed(ref, r, marks=("fatal:", "warning: rejected")) if r.stderr.strip() else FETCH_FAILED.append(
+                (f"{P.scion_path(name)} " if P.scion_path(name) is not None else "") + f"{ref}: not staged")
             continue
         good += 1
     return sd if good else None

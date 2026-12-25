@@ -146,7 +146,8 @@ def staging_repo(cfg, rundir, name, alternates):
     P.mark_staging(rundir)      # before any staging repository is made or reused
     sd = os.path.join(rundir, "staging", f"{name}.git")
     if not os.path.isdir(sd):
-        run_bounded([cfg["git"], "init", "-q", "--bare", sd], BUDGET["deadline"],
+        run_bounded([cfg["git"], "init", "-q", "--bare", f"--object-format={B.object_format(cfg, None, alternates)}", sd],
+                    BUDGET["deadline"],
                     env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         if alternates and os.path.isdir(alternates):
             with open(os.path.join(sd, "objects", "info", "alternates"), "w") as f:

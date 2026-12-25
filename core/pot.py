@@ -3094,15 +3094,22 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
             # (a failure inside bwrap, sandbox-exec or env, before the command's exec, is still read as its exit)
             return {"no_fact": "not started"}
         if cinfo.get("missing"):
-            # a gitlink of the base's tree with no checkout in the clone (one the source never checked out, a nested one)
+            # a gitlink of the base's tree with no checkout in the clone (one the source never initialised, at any depth, or whose
+            # gitlink commit its module dir lacks)
             return {"no_fact": "submodules missing"}
+        # any staging failure (a ref, a submodule's commit git refused, the host's look itself): what the run left is
+        # not known whole, so no line
+        if ev.get("fetch_failed"):
+            err(visible(f"pot: run {rid}: no check/1 note: the run's staging failed ({ev['fetch_failed']}), so what it "
+                        "left is not known"))
+            return {"no_fact": "write failed"}
         if kind not in HEAD_STAGED:
             # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: HEAD is not known
             return {"no_fact": "head unknown"}
         base = cinfo["base"]
         sd = staging_of(rundir)
         head = run_git(host, sd, "rev-parse", "--verify", "--quiet", "refs/pot/head^{commit}").stdout.strip() if sd else ""
-        if not head and (sd is None or ev.get("fetch_failed")):
+        if not head and sd is None:
             err(f"pot: run {rid}: no check/1 note: the run's staging failed, so the HEAD it left is not known")
             return {"no_fact": "write failed"}
         # these backends stage HEAD always (none: an unborn or orphan HEAD, moved)
@@ -3124,8 +3131,7 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
 
 
 def clone_notes(report, cinfo):
-    """The startup line's clone parts: the base, and each scion whose own submodules a clone leaves out
-    (only the first level of submodules is cloned)."""
+    """The startup line's clone parts: the base."""
     if not cinfo:
         return
     report["notes"][:0] = [f"from {visible(cinfo['branch'])} ({cinfo['short']})"]
@@ -3306,7 +3312,7 @@ def run(host, root, context, flags, cmd):
             json.dump(launch, f)
         with open(os.path.join(rundir, "explain.txt"), "w") as f:
             f.write(C.explain_text(policy, report, root))
-            # X7: a clone leaves each scion's own submodules out (only the first level is cloned)
+            # X7: each scion with a submodule of its own the clone left out (clones.clone_submodules)
             for p_ in (cinfo or {}).get("nested") or []:
                 f.write(f"note       {p_}: its own submodules are not cloned\n")
         with open(os.path.join(rundir, "why.json"), "w") as f:
@@ -6006,6 +6012,14 @@ def review_cmd(host, root, flags, args):
     return 0
 
 
+def recorded_scions(recorded):
+    """launch.json's clone.scions that --fetch may fetch into: a name that stays below .git/modules (R9, G4), a path,
+    and a full commit id, sha1 (40 hex) or sha256 (64)."""
+    return [m for m in recorded if isinstance(m, dict) and isinstance(m.get("name"), str) and CL.safe_rel(m["name"])
+            and isinstance(m.get("path"), str) and isinstance(m.get("commit"), str)
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", m["commit"])]
+
+
 def fetch_back(host, rec, ev, rd):
     rid = rec["id"]
     c = rec.get("clone")
@@ -6047,13 +6061,21 @@ def fetch_back(host, rec, ev, rd):
                 refs += sorted(sp.split(":", 1)[1] for sp in specs)
     # the scions' commits, into each scion's own repository
     common = run_git(host, src, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
-    mods = CL.submodules_at(host.git, src, c["base"]) if scions else []
-    paths = set(scions) | {m["path"] for m in mods}
+    # each scion's repository as the clone recorded it (launch.json clone.scions: its name below .git/modules, nested
+    # ones too since 0.15.1), never derived again with git in the module dirs, which need the parents' worktrees; a
+    # name that would leave the module dirs (R9, G4) names none. A run with no record: the first level at the base
+    recorded = None
     try:
         with open(os.path.join(rd, "launch.json")) as f:
-            paths |= {s_["path"] for s_ in ((json.load(f).get("clone") or {}).get("scions") or []) if s_.get("path")}
+            recorded = (json.load(f).get("clone") or {}).get("scions")
     except (OSError, ValueError, AttributeError, TypeError):
         pass
+    if isinstance(recorded, list):
+        mods = recorded_scions(recorded)
+    else:
+        mods = CL.submodules_at(host.git, src, c["base"]) if scions else []
+    paths = set(scions) | {m["path"] for m in mods}
+    paths |= {m["path"] for m in recorded or [] if isinstance(m, dict) and isinstance(m.get("path"), str)}
     for path in scions:
         ssd, why = scion_staging(rd, path, paths)
         m = next((m for m in mods if m["path"] == path), None)
@@ -6073,14 +6095,17 @@ def fetch_back(host, rec, ev, rd):
         if not specs:
             failed.append(f"{path}: its staging holds no refs")
             continue
-        r = run_git(host, gd, "-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "fetch", "-q",
-                    "--no-tags", "--no-recurse-submodules", ssd, *specs)
+        # the git dir as its own work tree: a module dir's core.worktree names the submodule's folder, which may be gone
+        # (a parent's worktree removed); a fetch never writes a work tree
+        r = run_git(host, gd, "--git-dir", gd, "--work-tree", gd, "-c", "transfer.fsckObjects=true", "-c",
+                    "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-recurse-submodules", ssd, *specs)
         if r.returncode != 0:
             failed.append(f"{path}: {r.stderr.strip()}")
             continue
         if tips is None:
             # an after event from before tips were recorded: the fetched refs must hold every commit it recorded
-            got = run_git(host, gd, "rev-list", *[sp.split(":", 1)[1] for sp in specs], "--not", m["commit"]).stdout.split()
+            got = run_git(host, gd, "--git-dir", gd, "--work-tree", gd, "rev-list", *[sp.split(":", 1)[1] for sp in specs],
+                          "--not", m["commit"]).stdout.split()
             lost = [x for x in rec_.get("commits") or [] if not any(g.startswith(str(x)) for g in got)]
             if lost:
                 failed.append(f"{path}: {len(lost)} of its commits are not in the run's staging ({', '.join(map(str, lost[:3]))})")

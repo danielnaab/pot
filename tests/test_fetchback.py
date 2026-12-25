@@ -128,6 +128,56 @@ class FetchBack(Base):
         self.assertEqual(self.remote("sub", "detached"), c["refs/heads/detached"])
         self.assertEqual(self.remote("sub", "side"), c["refs/heads/side"])
 
+    def nested_gone(self):
+        """0.15.1: a nested scion's repository is the one the clone recorded (launch.json clone.scions, its name below
+        .git/modules), not one git derives from the source's module dirs: those need the parent's worktree."""
+        self.mark()
+        leaf = os.path.join(self.d, "leaf")
+        git(self.d, "init", "-q", "-b", "main", leaf)
+        git(leaf, "commit", "-q", "--allow-empty", "-m", "leaf")
+        git(os.path.join(self.src, "sub"), "submodule", "add", "-q", leaf, "inner")
+        gd = os.path.join(self.src, ".git", "modules", "sub", "modules", "inner")
+        seed = git(gd, "rev-parse", "HEAD")
+        shutil.rmtree(os.path.join(self.src, "sub"))       # the parent's worktree is gone; its module dirs stay
+        sd = self.staging(P.scion_key("sub/inner"), os.path.join(gd, "objects"))
+        tree = git(self.d, "--git-dir", sd, "rev-parse", f"{seed}^{{tree}}")
+        c = git(self.d, "--git-dir", sd, "commit-tree", tree, "-p", seed, "-m", "nested")
+        git(self.d, "--git-dir", sd, "update-ref", "refs/pot/head", c)
+        with open(os.path.join(self.rd, "launch.json"), "w") as f:
+            json.dump({"clone": {"base": self.base, "scions": [
+                {"name": "sub", "path": "sub", "commit": self.seed, "objects": "/x"},
+                {"name": "sub/modules/inner", "path": "sub/inner", "commit": seed, "objects": os.path.join(gd, "objects")}]}}, f)
+        return gd, c
+
+    def test_a_nested_scion_by_the_clones_record_with_its_parents_worktree_gone(self):
+        gd, c = self.nested_gone()
+        refused, errs, fetched = self.fetch({"refs": {}, "scions": {"sub/inner": {"commits": [c[:12]], "tips": {"refs/pot/head": c}}}})
+        self.assertIsNone(refused, errs)
+        self.assertTrue(fetched, errs)
+        self.assertEqual(git(gd, "--git-dir", gd, "--work-tree", gd, "rev-parse", "refs/remotes/pot-abcd/detached"), c)
+
+    def test_an_older_record_of_a_nested_scion_with_its_parents_worktree_gone(self):
+        # no tips: --fetch checks with rev-list in the module dir that every recorded commit came, as it fetched
+        gd, c = self.nested_gone()
+        refused, errs, fetched = self.fetch({"refs": {}, "scions": {"sub/inner": {"commits": [c[:12]]}}})
+        self.assertIsNone(refused, errs)
+        self.assertTrue(fetched, errs)
+
+    def test_recorded_scions_take_sha1_and_sha256_ids(self):
+        ok = [{"name": "a", "path": "a", "commit": "1" * 40}, {"name": "a/modules/b", "path": "a/b", "commit": "2" * 64}]
+        bad = [{"name": "c", "path": "c", "commit": "3" * 50}, {"name": "d", "path": "d", "commit": "D" * 40}]
+        self.assertEqual(pot.recorded_scions(ok + bad), ok)
+
+    def test_a_recorded_scion_name_that_leaves_the_module_dirs_is_refused(self):
+        self.mark()
+        c = self.scion(P.scion_key("sub"), "sub", {"refs/pot/head": "x"})
+        with open(os.path.join(self.rd, "launch.json"), "w") as f:
+            json.dump({"clone": {"base": self.base, "scions": [
+                {"name": "../../elsewhere", "path": "sub", "commit": self.seed, "objects": "/x"}]}}, f)
+        refused, errs, fetched = self.fetch({"refs": {}, "scions": {"sub": self.rec(c)}})
+        self.assertIn("sub: no submodule repository", errs)
+        self.assertFalse(fetched)
+
     def test_a_scion_head_at_the_seed_is_not_fetched(self):
         self.mark()
         c = self.scion(P.scion_key("sub"), "sub", {"refs/heads/side": "s", "refs/pot/head": None})
