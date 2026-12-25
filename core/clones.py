@@ -197,6 +197,20 @@ def strip_submodule_urls(gitbin, repo):
             git(gitbin, repo, "config", "--local", "--replace-all", k, without_credentials(v), check=True)
 
 
+def clone_whole(gitbin, repo, wt, src, s):
+    """A submodule's clone the single-commit fetch could not make: the module dir SRC cloned to WT (no hard links, no
+    checkout), its origin and every ref deleted (refs/remotes, tags, branches), then origin the .gitmodules URL
+    without credentials. Its objects stay: other branches' commits may be readable by id. False when git can't."""
+    if git(gitbin, repo, "clone", "-q", "--no-hardlinks", "--no-checkout", src, wt).returncode != 0:
+        return False
+    git(gitbin, wt, "remote", "remove", "origin")
+    for ref in git_lines(git(gitbin, wt, "for-each-ref", "--format=%(refname)").stdout):
+        git(gitbin, wt, "update-ref", "--no-deref", "-d", ref)
+    if s.get("url"):
+        git(gitbin, wt, "remote", "add", "origin", without_credentials(s["url"]))
+    return True
+
+
 def clone_submodules(gitbin, repo, commit, gitdir, path, name, chain, links, scions, nested, missing):
     """REPO's submodules at COMMIT, each cloned from GITDIR/modules/NAME (the source's module directory: the common
     git dir's for the first level, its parent's for a nested one) and checked out at its gitlink, then their own, at
@@ -233,9 +247,15 @@ def clone_submodules(gitbin, repo, commit, gitdir, path, name, chain, links, sci
         if s.get("url"):
             git(gitbin, wt, "remote", "add", "origin", without_credentials(s["url"]))
         # --update-shallow: from a shallow module dir the commit comes with its shallow roots, so git can read it
-        ok = (git(gitbin, wt, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                  "--update-shallow", src, s["commit"]).returncode == 0
-              and git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0)
+        fetched = git(gitbin, wt, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                      "--update-shallow", src, s["commit"]).returncode == 0
+        if not fetched:
+            # a module dir upload-pack can't send the commit from alone (a blobless one, --filter=blob:none, lacks older
+            # commits' blobs): a clone of it, as v0.15.0 made, its refs and tags then deleted (its objects may stay)
+            shutil.rmtree(wt)
+            if not clone_whole(gitbin, repo, wt, src, s):
+                continue
+        ok = git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0
         full = path + s["path"]
         scions.append({"name": own, "path": full, "commit": s["commit"], "objects": os.path.join(src, "objects")})
         if not ok:
