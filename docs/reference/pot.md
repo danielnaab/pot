@@ -406,7 +406,8 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   their gitlinks, and theirs in turn at any depth (since 0.15.1; the first level only before), each nested one from its
   parent's module folder (`.git/modules/a/modules/b`) by the same rules: its gitlink only, on a detached `HEAD`, its
   URLs without credentials, no hooks. A submodule never initialised there (or only in a linked worktree), or one whose
-  gitlink commit its module folder lacks, is left out. For each submodule with such a submodule of its own, `pot runs
+  gitlink commit its module folder lacks, is left out, and so is one whose `.gitmodules` name is another submodule's
+  module folder, or one above or below it (`a/modules/b` beside `a`'s own `b`): two never share a git directory. For each submodule with such a submodule of its own, `pot runs
   ID`, `pot review ID` and the run's `explain.txt` have a note: `note       nix/agent-tools/.scions/notebook-kit: its
   own submodules are not cloned`. The submodules folder stays read-only, as in place, so a run commits in a submodule only
   through its git directory. Those commits come back too, into that submodule's `refs/remotes/pot-<id>/*`, and a commit
@@ -425,7 +426,8 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   clones this repository only` (exit 1). A `--repo` that is or holds a root gets the root refusal first:
   `pot (dispatch): --repo ~/.workstation is the root ~/.workstation: a run never writes a root (…)`; with `--access
   read`, the later-release refusal. Outside a repository: `pot (dispatch): DIR is not inside a git repository:
-  a dispatch clones one`. A failed clone: `pot (dispatch): the clone failed: git clone failed: …`.
+  a dispatch clones one`. A failed clone: `pot (dispatch): the clone failed: git clone failed: …`, or (since 0.15.1) `…: the clone failed:
+  git submodule absorbgitdirs failed: …` when its submodules' git directories could not be moved into its `.git/modules`.
 - **`--detach`** does what can fail in front of you first: composition, the grant check (the prompt at a terminal,
   else 125), the clone, the backend's preparation. Then a background pot runs the command, with its output in the
   run's `output.log`. The foreground prints the run's id alone on stdout, so `id=$(pot dispatch --detach …)` works,

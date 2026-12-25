@@ -3094,7 +3094,8 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
             # (a failure inside bwrap, sandbox-exec or env, before the command's exec, is still read as its exit)
             return {"no_fact": "not started"}
         if cinfo.get("missing"):
-            # a gitlink of the base's tree with no checkout in the clone (one the source never checked out, a nested one)
+            # a gitlink of the base's tree with no checkout in the clone (one the source never initialised, at any depth, or whose
+            # gitlink commit its module dir lacks)
             return {"no_fact": "submodules missing"}
         if kind not in HEAD_STAGED:
             # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: HEAD is not known
