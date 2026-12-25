@@ -39,6 +39,7 @@ POT_TEST_MSB=$(nix build --print-out-paths .#msb)/bin/msb cargo test -p pot-msb 
 tests/run.sh kits pot            # some sections only
 tests/run.sh rollback            # graft v2.21.0's pot on this pot's state (a release check; fetches graft)
 KEEP=1 tests/run.sh              # the same, and keep the work directory to debug a failure
+tests/consumer-eval.sh           # a consumer (tests/consumer) evaluated read-only, as tuteur ci check does on a fresh runner
 ```
 
 `tests/run.sh` takes minutes; do not run two at once. Runs need unprivileged user namespaces; without them, the
