@@ -449,7 +449,7 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   branch alone, so one bad object does not hide the good branches. A ref that fails is an ATTENTION item quoting
   git's first `error:` line (else its first line), such as `fetch failed: refs/heads/bad: error: bogus commit object
   b40ae24…`, a submodule's prefixed with its path, or `fetch failed: listing its refs: …`. Since 0.15.1 a ref git rejects while exiting 0 is
-  a failure too, quoting git's `warning: rejected` line: a commit the run made in a shallow submodule (`sub HEAD:
+  a failure too, quoting git's `fatal:` line, else its `warning: rejected` line: a commit the run made in a shallow submodule (`sub HEAD:
   warning: rejected refs/pot/head because shallow roots are not allowed to be updated`) is not staged, and stays in
   the clone; git's output goes to stderr
   as `pot: staging top: error: …`, one line per line. Such a run stays in `review`, and `keepDays` and `maxSize`

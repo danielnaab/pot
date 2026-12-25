@@ -1259,6 +1259,16 @@ def object_format(cfg, gitdir, alternates):
     return "sha256" if r.stdout.strip().lower() == "sha256" else "sha1"
 
 
+def quoted_line(lines, marks):
+    """The line of git's output a staging failure quotes: the first starting with the first of MARKS any line starts
+    with, else the first line, else None."""
+    for m in marks:
+        hit = next((l for l in lines if l.startswith(m)), None)
+        if hit is not None:
+            return hit
+    return lines[0] if lines else None
+
+
 def stage(cfg, rundir, clone, gitdir, name, alternates):
     """Fetch refs/heads/* of one git directory of the clone into <run dir>/staging/<name>.git (host-owned,
     bare), through the sandboxed upload-pack, with fsck. NAME is `top` or a scion's key (pins.scion_key). Returns the
@@ -1278,11 +1288,11 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     url = "file://" + gitdir
     upq = f"--upload-pack={shlex.quote(up)}"     # git runs it through a shell (R9)
 
-    def failed(what, r, mark="error:"):
+    def failed(what, r, marks=("error:",)):
         lines = [l for l in (r.stderr if r else "").strip().splitlines() if l.strip()] if r else []
         for l in lines[-6:]:     # F8: one line per line, never \x0a
             print(visible(f"pot: staging {P.scion_path(name) or name}: {l}"), file=sys.stderr)
-        first = next((l for l in lines if l.startswith(mark)), lines[0] if lines else None)   # git's own error (F8)
+        first = quoted_line(lines, marks)       # git's own error (F8)
         FETCH_FAILED.append((f"{P.scion_path(name)} " if P.scion_path(name) is not None else "") + what + ": "
                             + (visible(first)[:200] if first else ("timed out" if r is None else f"git exit {r.returncode}")))
 
@@ -1316,7 +1326,7 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
         # a ref is staged only when it holds the commit the clone listed, else it is a failure, said
         dest = "refs/pot/head" if ref == "HEAD" else ref
         if host_git(cfg, sd, "rev-parse", "--verify", "--quiet", dest).stdout.strip() != sha_of[ref]:
-            failed(ref, r, mark="warning: rejected") if r.stderr.strip() else FETCH_FAILED.append(
+            failed(ref, r, marks=("fatal:", "warning: rejected")) if r.stderr.strip() else FETCH_FAILED.append(
                 (f"{P.scion_path(name)} " if P.scion_path(name) is not None else "") + f"{ref}: not staged")
             continue
         good += 1

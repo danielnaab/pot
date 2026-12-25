@@ -78,6 +78,17 @@ class ShallowStaging(unittest.TestCase):
         self.assertIn("shallow", B.FETCH_FAILED[0])
 
 
+class QuotedLine(unittest.TestCase):
+    def test_a_rejected_ref_quotes_gits_fatal_line_before_its_warning(self):
+        lines = ["error: Could not read x", "warning: rejected refs/pot/head because shallow roots are not allowed",
+                 "fatal: the remote end hung up"]
+        self.assertEqual(B.quoted_line(lines, ("fatal:", "warning: rejected")), "fatal: the remote end hung up")
+        self.assertEqual(B.quoted_line(lines[:2], ("fatal:", "warning: rejected")), lines[1])
+        self.assertEqual(B.quoted_line(lines, ("error:",)), lines[0])
+        self.assertEqual(B.quoted_line(["plain"], ("error:",)), "plain")
+        self.assertIsNone(B.quoted_line([], ("error:",)))
+
+
 @unittest.skipUnless(GIT, "no git")
 class Sha256Staging(ShallowStaging):
     """a sha256 repository's staging is a sha256 repository too (bwrap's stage, msblook's staging_repo): one of the
