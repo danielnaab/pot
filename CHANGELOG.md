@@ -15,9 +15,9 @@ v2.14.0's `sandbox` on).
   your repository (`.git/modules/a/modules/b`) by the first level's rules: its gitlink only, on a detached `HEAD`, its
   URLs without credentials, no hooks; its commits come back with `pot review ID --fetch`, into its own
   `refs/remotes/pot-<id>/*`. One your repository never initialised (or only in a linked worktree), or whose gitlink
-  commit its module folder lacks, is still left out, and still refuses the line; so is one whose `.gitmodules` name
-  is another submodule's module folder (or one above or below it), and a clone whose submodules' git directories
-  can't be absorbed is refused (`git submodule absorbgitdirs failed: …`). runs/2's `clone.nested` and the
+  commit its module folder lacks, is still left out and still refuses the line, as is one whose `.gitmodules` name
+  equals, contains or lies inside another submodule's module folder. A clone whose submodules' git directories can't
+  be moved into its `.git/modules` is refused as a whole (`the clone failed: git submodule absorbgitdirs failed: …`). runs/2's `clone.nested` and the
   `its own submodules are not cloned` note now name only the submodules with such a submodule left out.
 
 ## v0.15.0 - 2026-12-24

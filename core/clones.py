@@ -212,7 +212,8 @@ def clone_submodules(gitbin, repo, commit, gitdir, path, name, chain, links, sci
     MISSING, and REPO's path to NESTED when it is a scion with one (runs/2: its own submodules were not cloned).
     CHAIN is REPO's own module directory and its parents'. A name is the run's content: one that is another scion's
     module directory, or one under or above it, other than its own parents', is left out (two scions never share a
-    git directory, and absorbgitdirs never meets a full one)."""
+    git directory, and absorbgitdirs never meets a full one); of two such, the first cloned (by path, depth first)
+    is kept and the other is missing."""
     subs = submodules_at(gitbin, repo, commit)
     if subs:
         git(gitbin, repo, "submodule", "--quiet", "init")

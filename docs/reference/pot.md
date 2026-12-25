@@ -406,8 +406,9 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   their gitlinks, and theirs in turn at any depth (since 0.15.1; the first level only before), each nested one from its
   parent's module folder (`.git/modules/a/modules/b`) by the same rules: its gitlink only, on a detached `HEAD`, its
   URLs without credentials, no hooks. A submodule never initialised there (or only in a linked worktree), or one whose
-  gitlink commit its module folder lacks, is left out, and so is one whose `.gitmodules` name is another submodule's
-  module folder, or one above or below it (`a/modules/b` beside `a`'s own `b`): two never share a git directory. For each submodule with such a submodule of its own, `pot runs
+  gitlink commit its module folder lacks, is left out. So is one whose `.gitmodules` name equals, contains or lies
+  inside another submodule's module folder (crafted content: git never makes one): two never share a git directory,
+  and of two such the first cloned, by path, is kept. For each submodule with a submodule of its own left out, `pot runs
   ID`, `pot review ID` and the run's `explain.txt` have a note: `note       nix/agent-tools/.scions/notebook-kit: its
   own submodules are not cloned`. The submodules folder stays read-only, as in place, so a run commits in a submodule only
   through its git directory. Those commits come back too, into that submodule's `refs/remotes/pot-<id>/*`, and a commit

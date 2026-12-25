@@ -3216,7 +3216,9 @@ EOF
   gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
   refuse "writes no line" quiet git_ notes --ref "$note" show "$tree"
   expect "and its after event says why" jq -se 'map(select(.ev == "after"))[0].no_fact == "submodules missing"' "$work/nstate/runs/$gid/log.jsonl"
+  # every gitlink at a commit its remote has again, for the H8 clone below (--recurse-submodules)
   git_ -C vendor/nmid/leaf fetch -q origin && git_ -C vendor/nmid/leaf checkout -q --detach FETCH_HEAD
+  git_ -C vendor/nmid push -q origin HEAD:refs/heads/main
 
   # H8: a read-only kit command runs in a root repository; a write run there is refused
   git_ clone -q --recurse-submodules "$c" "$work/nrr"
