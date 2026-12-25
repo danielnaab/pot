@@ -16,7 +16,7 @@
       # pot's programs (python, core/), alone in the store: a change elsewhere changes no root
       potSrc = builtins.path { path = ./core; name = "pot"; filter = p: _: lib.hasSuffix ".py" p; };
       # kitsFor (lib/kits-for.nix, contract pot-lib/1): a producer's kits as the bundle pot reads (pot-kits/1)
-      kitsFor = import ./lib/kits-for.nix { inherit potSrc; };
+      kitsFor = import ./lib/kits-for.nix { inherit potSrc; potVersion = version; };
       mkRoot = import ./nix/root.nix { inherit potSrc; containerFor = pkgs: (rust pkgs).package;
         msbFor = pkgs: (rust pkgs).msbPackage; };
       # pot's Rust code (grove's dev kit): the container backend, pot-container, and its checks. The source is the

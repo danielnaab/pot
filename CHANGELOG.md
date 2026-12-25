@@ -5,6 +5,16 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **`exportsFacts` evaluates read-only.** kitsFor read pot's version from `potSrc` (a store path) at evaluation, so
+  `nix flake check --no-build`, which copies nothing into the store, failed on a machine that had never built that
+  path: `path '/nix/store/…-pot' is not valid`. `tuteur ci check` runs exactly that on a fresh CI runner, for any
+  repository whose kits declare a recipe. kitsFor now takes the version flake.nix reads from `core/pot.py`
+  (pot-lib/1's arguments are unchanged).
+
 ## v0.15.1 - 2026-12-25
 
 ### Fixed
