@@ -17,7 +17,8 @@ v2.14.0's `sandbox` on).
   `refs/remotes/pot-<id>/*`. One your repository never initialised (or only in a linked worktree), or whose gitlink
   commit its module folder lacks, is still left out and still refuses the line, as is one whose `.gitmodules` name
   equals, contains or lies inside another submodule's module folder. A clone whose submodules' git directories can't
-  be moved into its `.git/modules` is refused as a whole (`the clone failed: git submodule absorbgitdirs failed: …`). runs/2's `clone.nested` and the
+  be moved into its `.git/modules`, or whose git directory lands under another name than its own (two `.gitmodules`
+  sections for one path), is refused as a whole (`the clone failed: …`). runs/2's `clone.nested` and the
   `its own submodules are not cloned` note now name only the submodules with such a submodule left out.
 
 ## v0.15.0 - 2026-12-24

@@ -170,6 +170,30 @@ class Missing(unittest.TestCase):
         self.assertEqual([s["name"] for s in info["scions"]], ["a", "a/modules/inner"])
         self.assertTrue(os.path.isfile(os.path.join(info["path"], "a", "inner", ".git")))    # absorbed, a link
 
+    def two_names(self, nested):
+        """two .gitmodules sections with one path (a and zz): absorbgitdirs moves the git directory to the name git
+        picks, which need not be the one recorded; a scion whose .git/modules/NAME is missing is never staged, so the
+        clone is refused (lead's review)."""
+        src = self.three()
+        repo = os.path.join(src, "a") if nested else src
+        path = "inner" if nested else "a"
+        git(repo, "config", "-f", ".gitmodules", "submodule.zz.path", path)
+        git(repo, "config", "-f", ".gitmodules", "submodule.zz.url", "./zz")
+        mods = os.path.join(src, ".git", "modules", "a") if nested else os.path.join(src, ".git")
+        shutil.copytree(os.path.join(mods, "modules", path), os.path.join(mods, "modules", "zz"))
+        git(repo, "add", ".gitmodules")
+        git(repo, "commit", "-qm", "two names, one path")
+        if nested:
+            git(src, "commit", "-qam", "bump a")
+        with self.assertRaises(CL.CloneError):
+            self.clone(src)
+
+    def test_two_names_for_one_path_are_a_clone_error(self):
+        self.two_names(nested=False)
+
+    def test_two_names_for_one_nested_path_are_a_clone_error(self):
+        self.two_names(nested=True)
+
     def test_a_failed_absorb_is_a_clone_error(self):
         src = self.three()
         real = CL.git

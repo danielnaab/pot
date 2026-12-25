@@ -188,6 +188,12 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
         r = git(gitbin, dest, "submodule", "--quiet", "absorbgitdirs")
         if r.returncode != 0:
             raise CloneError(f"git submodule absorbgitdirs failed: {r.stderr.strip()}")
+        # each recorded scion's git directory where the after step stages it from (.git/modules/NAME): git absorbs by
+        # the name .gitmodules gives a path, and two sections may give one path two names
+        gone = [m["path"] for m in scions if not os.path.isfile(os.path.join(dest, ".git", "modules", m["name"], "HEAD"))]
+        if gone:
+            raise CloneError(f"a submodule's git directory is not where its name puts it: {', '.join(gone)} "
+                             "(two .gitmodules sections for one path?)")
     # check/1: every gitlink of the base's tree that has no checkout here at its commit, nested ones included: a
     # gate's result is no fact about a tree it did not see whole
     return {"base": base, "branch": name, "path": dest, "scions": scions, "nested": sorted(nested),

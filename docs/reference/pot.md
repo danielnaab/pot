@@ -427,8 +427,10 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   clones this repository only` (exit 1). A `--repo` that is or holds a root gets the root refusal first:
   `pot (dispatch): --repo ~/.workstation is the root ~/.workstation: a run never writes a root (…)`; with `--access
   read`, the later-release refusal. Outside a repository: `pot (dispatch): DIR is not inside a git repository:
-  a dispatch clones one`. A failed clone: `pot (dispatch): the clone failed: git clone failed: …`, or (since 0.15.1) `…: the clone failed:
-  git submodule absorbgitdirs failed: …` when its submodules' git directories could not be moved into its `.git/modules`.
+  a dispatch clones one`. A failed clone: `pot (dispatch): the clone failed: git clone failed: …`. Since 0.15.1 also
+  `…: the clone failed: git submodule absorbgitdirs failed: …` when its submodules' git directories could not be moved
+  into its `.git/modules`, and `…: the clone failed: a submodule's git directory is not where its name puts it: PATH
+  (two .gitmodules sections for one path?)` when one landed under another name than the one pot stages it by.
 - **`--detach`** does what can fail in front of you first: composition, the grant check (the prompt at a terminal,
   else 125), the clone, the backend's preparation. Then a background pot runs the command, with its output in the
   run's `output.log`. The foreground prints the run's id alone on stdout, so `id=$(pot dispatch --detach …)` works,
