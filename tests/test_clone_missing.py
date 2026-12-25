@@ -1,6 +1,7 @@
 """check/1 (0.15.0): a clone lists every gitlink of the base's tree it has no checkout of (clones.make_clone's
-`missing`): a submodule the source never checked out, a gitlink .gitmodules does not name, and each nested one (a
-clone checks out the first level only). check_fact writes no line then (no_fact "submodules missing"). Needs git."""
+`missing`): a submodule the source never checked out, a gitlink .gitmodules does not name, and each nested one the
+source never initialised: since 0.15.1 a clone checks out nested ones, at any depth, by the top level's rules).
+check_fact writes no line then (no_fact "submodules missing"). Needs git."""
 import os
 import shutil
 import subprocess
@@ -80,15 +81,105 @@ class Missing(unittest.TestCase):
         finally:
             CL.gitlinks = real
 
-    def test_a_nested_one(self):
-        mid = self.repo("mid", sub=self.repo("leaf"))
+    def three(self, init=True):
+        """top -> a -> b (a tuteur consumer's shape: a kit that pins a kit that pins one), as git's own recursive
+        checkout leaves it, or with b never initialised in the source."""
+        leaf = self.repo("leaf")
+        mid = self.repo("mid", sub=leaf)
         src = os.path.join(self.d, "src")
         git(self.d, "init", "-q", "-b", "main", src)
-        git(src, "submodule", "add", "-q", mid, "mid")
+        git(src, "submodule", "add", "-q", mid, "a")
+        if init:
+            git(src, "submodule", "update", "-q", "--init", "--recursive")
+        git(src, "commit", "-qm", "base")
+        return src
+
+    def test_a_nested_one(self):
+        src = self.three()
+        info = self.clone(src)
+        self.assertEqual(info["missing"], [])
+        self.assertEqual(info["nested"], [])
+        dest = info["path"]
+        self.assertEqual(git(dest, "-C", "a/inner", "rev-parse", "HEAD"), git(src, "-C", "a/inner", "rev-parse", "HEAD"))
+        with open(os.path.join(dest, "a", "inner", "f.txt")) as f:
+            self.assertEqual(f.read(), "leaf\n")
+        # a scion like the first level's: its git directory absorbed under its parent's, staged and fetched by path
+        self.assertEqual([(s["name"], s["path"]) for s in info["scions"]], [("a", "a"), ("a/modules/inner", "a/inner")])
+        self.assertTrue(os.path.isfile(os.path.join(dest, ".git", "modules", "a", "modules", "inner", "HEAD")))
+        self.assertEqual(info["scions"][1]["objects"], os.path.join(src, ".git", "modules", "a", "modules", "inner", "objects"))
+
+    def test_the_sources_submodules_below_name_what_the_clone_records(self):
+        src = self.three()
+        info = self.clone(src)
+        below = CL.submodules_below(GIT, src, info["base"], os.path.join(src, ".git"))
+        self.assertEqual([(s["name"], s["path"], s["commit"]) for s in below],
+                         [(s["name"], s["path"], s["commit"]) for s in info["scions"]])
+
+    def test_three_levels(self):
+        deep = self.repo("deep")
+        leaf = self.repo("leaf", sub=deep)
+        mid = self.repo("mid", sub=leaf)
+        src = os.path.join(self.d, "src")
+        git(self.d, "init", "-q", "-b", "main", src)
+        git(src, "submodule", "add", "-q", mid, "a")
         git(src, "submodule", "update", "-q", "--init", "--recursive")
         git(src, "commit", "-qm", "base")
-        self.assertEqual(self.clone(src)["missing"], ["mid/inner"])
+        info = self.clone(src)
+        self.assertEqual(info["missing"], [])
+        self.assertEqual([s["path"] for s in info["scions"]], ["a", "a/inner", "a/inner/inner"])
+        self.assertTrue(os.path.isfile(os.path.join(info["path"], "a", "inner", "inner", "f.txt")))
 
+    def test_a_nested_one_the_source_never_initialised(self):
+        info = self.clone(self.three(init=False))
+        self.assertEqual(info["missing"], ["a/inner"])
+        self.assertEqual(info["nested"], ["a"])        # runs/2: the scions whose own submodules were not cloned
+
+    def test_a_nested_one_initialised_only_in_a_linked_worktree(self):
+        src = self.three(init=False)
+        wt = os.path.join(self.d, "wt")
+        git(src, "worktree", "add", "-q", "--detach", wt)
+        git(wt, "submodule", "update", "-q", "--init", "--recursive")
+        self.assertFalse(os.path.isdir(os.path.join(src, ".git", "modules", "a", "modules")))
+        self.assertEqual(self.clone(src)["missing"], ["a/inner"])
+
+    def test_a_nested_gitlink_the_source_module_dir_lacks(self):
+        src = self.three()
+        leaf = os.path.join(self.d, "leaf")
+        git(leaf, "commit", "-q", "--allow-empty", "-m", "newer")
+        newer = git(leaf, "rev-parse", "HEAD")
+        a = os.path.join(src, "a")
+        git(a, "update-index", "--cacheinfo", f"160000,{newer},inner")
+        git(a, "commit", "-qm", "inner at a commit the source never fetched")
+        git(src, "commit", "-qam", "bump a")
+        info = self.clone(src)
+        self.assertEqual(info["missing"], ["a/inner"])
+        self.assertEqual(info["nested"], ["a"])
+
+    def test_nested_scions_keep_the_top_levels_restrictions(self):
+        src = self.three()
+        secret = "https://user:sekrit-token@forge.example/u/leaf.git?sig=sekrit-q#sekrit-f"
+        a = os.path.join(src, "a")
+        git(a, "config", "-f", ".gitmodules", "submodule.inner.url", secret)
+        git(a, "add", ".gitmodules")
+        git(a, "commit", "-qm", "a token in a's .gitmodules")
+        git(src, "commit", "-qam", "bump a")
+        # a hook in the source's nested module dir: never copied, never run
+        hook = os.path.join(src, ".git", "modules", "a", "modules", "inner", "hooks", "post-checkout")
+        planted = os.path.join(self.d, "PLANTED")
+        with open(hook, "w") as f:
+            f.write(f"#!/bin/sh\ntouch {planted}\n")
+        os.chmod(hook, 0o755)
+        info = self.clone(src)
+        self.assertEqual(info["missing"], [])
+        self.assertFalse(os.path.exists(planted))
+        inner = os.path.join(info["path"], "a", "inner")
+        self.assertFalse(os.path.exists(os.path.join(info["path"], ".git", "modules", "a", "modules", "inner", "hooks",
+                                                     "post-checkout")))
+        self.assertEqual(git(inner, "remote", "get-url", "origin"), "https://forge.example/u/leaf.git")
+        cfg = git(os.path.join(info["path"], "a"), "config", "--local", "--list")
+        self.assertNotIn("sekrit", cfg)
+        self.assertEqual(git(inner, "for-each-ref", "--format=%(refname)", "refs/heads"), "")     # its gitlink only
+        self.assertEqual(git(inner, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD")
 
 if __name__ == "__main__":
     unittest.main()

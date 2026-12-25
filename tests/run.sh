@@ -2549,6 +2549,16 @@ EOF
   expect "into the scion's repository" test "$(git_ -C scions/sbd log -1 --format=%s "refs/remotes/pot-$sr/detached")" = scion-fix
   expect "F1: and no no-op scion branch" test -z "$(git_ -C scions/sbd for-each-ref --format='%(refname)' "refs/remotes/pot-$sr/" | grep -v '/detached$')"
   expect "G3: and no top-level pot-ID/main (the run moved no top-level ref)" test -z "$(git_ for-each-ref "refs/remotes/pot-$sr/")"
+  # 0.15.1: a nested submodule the source initialised is cloned at its gitlink, and a commit there comes back too
+  git_ submodule update -q --init --recursive -- scions/nst
+  # shellcheck disable=SC2016
+  ran "dispatch: a commit in a nested submodule" dl dispatch bash -c 'test -f scions/nst/deep/README.md && git -C scions/nst/deep commit -q --allow-empty -m deep-fix'
+  local nr && nr=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
+  expect "is review, its commit counted" test "$(rec "$nr" .state) $(rec "$nr" .clone.submoduleCommits)" = "review 1"
+  expect "X7: no note, its submodules all cloned" test "$(rec "$nr" '.clone.nested | length')" = 0
+  ran "dispatch: --fetch of a nested submodule's commit" dl review "$nr" --fetch
+  expect "names the nested submodule" holds "scions/nst/deep: its commits are in that submodule's refs/remotes/pot-$nr/*"
+  expect "into its own repository" test "$(git_ -C scions/nst/deep log -1 --format=%s "refs/remotes/pot-$nr/detached")" = deep-fix
   # R7: the exit line counts each moved ref's commits and the scions'
   # shellcheck disable=SC2016
   ran "dispatch: R7, commits on two branches and in a scion" dl dispatch bash -c 'git -C scions/sbd commit -q --allow-empty -m s7
@@ -3187,6 +3197,16 @@ EOF
   expect "writes no line" test "$(git_ notes --ref "$note" show "$tree" | wc -l)" = 2
   expect "and its after event says why" jq -se 'map(select(.ev == "after"))[0].no_fact == "write failed"' "$work/nstate/runs/$gid/log.jsonl"
   git_ config --unset gpg.format && git_ config --unset user.signingkey
+  # 0.15.1: a repository with nested submodules (top -> nmid -> nleaf, a tuteur consumer's shape) gets its line
+  prov nleaf && release nleaf v1.0.0
+  prov nmid && git_ -C "$work/src/nmid" submodule add -q -- "$(url nleaf)" leaf && release nmid v1.0.0
+  git_ submodule add -q -- "$(url nmid)" vendor/nmid && git_ submodule update -q --init --recursive -- vendor/nmid
+  commit "nested submodules"
+  tree=$(git_ rev-parse 'HEAD^{tree}')
+  ran "sibling: a gate in a repository with nested submodules" nb_ dispatch --recipe gate
+  gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
+  expect "writes its line" test "$(git_ notes --ref "$note" show "$tree" | jq -c --arg r "$gid" 'select(.run == $r) | .outcome')" = '"pass"'
+  expect "and its after event has no no_fact" jq -se 'map(select(.ev == "after"))[0] | has("no_fact") | not' "$work/nstate/runs/$gid/log.jsonl"
 
   # H8: a read-only kit command runs in a root repository; a write run there is refused
   git_ clone -q --recurse-submodules "$c" "$work/nrr"
