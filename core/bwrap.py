@@ -1266,11 +1266,11 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     url = "file://" + gitdir
     upq = f"--upload-pack={shlex.quote(up)}"     # git runs it through a shell (R9)
 
-    def failed(what, r):
+    def failed(what, r, mark="error:"):
         lines = [l for l in (r.stderr if r else "").strip().splitlines() if l.strip()] if r else []
         for l in lines[-6:]:     # F8: one line per line, never \x0a
             print(visible(f"pot: staging {P.scion_path(name) or name}: {l}"), file=sys.stderr)
-        first = next((l for l in lines if l.startswith("error:")), lines[0] if lines else None)   # git's own error (F8)
+        first = next((l for l in lines if l.startswith(mark)), lines[0] if lines else None)   # git's own error (F8)
         FETCH_FAILED.append((f"{P.scion_path(name)} " if P.scion_path(name) is not None else "") + what + ": "
                             + (visible(first)[:200] if first else ("timed out" if r is None else f"git exit {r.returncode}")))
 
@@ -1282,11 +1282,12 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     if ls.returncode != 0:
         failed("listing its refs", ls)
         return None
-    refs = []
+    refs, sha_of = [], {}
     for l in git_lines(ls.stdout):
         sha, _, ref = l.partition("\t")
         if ref == "HEAD" or ref.startswith("refs/heads/"):
             refs.append(ref)
+            sha_of[ref] = sha
     # F3/R2: branch by branch, so one bad object does not hide the good branches
     good = 0
     for ref in refs:
@@ -1298,6 +1299,13 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
             continue
         if r.returncode != 0:
             failed(ref, r)
+            continue
+        # git exits 0 when it rejects a ref (from a shallow clone: "shallow roots are not allowed to be updated"):
+        # a ref is staged only when it holds the commit the clone listed, else it is a failure, said
+        dest = "refs/pot/head" if ref == "HEAD" else ref
+        if host_git(cfg, sd, "rev-parse", "--verify", "--quiet", dest).stdout.strip() != sha_of[ref]:
+            failed(ref, r, mark="warning: rejected") if r.stderr.strip() else FETCH_FAILED.append(
+                (f"{P.scion_path(name)} " if P.scion_path(name) is not None else "") + f"{ref}: not staged")
             continue
         good += 1
     return sd if good else None

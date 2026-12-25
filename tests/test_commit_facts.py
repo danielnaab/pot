@@ -263,6 +263,21 @@ class CheckFact(Repo):
         self.assertEqual(self.fact()({}), {"no_fact": "submodules missing"})
         self.assertIsNone(self.note())
 
+    def test_a_submodule_whose_staging_failed(self):
+        # what a run left in a submodule is not known (a commit in a shallow one: bwrap's stage refuses it): no line
+        self.stage(self.base)
+        self.cinfo["scions"] = [{"name": "a/modules/b", "path": "a/b", "commit": "0" * 40}]
+        with contextlib.redirect_stderr(io.StringIO()) as e:
+            self.assertEqual(self.fact()({"fetch_failed": "a/b HEAD: warning: rejected refs/pot/head because shallow "
+                                                          "roots are not allowed to be updated"}), {"no_fact": "write failed"})
+        self.assertIn("a/b: its staging failed", e.getvalue())
+        self.assertIsNone(self.note())
+
+    def test_a_top_side_branch_named_like_a_submodule_still_checks_head(self):
+        self.stage(self.base)
+        self.cinfo["scions"] = [{"name": "a", "path": "a", "commit": "0" * 40}]
+        self.assertEqual(self.fact()({"fetch_failed": "refs/heads/a: error"}), {})
+
     def test_a_backend_the_root_does_not_name(self):
         self.stage(self.base)
         self.assertEqual(self.fact(backend="nosuch")({}), {"no_fact": "head unknown"})

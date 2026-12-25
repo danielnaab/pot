@@ -61,7 +61,7 @@ and runs/2's `after` event, logged after pot's attempt, gains `no_fact`:
 | `submodules missing` | a submodule with no checkout in the clone, at any depth (one never initialised in the repository's main git dir, including one initialised only in a linked worktree, one whose gitlink commit its module directory lacks, or one left out for its name; before 0.15.1, any nested one), or a tree pot could not list |
 | `head unknown` | the backend cannot report the clone's `HEAD` when the run ends |
 | `head moved` | the clone's `HEAD` is not the base when the run ends |
-| `write failed` | pot could not write the note (it also says why on stderr), or the run's `after` was completed later by a reader (pot writes a note only at the run's own end) |
+| `write failed` | pot could not write the note (it also says why on stderr; since 0.15.1 also when a submodule's staging failed, so what the run left there is not known), or the run's `after` was completed later by a reader (pot writes a note only at the run's own end) |
 
 A `lost` or `stopped` run writes nothing.
 

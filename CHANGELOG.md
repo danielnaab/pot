@@ -25,6 +25,12 @@ v2.14.0's `sandbox` on).
   and objects, so a run could read a branch you never pushed. It is now a fresh repository that fetches the
   gitlink's commit alone (no ref, no tag), checked out on a detached `HEAD`; its `origin` is the `.gitmodules` URL
   without credentials, and a submodule with no URL there has none (it was your module folder's path).
+- **A commit a run makes in a shallow submodule is a staging failure, said**, where it was left out silently: git
+  rejects it ("shallow roots are not allowed to be updated") and still exits 0, so the run looked as if it had
+  made no commit there. The ref is now checked after each staging fetch, at every level; the commit stays in the
+  clone, the run stays in review with `fetch failed: …`, and a gate's run then writes no check/1 line (`write
+  failed`: `PATH: its staging failed, so what the run left there is not known`). A shallow submodule itself is
+  cloned shallow, with its shallow roots, so git can read it.
 
 ## v0.15.0 - 2026-12-24
 

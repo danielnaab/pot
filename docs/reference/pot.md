@@ -445,7 +445,10 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   fsck, into host-owned staging repositories in the run's folder. It lists the clone's refs, then fetches each
   branch alone, so one bad object does not hide the good branches. A ref that fails is an ATTENTION item quoting
   git's first `error:` line (else its first line), such as `fetch failed: refs/heads/bad: error: bogus commit object
-  b40ae24…`, a submodule's prefixed with its path, or `fetch failed: listing its refs: …`; git's output goes to stderr
+  b40ae24…`, a submodule's prefixed with its path, or `fetch failed: listing its refs: …`. Since 0.15.1 a ref git rejects while exiting 0 is
+  a failure too, quoting git's `warning: rejected` line: a commit the run made in a shallow submodule (`sub HEAD:
+  warning: rejected refs/pot/head because shallow roots are not allowed to be updated`) is not staged, and stays in
+  the clone; git's output goes to stderr
   as `pot: staging top: error: …`, one line per line. Such a run stays in `review`, and `keepDays` and `maxSize`
   never remove it. If the host's look itself fails, the run is recorded the same way, with `fetch failed: the
   host's look failed (TYPE: MESSAGE)`, and its exit line says `pot: run ID · fetch failed: …: pot review ID`: the
@@ -526,7 +529,8 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
     always: none is an unborn `HEAD`, moved too);
   - `write failed`: the note could not be written. It also says why on stderr, `pot: run 1ac1: no check/1 note:
     WHY`: git's first error line (such as a held `refs/notes/facts/check-1.lock`), `refs/notes/facts/check-1 kept
-    moving: 10 attempts lost to other writers`, `the run's staging failed, so the HEAD it left is not known`, or `its
+    moving: 10 attempts lost to other writers`, `the run's staging failed, so the HEAD it left is not known`, `PATH: its staging failed, so what the run
+    left there is not known` (since 0.15.1: a submodule's staging failed, such as a commit in a shallow one), or `its
     after event is pending (pot runs RID completes it)`. A signing key that waits for a passphrase gets no stdin:
     git's call ends after 120 seconds, and the write failed.
 
