@@ -236,10 +236,14 @@ def clone_submodules(gitbin, repo, commit, gitdir, path, name, chain, links, sci
         ok = (git(gitbin, wt, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
                   "--update-shallow", src, s["commit"]).returncode == 0
               and git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0)
+        if not ok:
+            # the commit can't be fetched alone (the module dir lacks it, or is blobless: --filter=blob:none lacks
+            # older commits' blobs): left out whole, as never initialised, its folder empty, nothing of the module dir
+            shutil.rmtree(wt)
+            os.mkdir(wt)
+            continue
         full = path + s["path"]
         scions.append({"name": own, "path": full, "commit": s["commit"], "objects": os.path.join(src, "objects")})
-        if not ok:
-            continue
         checked.add(s["path"])
         inner = gitlinks(gitbin, wt, s["commit"])
         if inner is None:

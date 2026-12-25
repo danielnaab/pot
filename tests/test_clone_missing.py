@@ -147,6 +147,26 @@ class Missing(unittest.TestCase):
         info = self.clone(src)
         self.assertEqual(info["missing"], ["a/inner"])
         self.assertEqual(info["nested"], ["a"])
+        self.assertLeftOut(info, "a/inner", ("a", "modules", "inner"))
+
+    def assertLeftOut(self, info, rel, mod):
+        """REL left out whole: its folder there and empty, no git directory or object of its module dir in the clone,
+        and no scion for it (staging and --fetch never see it)."""
+        wt = os.path.join(info["path"], rel)
+        self.assertTrue(os.path.isdir(wt), rel)
+        self.assertEqual(os.listdir(wt), [], rel)
+        self.assertFalse(os.path.exists(os.path.join(info["path"], ".git", "modules", *mod)), rel)
+        self.assertNotIn(rel, [m["path"] for m in info["scions"]])
+
+    def test_a_gitlink_the_module_dir_lacks_leaves_no_objects(self):
+        src = self.repo("src", sub=self.repo("lib"))
+        lib = os.path.join(self.d, "lib")
+        git(lib, "commit", "-q", "--allow-empty", "-m", "newer")
+        git(src, "update-index", "--cacheinfo", f"160000,{git(lib, 'rev-parse', 'HEAD')},inner")
+        git(src, "commit", "-qm", "inner at a commit the source never fetched")
+        info = self.clone(src)
+        self.assertEqual(info["missing"], ["inner"])
+        self.assertLeftOut(info, "inner", ("inner",))
 
     def test_a_name_that_is_another_submodules_module_dir(self):
         """a .gitmodules name is the run's content: one naming another scion's module directory (a/modules/inner, or

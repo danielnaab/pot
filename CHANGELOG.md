@@ -24,7 +24,9 @@ v2.14.0's `sandbox` on).
   a clone of the module folder: your other branches there came along as `refs/remotes/origin/*`, with their tags
   and objects, so a run could read a branch you never pushed. It is now a fresh repository, in the module folder's object format (SHA-1 or
   SHA-256), that fetches the gitlink's commit alone (no ref, no tag), checked out on a detached `HEAD`; its `origin` is the `.gitmodules` URL
-  without credentials, and a submodule with no URL there has none (it was your module folder's path).
+  without credentials, and a submodule with no URL there has none (it was your module folder's path). A known
+  limit: a blobless submodule (`--filter=blob:none`) can't give its commit alone, so it is left out (no check/1
+  line), where 0.15.0 cloned it.
 - **A commit a run makes in a shallow submodule is a staging failure, said**, where it was left out silently: git
   rejects it ("shallow roots are not allowed to be updated") and still exits 0, so the run looked as if it had
   made no commit there. The ref is now checked after each staging fetch, at every level; the commit stays in the
