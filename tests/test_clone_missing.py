@@ -223,8 +223,25 @@ class Missing(unittest.TestCase):
         with open(hook, "w") as f:
             f.write(f"#!/bin/sh\ntouch {planted}\n")
         os.chmod(hook, 0o755)
+        # in each source module dir, at both levels: a tag, and an unpushed branch whose commit the gitlink never reaches
+        secrets = {}
+        for rel in ("a", "a/inner"):
+            wt = os.path.join(src, rel)
+            c = git(wt, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "unpushed")
+            git(wt, "update-ref", "refs/heads/unpushed", c)
+            git(wt, "tag", "t-" + rel.replace("/", "-"), "HEAD")
+            secrets[rel] = c
         info = self.clone(src)
         self.assertEqual(info["missing"], [])
+        for rel, c in secrets.items():
+            wt = os.path.join(info["path"], rel)
+            # only the gitlink's commit: no other ref (origin's branches, tags) and no other object
+            self.assertEqual(git(wt, "for-each-ref", "--format=%(refname)"), "", rel)
+            r = subprocess.run([GIT, "-C", wt, "cat-file", "-e", c], capture_output=True)
+            self.assertNotEqual(r.returncode, 0, f"{rel}: the unpushed commit reached the clone")
+            self.assertFalse(os.path.exists(os.path.join(info["path"], ".git", "modules", *rel.split("/")[:1],
+                                                         *(["modules", "inner"] if rel == "a/inner" else []),
+                                                         "objects", "info", "alternates")), rel)
         self.assertFalse(os.path.exists(planted))
         inner = os.path.join(info["path"], "a", "inner")
         self.assertFalse(os.path.exists(os.path.join(info["path"], ".git", "modules", "a", "modules", "inner", "hooks",

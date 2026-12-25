@@ -234,15 +234,17 @@ def clone_submodules(gitbin, repo, commit, gitdir, path, name, chain, links, sci
                for o in scions):
             continue
         wt = os.path.join(repo, s["path"])
-        if os.path.isdir(wt):
-            os.rmdir(wt) if not os.listdir(wt) else None
-        r = git(gitbin, repo, "clone", "-q", "--no-hardlinks", "--no-checkout", src, wt)
-        if r.returncode != 0:
+        if os.path.islink(wt) or (os.path.lexists(wt) and not (os.path.isdir(wt) and not os.listdir(wt))):
+            continue      # the checkout's folder is taken (a link, a file, another section's checkout): missing
+        # F1: a fresh repository that fetches the gitlink's commit alone (no refs, no tags, no other branch's objects),
+        # checked out on a detached HEAD; its origin the .gitmodules URL without credentials, never the source's path
+        if git(gitbin, repo, "init", "-q", "--", wt).returncode != 0:
             continue
-        ok = git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0
-        drop_heads(gitbin, wt)                  # F1: a scion's clone has its gitlink only (a detached HEAD)
         if s.get("url"):
-            git(gitbin, wt, "remote", "set-url", "origin", without_credentials(s["url"]))
+            git(gitbin, wt, "remote", "add", "origin", without_credentials(s["url"]))
+        ok = (git(gitbin, wt, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", src,
+                  s["commit"]).returncode == 0
+              and git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0)
         full = path + s["path"]
         scions.append({"name": own, "path": full, "commit": s["commit"], "objects": os.path.join(src, "objects")})
         if not ok:

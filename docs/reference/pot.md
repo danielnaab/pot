@@ -390,8 +390,10 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
 - **The base** is `--from REF`, default `HEAD`, resolved in your repository: `pot (dispatch): --from X: not a commit
   in DIR` otherwise. The clone's branch is the base's branch (`--from main`, `--from origin/x` gives `x`, `HEAD` on a
   branch gives that branch); a tag, a commit or a detached `HEAD` gives a branch `pot-<id>`. The clone keeps only
-  that branch (its other local branches are deleted after the checkout), and each submodule's clone only its gitlink,
-  on a detached `HEAD`, so only the refs a run moves come back.
+  that branch (its other local branches are deleted after the checkout), and each submodule's clone only its gitlink's
+  commit, on a detached `HEAD`: since 0.15.1 a fresh repository that fetches that one commit from your module folder,
+  with no ref, no tag and no other branch's objects (before, a clone of the module folder whose `origin/*` branches
+  and their objects came along). So only the refs a run moves come back.
 - **What the clone carries:** your `user.name` and `user.email`, the origin URL without what can carry a credential
   (in a URL with a scheme, its user and password, everything from the first `?` (the query) and from the first `#`
   (the fragment) are dropped: `https://user:token@host/x.git?X-Amz-Signature=…` becomes `https://host/x.git`; an ssh
@@ -404,7 +406,7 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   host, and filters such as git-lfs's never run: LFS files stay pointer files.
 - **Submodules:** the submodules your repository's main git dir has initialised are cloned, from its module folders, at
   their gitlinks, and theirs in turn at any depth (since 0.15.1; the first level only before), each nested one from its
-  parent's module folder (`.git/modules/a/modules/b`) by the same rules: its gitlink only, on a detached `HEAD`, its
+  parent's module folder (`.git/modules/a/modules/b`) by the same rules: its gitlink's commit alone, on a detached `HEAD`, its
   URLs without credentials, no hooks. A submodule never initialised there (or only in a linked worktree), or one whose
   gitlink commit its module folder lacks, is left out. So is one whose `.gitmodules` name equals, contains or lies
   inside another submodule's module folder (crafted content: git never makes one): two never share a git directory,
