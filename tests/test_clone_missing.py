@@ -248,37 +248,6 @@ class Missing(unittest.TestCase):
         self.assertEqual([len(m["commit"]) for m in info["scions"]], [64, 64])
         self.assertEqual(git(info["path"], "-C", "inner/inner", "rev-parse", "--show-object-format"), "sha256")
 
-    def test_a_blobless_submodule_falls_back_to_a_clone_with_no_refs(self):
-        """a module dir cloned --filter=blob:none lacks the blobs of older commits: upload-pack can't send the gitlink's
-        commit alone, so pot clones the module dir as v0.15.0 did, then deletes its other refs and tags (its objects
-        may stay)."""
-        lib = os.path.join(self.d, "lib")
-        git(self.d, "init", "-q", "-b", "main", lib)
-        for i in range(3):
-            with open(os.path.join(lib, "f.txt"), "w") as f:
-                f.write(f"v{i}\n")
-            git(lib, "add", "-A")
-            git(lib, "commit", "-qm", f"v{i}")
-        git(lib, "tag", "v0", "HEAD~2")
-        git(lib, "config", "uploadpack.allowFilter", "true")
-        src = os.path.join(self.d, "src")
-        git(self.d, "init", "-q", "-b", "main", src)
-        git(src, "submodule", "add", "-q", "file://" + lib, "a")
-        git(src, "commit", "-qm", "base")
-        git(src, "submodule", "deinit", "-q", "-f", "a")
-        shutil.rmtree(os.path.join(src, ".git", "modules", "a"))
-        git(src, "submodule", "update", "-q", "--init", "--filter=blob:none", "a")
-        git(os.path.join(src, "a"), "fetch", "-q", "--tags")
-        os.rename(lib, lib + ".gone")      # its promisor out of reach, as from a run's clone
-        info = self.clone(src)
-        self.assertEqual(info["missing"], [])
-        a = os.path.join(info["path"], "a")
-        with open(os.path.join(a, "f.txt")) as f:
-            self.assertEqual(f.read(), "v2\n")
-        self.assertEqual(git(a, "for-each-ref", "--format=%(refname)"), "")
-        self.assertEqual(git(a, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD")
-        self.assertEqual(git(a, "remote", "get-url", "origin"), "file://" + lib)
-
     def test_a_module_dir_that_is_no_git_dir_is_skipped(self):
         """names x and x/y: .git/modules/x is only x/y's parent folder; x, never initialised, is missing, and never
         blocks x/y (lead's review)."""

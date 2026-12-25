@@ -393,10 +393,7 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   that branch (its other local branches are deleted after the checkout), and each submodule's clone only its gitlink's
   commit, on a detached `HEAD`: since 0.15.1 a fresh repository, in your module folder's object format (SHA-1 or SHA-256), that fetches that one commit from it,
   with no ref, no tag and no other branch's objects (before, a clone of the module folder whose `origin/*` branches
-  and their objects came along). A shallow module folder (`--depth`) gives a shallow clone, with its shallow roots. When the one commit can't be
-  fetched alone (a blobless module folder, `--filter=blob:none`, lacks older commits' blobs), the module folder is
-  cloned as before and its refs and tags are deleted: no branch or tag of yours is there, but its objects are, so
-  another branch's commit may still be read by its id. So only the refs a run moves come back.
+  and their objects came along). A shallow module folder (`--depth`) gives a shallow clone, with its shallow roots. So only the refs a run moves come back.
 - **What the clone carries:** your `user.name` and `user.email`, the origin URL without what can carry a credential
   (in a URL with a scheme, its user and password, everything from the first `?` (the query) and from the first `#`
   (the fragment) are dropped: `https://user:token@host/x.git?X-Amz-Signature=…` becomes `https://host/x.git`; an ssh
