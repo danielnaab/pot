@@ -593,7 +593,8 @@
             "enum": [
               "person",
               "keepDays",
-              "maxSize"
+              "maxSize",
+              "clean"
             ]
           }
         }

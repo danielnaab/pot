@@ -5,6 +5,19 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Changed
+
+- **A read-only clone run that leaves nothing has its clone discarded at its end.** A `pot dispatch` or `pot
+  --clone` run whose command had read access (a kit command or recipe with `access = "read"`, or `--access read`)
+  can't commit, so its clone had nothing to review, yet stayed `clones.keepDays` (a post-commit gate dispatching a
+  read-only check after every commit held gigabytes of them). When the host's look finds no commits on any ref or
+  in a submodule, nothing uncommitted, no new ref, no fetch failure and no ATTENTION item, pot discards the clone
+  as `pot review ID --discard` would (the backend's cleanup first; kept whole if it fails), whatever the exit
+  status. The log stays; the exit line says `pot: run 1ac1 · no commits; read-only, its clone discarded: pot runs
+  1ac1`, and runs/2's `discard` event has a new `why`, `clean`. Write-access runs are unchanged.
+
 ## v0.15.2 - 2026-12-25
 
 ### Fixed
