@@ -20,7 +20,11 @@ v2.14.0's `sandbox` on).
   be moved into its `.git/modules`, or whose git directory lands under another name than its own (two `.gitmodules`
   sections for one path), is refused as a whole (`the clone failed: …`). runs/2's `clone.nested` and the
   `its own submodules are not cloned` note now name only the submodules with such a submodule left out.
-- **A submodule's clone holds its gitlink's commit and nothing else of your module folder**, at every depth. It was
+- **`pot review ID --fetch` works when a submodule's folder is gone from your working tree** (or a nested one's
+  parent folder): it takes each submodule from the clone's record and fetches with the module folder as git directory
+  and work tree, where it ran git inside the folder and failed.
+- **A submodule's clone holds its gitlink's commit and that commit's history, and nothing else of your module
+  folder**, at every depth. It was
   a clone of the module folder: your other branches there came along as `refs/remotes/origin/*`, with their tags
   and objects, so a run could read a branch you never pushed. It is now a fresh repository, in the module folder's object format (SHA-1 or
   SHA-256), that fetches the gitlink's commit alone (no ref, no tag), checked out on a detached `HEAD`; its `origin` is the `.gitmodules` URL
