@@ -3097,13 +3097,11 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
             # a gitlink of the base's tree with no checkout in the clone (one the source never initialised, at any depth, or whose
             # gitlink commit its module dir lacks)
             return {"no_fact": "submodules missing"}
-        # a submodule whose staging failed (a commit in a shallow one: git refuses it): what the run left there is
-        # not known, so no line (bwrap's stage prefixes a scion's failure with its path)
-        failed = [f for f in (ev.get("fetch_failed") or "").split("; ") if f]
-        bad = sorted({m["path"] for m in cinfo.get("scions") or [] for f in failed if f.startswith(m["path"] + " ")})
-        if bad:
-            err(f"pot: run {rid}: no check/1 note: {', '.join(bad)}: its staging failed, so what the run left there is "
-                "not known")
+        # any staging failure (a ref, a submodule's commit git refused, the host's look itself): what the run left is
+        # not known whole, so no line
+        if ev.get("fetch_failed"):
+            err(visible(f"pot: run {rid}: no check/1 note: the run's staging failed ({ev['fetch_failed']}), so what it "
+                        "left is not known"))
             return {"no_fact": "write failed"}
         if kind not in HEAD_STAGED:
             # msb's bundle (HEAD --branches --not BASE) leaves HEAD out when the base holds it: HEAD is not known

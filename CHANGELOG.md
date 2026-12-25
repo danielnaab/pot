@@ -30,8 +30,9 @@ v2.14.0's `sandbox` on).
 - **A commit a run makes in a shallow submodule is a staging failure, said**, where it was left out silently: git
   rejects it ("shallow roots are not allowed to be updated") and still exits 0, so the run looked as if it had
   made no commit there. The ref is now checked after each staging fetch, at every level; the commit stays in the
-  clone, the run stays in review with `fetch failed: …`, and a gate's run then writes no check/1 line (`write
-  failed`: `PATH: its staging failed, so what the run left there is not known`). A shallow submodule itself is
+  clone, the run stays in review with `fetch failed: …`, and a gate's run then writes no check/1 line. Any
+  staging failure now refuses the line (`write failed`: `the run's staging failed (…), so what it left is not
+  known`), a failed host look too; before, one with the top's `HEAD` staged still got a line. A shallow submodule itself is
   cloned shallow, with its shallow roots, so git can read it.
 - **A SHA-256 repository's run stages its commits.** Each staging repository (bubblewrap, Seatbelt, the container
   backend and msb) was made SHA-1, so every SHA-256 run's staging failed, the top's included. It now takes the

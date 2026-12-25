@@ -532,8 +532,10 @@ git notes --ref refs/notes/facts/check-1 show HEAD^{tree}
     always: none is an unborn `HEAD`, moved too);
   - `write failed`: the note could not be written. It also says why on stderr, `pot: run 1ac1: no check/1 note:
     WHY`: git's first error line (such as a held `refs/notes/facts/check-1.lock`), `refs/notes/facts/check-1 kept
-    moving: 10 attempts lost to other writers`, `the run's staging failed, so the HEAD it left is not known`, `PATH: its staging failed, so what the run
-    left there is not known` (since 0.15.1: a submodule's staging failed, such as a commit in a shallow one), or `its
+    moving: 10 attempts lost to other writers`, `the run's staging failed, so the HEAD it left is not known`, `the run's staging failed (FETCH_FAILED),
+    so what it left is not known` (since 0.15.1, for any staging failure: a ref, a submodule's commit git refused,
+    such as one in a shallow submodule, or the host's look itself; before, a failure with `HEAD` staged still got a
+    line), or `its
     after event is pending (pot runs RID completes it)`. A signing key that waits for a passphrase gets no stdin:
     git's call ends after 120 seconds, and the write failed.
 
