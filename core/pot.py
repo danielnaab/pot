@@ -3109,7 +3109,7 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
         base = cinfo["base"]
         sd = staging_of(rundir)
         head = run_git(host, sd, "rev-parse", "--verify", "--quiet", "refs/pot/head^{commit}").stdout.strip() if sd else ""
-        if not head and (sd is None or ev.get("fetch_failed")):
+        if not head and sd is None:
             err(f"pot: run {rid}: no check/1 note: the run's staging failed, so the HEAD it left is not known")
             return {"no_fact": "write failed"}
         # these backends stage HEAD always (none: an unborn or orphan HEAD, moved)

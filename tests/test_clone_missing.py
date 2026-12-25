@@ -158,6 +158,30 @@ class Missing(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(info["path"], ".git", "modules", *mod)), rel)
         self.assertNotIn(rel, [m["path"] for m in info["scions"]])
 
+    def test_a_blobless_submodule_is_left_out(self):
+        """the documented limit: a module dir cloned --filter=blob:none lacks older commits' blobs, so upload-pack can't
+        send the gitlink's commit alone; it is left out whole (no line)."""
+        lib = os.path.join(self.d, "lib")
+        git(self.d, "init", "-q", "-b", "main", lib)
+        for i in range(3):
+            with open(os.path.join(lib, "f.txt"), "w") as f:
+                f.write(f"v{i}\n")
+            git(lib, "add", "-A")
+            git(lib, "commit", "-qm", f"v{i}")
+        git(lib, "config", "uploadpack.allowFilter", "true")
+        src = os.path.join(self.d, "src")
+        git(self.d, "init", "-q", "-b", "main", src)
+        git(src, "submodule", "add", "-q", "file://" + lib, "a")
+        git(src, "commit", "-qm", "base")
+        git(src, "submodule", "deinit", "-q", "-f", "a")
+        shutil.rmtree(os.path.join(src, ".git", "modules", "a"))
+        git(src, "submodule", "update", "-q", "--init", "--filter=blob:none", "a")
+        self.assertEqual(git(os.path.join(src, "a"), "config", "remote.origin.promisor"), "true")
+        os.rename(lib, lib + ".gone")      # its promisor out of reach, as from a run's clone
+        info = self.clone(src)
+        self.assertEqual(info["missing"], ["a"])
+        self.assertLeftOut(info, "a", ("a",))
+
     def test_a_gitlink_the_module_dir_lacks_leaves_no_objects(self):
         src = self.repo("src", sub=self.repo("lib"))
         lib = os.path.join(self.d, "lib")
