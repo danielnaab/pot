@@ -279,6 +279,23 @@ class Missing(unittest.TestCase):
         self.assertEqual(git(a, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD")
         self.assertEqual(git(a, "remote", "get-url", "origin"), "file://" + lib)
 
+    def test_a_module_dir_that_is_no_git_dir_is_skipped(self):
+        """names x and x/y: .git/modules/x is only x/y's parent folder; x, never initialised, is missing, and never
+        blocks x/y (lead's review)."""
+        lib = self.repo("lib")
+        src = os.path.join(self.d, "src")
+        git(self.d, "init", "-q", "-b", "main", src)
+        git(src, "submodule", "add", "-q", "--name", "x/y", lib, "p1")
+        git(src, "config", "-f", ".gitmodules", "submodule.x.path", "p0")
+        git(src, "config", "-f", ".gitmodules", "submodule.x.url", "./x")
+        git(src, "update-index", "--add", "--cacheinfo", f"160000,{git(lib, 'rev-parse', 'HEAD')},p0")
+        git(src, "add", ".gitmodules")
+        git(src, "commit", "-qm", "x and x/y")
+        self.assertTrue(os.path.isdir(os.path.join(src, ".git", "modules", "x")))
+        info = self.clone(src)
+        self.assertEqual(info["missing"], ["p0"])
+        self.assertEqual([(m["name"], m["path"]) for m in info["scions"]], [("x/y", "p1")])
+
     def test_nested_scions_keep_the_top_levels_restrictions(self):
         src = self.three()
         secret = "https://user:sekrit-token@forge.example/u/leaf.git?sig=sekrit-q#sekrit-f"

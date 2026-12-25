@@ -228,8 +228,8 @@ def clone_submodules(gitbin, repo, commit, gitdir, path, name, chain, links, sci
     checked = set()
     for s in subs:
         src = os.path.join(gitdir, "modules", s["name"])
-        if not os.path.isdir(src):
-            continue      # the source never checked it out: left uninitialised, as there
+        if not os.path.isfile(os.path.join(src, "HEAD")):
+            continue      # the source never checked it out (no module dir, or only another's parent folder): missing
         own = name + s["name"]
         if any(o["name"] == own or o["name"].startswith(own + "/") or (own.startswith(o["name"] + "/") and o["name"] not in chain)
                for o in scions):
