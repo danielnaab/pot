@@ -414,7 +414,9 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   ID`, `pot review ID` and the run's `explain.txt` have a note: `note       nix/agent-tools/.scions/notebook-kit: its
   own submodules are not cloned`. The submodules folder stays read-only, as in place, so a run commits in a submodule only
   through its git directory. Those commits come back too, into that submodule's `refs/remotes/pot-<id>/*`, and a commit
-  on a submodule's detached `HEAD` as `pot-<id>/detached`.
+  on a submodule's detached `HEAD` as `pot-<id>/detached`. `--fetch` finds each submodule's repository in your
+  module folders by what the clone recorded (its folder below `.git/modules`), so a nested one's commits come back
+  even when its parent's folder is gone from your working tree.
 - **Uncommitted changes stay behind.** The clone starts at a commit. With a dirty tree, pot says so before the
   startup line: `pot (dispatch): the clone starts at main (716424f); your 1 uncommitted change stays here, outside
   it` (`N uncommitted changes stay`). The startup line names the base:

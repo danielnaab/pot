@@ -90,19 +90,6 @@ def submodules_at(gitbin, top, commit):
     return sorted(out, key=lambda s: s["path"])
 
 
-def submodules_below(gitbin, repo, commit, gitdir, path="", name=""):
-    """The source's submodules at COMMIT, at any depth, as make_clone records its scions: [{name, path, url, commit}],
-    each name its module directory below GITDIR/modules (`a/modules/b`) and each path in the top (`a/b`). A nested one
-    is read from its parent's module directory, at the parent's gitlink, and only where the source has that directory."""
-    out = []
-    for s in submodules_at(gitbin, repo, commit):
-        src = os.path.join(gitdir, "modules", s["name"])
-        out.append({**s, "name": name + s["name"], "path": path + s["path"]})
-        if os.path.isdir(src):
-            out += submodules_below(gitbin, src, s["commit"], src, path + s["path"] + "/", name + s["name"] + "/modules/")
-    return out
-
-
 def gitlinks(gitbin, repo, commit):
     """Every gitlink in COMMIT's tree (mode 160000), by path, whether .gitmodules names it or not; None when git
     could not list the tree (no answer is never "no gitlinks")."""

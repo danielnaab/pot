@@ -6047,13 +6047,23 @@ def fetch_back(host, rec, ev, rd):
                 refs += sorted(sp.split(":", 1)[1] for sp in specs)
     # the scions' commits, into each scion's own repository
     common = run_git(host, src, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
-    mods = CL.submodules_below(host.git, src, c["base"], common) if scions else []     # nested ones too (0.15.1)
-    paths = set(scions) | {m["path"] for m in mods}
+    # each scion's repository as the clone recorded it (launch.json clone.scions: its name below .git/modules, nested
+    # ones too since 0.15.1), never derived again with git in the module dirs, which need the parents' worktrees; a
+    # name that would leave the module dirs (R9, G4) names none. A run with no record: the first level at the base
+    recorded = None
     try:
         with open(os.path.join(rd, "launch.json")) as f:
-            paths |= {s_["path"] for s_ in ((json.load(f).get("clone") or {}).get("scions") or []) if s_.get("path")}
+            recorded = (json.load(f).get("clone") or {}).get("scions")
     except (OSError, ValueError, AttributeError, TypeError):
         pass
+    if isinstance(recorded, list):
+        mods = [m for m in recorded if isinstance(m, dict) and isinstance(m.get("name"), str) and CL.safe_rel(m["name"])
+                and isinstance(m.get("path"), str) and isinstance(m.get("commit"), str)
+                and re.fullmatch(r"[0-9a-f]{40}", m["commit"])]
+    else:
+        mods = CL.submodules_at(host.git, src, c["base"]) if scions else []
+    paths = set(scions) | {m["path"] for m in mods}
+    paths |= {m["path"] for m in recorded or [] if isinstance(m, dict) and isinstance(m.get("path"), str)}
     for path in scions:
         ssd, why = scion_staging(rd, path, paths)
         m = next((m for m in mods if m["path"] == path), None)
@@ -6073,8 +6083,10 @@ def fetch_back(host, rec, ev, rd):
         if not specs:
             failed.append(f"{path}: its staging holds no refs")
             continue
-        r = run_git(host, gd, "-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true", "fetch", "-q",
-                    "--no-tags", "--no-recurse-submodules", ssd, *specs)
+        # the git dir as its own work tree: a module dir's core.worktree names the submodule's folder, which may be gone
+        # (a parent's worktree removed); a fetch never writes a work tree
+        r = run_git(host, gd, "--git-dir", gd, "--work-tree", gd, "-c", "transfer.fsckObjects=true", "-c",
+                    "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-recurse-submodules", ssd, *specs)
         if r.returncode != 0:
             failed.append(f"{path}: {r.stderr.strip()}")
             continue

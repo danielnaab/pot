@@ -108,13 +108,6 @@ class Missing(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(dest, ".git", "modules", "a", "modules", "inner", "HEAD")))
         self.assertEqual(info["scions"][1]["objects"], os.path.join(src, ".git", "modules", "a", "modules", "inner", "objects"))
 
-    def test_the_sources_submodules_below_name_what_the_clone_records(self):
-        src = self.three()
-        info = self.clone(src)
-        below = CL.submodules_below(GIT, src, info["base"], os.path.join(src, ".git"))
-        self.assertEqual([(s["name"], s["path"], s["commit"]) for s in below],
-                         [(s["name"], s["path"], s["commit"]) for s in info["scions"]])
-
     def test_three_levels(self):
         deep = self.repo("deep")
         leaf = self.repo("leaf", sub=deep)
