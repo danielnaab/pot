@@ -33,6 +33,9 @@ v2.14.0's `sandbox` on).
   clone, the run stays in review with `fetch failed: …`, and a gate's run then writes no check/1 line (`write
   failed`: `PATH: its staging failed, so what the run left there is not known`). A shallow submodule itself is
   cloned shallow, with its shallow roots, so git can read it.
+- **A SHA-256 repository's run stages its commits.** Each staging repository (bubblewrap, Seatbelt, the container
+  backend and msb) was made SHA-1, so every SHA-256 run's staging failed, the top's included. It now takes the
+  object format of the repository it stages from.
 
 ## v0.15.0 - 2026-12-24
 

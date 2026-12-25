@@ -1248,6 +1248,17 @@ def host_git_z(cfg, gitdir, *args):
                     "--git-dir", gitdir] + list(args), env=env).stdout
 
 
+def object_format(cfg, gitdir, alternates):
+    """A staging repository's object format: the source's (its objects folder ALTERNATES's repository), else the clone
+    git directory GITDIR's; sha1 or sha256, from the config file (extensions.objectFormat), sha1 when it names none."""
+    base = os.path.dirname(alternates) if alternates else gitdir
+    if not base:
+        return "sha1"
+    r = subprocess.run([cfg["git"], "config", "--file", os.path.join(base, "config"), "extensions.objectFormat"],
+                       capture_output=True, text=True, cwd="/", env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+    return "sha256" if r.stdout.strip().lower() == "sha256" else "sha1"
+
+
 def stage(cfg, rundir, clone, gitdir, name, alternates):
     """Fetch refs/heads/* of one git directory of the clone into <run dir>/staging/<name>.git (host-owned,
     bare), through the sandboxed upload-pack, with fsck. NAME is `top` or a scion's key (pins.scion_key). Returns the
@@ -1255,7 +1266,8 @@ def stage(cfg, rundir, clone, gitdir, name, alternates):
     P.mark_staging(rundir)      # before any staging repository is made or reused
     sd = os.path.join(rundir, "staging", f"{name}.git")
     if not os.path.isdir(sd):
-        subprocess.run([cfg["git"], "init", "-q", "--bare", sd], capture_output=True,
+        subprocess.run([cfg["git"], "init", "-q", "--bare", f"--object-format={object_format(cfg, gitdir, alternates)}", sd],
+                       capture_output=True,
                        env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         if alternates and os.path.isdir(alternates):
             with open(os.path.join(sd, "objects", "info", "alternates"), "w") as f:

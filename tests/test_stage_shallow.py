@@ -78,5 +78,53 @@ class ShallowStaging(unittest.TestCase):
         self.assertIn("shallow", B.FETCH_FAILED[0])
 
 
+@unittest.skipUnless(GIT, "no git")
+class Sha256Staging(ShallowStaging):
+    """a sha256 repository's staging is a sha256 repository too (bwrap's stage, msblook's staging_repo): one of the
+    default sha1 can't take its commits, so every sha256 run failed to stage."""
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.d, ignore_errors=True))
+        saved = {k: os.environ.get(k) for k in ENV}
+        os.environ.update(ENV)
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in saved.items()])
+        up = os.path.join(self.d, "upload-pack")
+        with open(up, "w") as f:
+            f.write(f'#!/bin/sh\nexec "{GIT}" upload-pack --strict "$@"\n')
+        os.chmod(up, 0o700)
+        real = B.upload_pack
+        B.upload_pack = lambda cfg, rundir, clone, gitdir, name: up
+        self.addCleanup(lambda: setattr(B, "upload_pack", real))
+        B.FETCH_FAILED.clear()
+        self.addCleanup(B.FETCH_FAILED.clear)
+        self.src = os.path.join(self.d, "src")
+        git(self.d, "init", "-q", "-b", "main", "--object-format=sha256", self.src)
+        git(self.src, "commit", "-q", "--allow-empty", "-m", "base")
+        self.rd = os.path.join(self.d, "runs", "abcd")
+        os.makedirs(self.rd)
+        self.info = CL.make_clone(GIT, self.src, os.path.join(self.src, ".git"), None, os.path.join(self.rd, "clone"),
+                                  git(self.src, "rev-parse", "HEAD"), "main", "abcd", {})
+        self.clone = self.info["path"]
+
+    def test_a_sha256_run_stages(self):
+        git(self.clone, "commit", "-q", "--allow-empty", "-m", "the run's")
+        sd = B.stage({"git": GIT}, self.rd, self.clone, os.path.join(self.clone, ".git"), "top", self.info["objects"])
+        self.assertEqual(B.FETCH_FAILED, [])
+        self.assertIsNotNone(sd)
+        self.assertEqual(git(self.d, "--git-dir", sd, "rev-parse", "refs/heads/main"), git(self.clone, "rev-parse", "HEAD"))
+        self.assertEqual(git(self.d, "--git-dir", sd, "rev-parse", "--show-object-format"), "sha256")
+
+    def test_msblooks_staging_repo_takes_the_format(self):
+        import time
+        import msblook as M
+        M.BUDGET["deadline"] = time.monotonic() + 60
+        sd = M.staging_repo({"git": GIT}, self.rd, "top", self.info["objects"])
+        self.assertEqual(git(self.d, "--git-dir", sd, "rev-parse", "--show-object-format"), "sha256")
+
+    test_a_run_that_committed_nothing_stages_its_seed = None
+    test_a_commit_in_a_shallow_submodule_is_a_staging_failure = None
+
+
 if __name__ == "__main__":
     unittest.main()
