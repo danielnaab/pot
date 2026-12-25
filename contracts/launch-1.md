@@ -93,7 +93,7 @@ backend leaves it as written and need not read it. **Backend**: added by a backe
 | `siblingOf` | a sibling | MUST | Its caller's run id. A sibling leaves `SIGINT` to its command, its proxy shows no one-run fix, and its `cleanup` leaves the tree's slots to the top run. |
 | `inClone` | a sibling | MUST | The sibling runs in its caller's clone: its caller stages the clone, so its own `after` does not. |
 | `hookEnv` | a sibling, or a pre-commit hook | MUST | `GIT_INDEX_FILE` (only when it names a workspace repository's index) and `GIT_PREFIX`, added to the run's environment. No other variable. |
-| `clone` | clone mode | MUST | `base` (the commit the clone started from), `objects` (the source's object folder) and each of `scions` (`name`, `path`, `commit`, `objects`): what `after` stages the clone's commits from. `branch` and `path` are Info. |
+| `clone` | clone mode | MUST | `base` (the commit the clone started from), `objects` (the source's object folder) and each of `scions` (`name`, `path`, `commit`, `objects`; `name` is its git directory below `.git/modules`, since 0.15.1 also a nested one's, `a/modules/b`): what `after` stages the clone's commits from. `branch` and `path` are Info. |
 | `rootRepo` | clone mode, of the root's repository | MUST | `true`: `after` flags changes to the root's files (`root_attention`). |
 | `grantsRel` | with `rootRepo`, when the grants file is inside it | MUST | The grants file's path in the repository, flagged too. |
 | `pins` | write access, a workspace in place (0.3.0) | MUST | Each in-place workspace's pins, which pot's core resolved at the run's start ([below](#pins)). |

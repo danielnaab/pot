@@ -90,6 +90,19 @@ def submodules_at(gitbin, top, commit):
     return sorted(out, key=lambda s: s["path"])
 
 
+def submodules_below(gitbin, repo, commit, gitdir, path="", name=""):
+    """The source's submodules at COMMIT, at any depth, as make_clone records its scions: [{name, path, url, commit}],
+    each name its module directory below GITDIR/modules (`a/modules/b`) and each path in the top (`a/b`). A nested one
+    is read from its parent's module directory, at the parent's gitlink, and only where the source has that directory."""
+    out = []
+    for s in submodules_at(gitbin, repo, commit):
+        src = os.path.join(gitdir, "modules", s["name"])
+        out.append({**s, "name": name + s["name"], "path": path + s["path"]})
+        if os.path.isdir(src):
+            out += submodules_below(gitbin, src, s["commit"], src, path + s["path"] + "/", name + s["name"] + "/modules/")
+    return out
+
+
 def gitlinks(gitbin, repo, commit):
     """Every gitlink in COMMIT's tree (mode 160000), by path, whether .gitmodules names it or not; None when git
     could not list the tree (no answer is never "no gitlinks")."""
@@ -163,49 +176,71 @@ def make_clone(gitbin, top, common, origin, dest, base, branch, rid, user, hooks
     if r.returncode != 0:
         raise CloneError(f"git checkout of {base[:12]} failed: {r.stderr.strip()}")
     drop_heads(gitbin, dest, keep=name)     # F1: the clone has the base's branch only
-    scions, nested, checked = [], [], set()
-    subs = submodules_at(gitbin, dest, base)
+    scions, nested, missing = [], [], []
+    top = gitlinks(gitbin, dest, base)
+    if top is None:
+        missing.append(".")     # the base's tree, unlisted
+    clone_submodules(gitbin, dest, base, common, "", "", top or [], scions, nested, missing)
+    if scions:
+        # the submodules' git directories into .git/modules (a nested one's into its parent's modules/, at any
+        # depth), linked by relative paths, so they resolve at the original path inside the run
+        git(gitbin, dest, "submodule", "--quiet", "absorbgitdirs")
+    # check/1: every gitlink of the base's tree that has no checkout here at its commit, nested ones included: a
+    # gate's result is no fact about a tree it did not see whole
+    return {"base": base, "branch": name, "path": dest, "scions": scions, "nested": sorted(nested),
+            "objects": os.path.join(common, "objects"), "missing": sorted(missing)}
+
+
+def strip_submodule_urls(gitbin, repo):
+    """`git submodule init` copies each URL of the tracked .gitmodules into REPO's .git/config: each without its
+    credentials too (msb network review 1, finding 5); .gitmodules itself is the run's content and stays as it is."""
+    r = git(gitbin, repo, "config", "--local", "-z", "--get-regexp", r"^submodule\..*\.url$")
+    for kv in r.stdout.split("\0"):
+        k, _, v = kv.partition("\n")
+        if k and without_credentials(v) != v:
+            git(gitbin, repo, "config", "--local", "--replace-all", k, without_credentials(v), check=True)
+
+
+def clone_submodules(gitbin, repo, commit, gitdir, path, name, links, scions, nested, missing):
+    """REPO's submodules at COMMIT, each cloned from GITDIR/modules/NAME (the source's module directory: the common
+    git dir's for the first level, its parent's for a nested one) and checked out at its gitlink, then their own, at
+    any depth, by the same rules. PATH and NAME prefix what is recorded: a scion's path in the top, and its module
+    directory below the source's (`a/modules/b`). LINKS are REPO's gitlinks at COMMIT: those with no checkout go to
+    MISSING, and REPO's path to NESTED when it is a scion with one (runs/2: its own submodules were not cloned)."""
+    subs = submodules_at(gitbin, repo, commit)
     if subs:
-        git(gitbin, dest, "submodule", "--quiet", "init")
-        # init copies each URL of the tracked .gitmodules into .git/config: each without its credentials too (msb
-        # network review 1, finding 5); .gitmodules itself is the run's content and stays as it is
-        r = git(gitbin, dest, "config", "--local", "-z", "--get-regexp", r"^submodule\..*\.url$")
-        for kv in r.stdout.split("\0"):
-            k, _, v = kv.partition("\n")
-            if k and without_credentials(v) != v:
-                git(gitbin, dest, "config", "--local", "--replace-all", k, without_credentials(v), check=True)
+        git(gitbin, repo, "submodule", "--quiet", "init")
+        strip_submodule_urls(gitbin, repo)
+    checked = set()
     for s in subs:
-        src = os.path.join(common, "modules", s["name"])
+        src = os.path.join(gitdir, "modules", s["name"])
         if not os.path.isdir(src):
             continue      # the source never checked it out: left uninitialised, as there
-        wt = os.path.join(dest, s["path"])
+        wt = os.path.join(repo, s["path"])
         if os.path.isdir(wt):
             os.rmdir(wt) if not os.listdir(wt) else None
-        r = git(gitbin, dest, "clone", "-q", "--no-hardlinks", "--no-checkout", src, wt)
+        r = git(gitbin, repo, "clone", "-q", "--no-hardlinks", "--no-checkout", src, wt)
         if r.returncode != 0:
             continue
-        if git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0:
-            checked.add(s["path"])
+        ok = git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0
         drop_heads(gitbin, wt)                  # F1: a scion's clone has its gitlink only (a detached HEAD)
         if s.get("url"):
             git(gitbin, wt, "remote", "set-url", "origin", without_credentials(s["url"]))
-        scions.append({"name": s["name"], "path": s["path"], "commit": s["commit"], "objects": os.path.join(src, "objects")})
-        if submodules_at(gitbin, wt, s["commit"]):
-            nested.append(s["path"])
-    if scions:
-        # the submodules' git directories into .git/modules, linked by relative paths, so they resolve at the
-        # original path inside the run
-        git(gitbin, dest, "submodule", "--quiet", "absorbgitdirs")
-    # check/1: every gitlink of the base's tree that has no checkout here at its commit, nested ones included (a
-    # clone checks out the first level only): a gate's result is no fact about a tree it did not see whole
-    top = gitlinks(gitbin, dest, base)
-    missing = ["."] if top is None else [p for p in top if p not in checked]     # ".": the base's tree, unlisted
-    for s in scions:
-        if s["path"] in checked:
-            inner = gitlinks(gitbin, os.path.join(dest, s["path"]), s["commit"])
-            missing += [s["path"]] if inner is None else [f"{s['path']}/{p}" for p in inner]
-    return {"base": base, "branch": name, "path": dest, "scions": scions, "nested": nested,
-            "objects": os.path.join(common, "objects"), "missing": sorted(missing)}
+        full = path + s["path"]
+        scions.append({"name": name + s["name"], "path": full, "commit": s["commit"], "objects": os.path.join(src, "objects")})
+        if not ok:
+            continue
+        checked.add(s["path"])
+        inner = gitlinks(gitbin, wt, s["commit"])
+        if inner is None:
+            missing.append(full)
+            continue
+        clone_submodules(gitbin, wt, s["commit"], src, full + "/", name + s["name"] + "/modules/", inner, scions,
+                         nested, missing)
+    left = [p for p in links if p not in checked]
+    missing += [path + p for p in left]
+    if left and path:
+        nested.append(path[:-1])
 
 
 def parse_size(s):

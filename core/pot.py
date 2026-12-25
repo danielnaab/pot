@@ -3124,8 +3124,7 @@ def check_fact(host, rundir, rid, plan, cinfo, sev, xev, interrupted):
 
 
 def clone_notes(report, cinfo):
-    """The startup line's clone parts: the base, and each scion whose own submodules a clone leaves out
-    (only the first level of submodules is cloned)."""
+    """The startup line's clone parts: the base."""
     if not cinfo:
         return
     report["notes"][:0] = [f"from {visible(cinfo['branch'])} ({cinfo['short']})"]
@@ -3306,7 +3305,7 @@ def run(host, root, context, flags, cmd):
             json.dump(launch, f)
         with open(os.path.join(rundir, "explain.txt"), "w") as f:
             f.write(C.explain_text(policy, report, root))
-            # X7: a clone leaves each scion's own submodules out (only the first level is cloned)
+            # X7: each scion with a submodule of its own the clone left out (the source never initialised it)
             for p_ in (cinfo or {}).get("nested") or []:
                 f.write(f"note       {p_}: its own submodules are not cloned\n")
         with open(os.path.join(rundir, "why.json"), "w") as f:
@@ -6047,7 +6046,7 @@ def fetch_back(host, rec, ev, rd):
                 refs += sorted(sp.split(":", 1)[1] for sp in specs)
     # the scions' commits, into each scion's own repository
     common = run_git(host, src, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
-    mods = CL.submodules_at(host.git, src, c["base"]) if scions else []
+    mods = CL.submodules_below(host.git, src, c["base"], common) if scions else []     # nested ones too (0.15.1)
     paths = set(scions) | {m["path"] for m in mods}
     try:
         with open(os.path.join(rd, "launch.json")) as f:

@@ -5,6 +5,19 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **A `pot dispatch` clone checks out nested submodules** (a submodule's own, at any depth), so a gate run with
+  `pot dispatch --recipe NAME` in a repository with nested submodules writes its [check/1](contracts/check-1.md) line
+  (0.15.0 refused it, `no_fact: "submodules missing"`). Each nested one is cloned from its parent's module folder in
+  your repository (`.git/modules/a/modules/b`) by the first level's rules: its gitlink only, on a detached `HEAD`, its
+  URLs without credentials, no hooks; its commits come back with `pot review ID --fetch`, into its own
+  `refs/remotes/pot-<id>/*`. One your repository never initialised (or only in a linked worktree), or whose gitlink
+  commit its module folder lacks, is still left out, and still refuses the line. runs/2's `clone.nested` and the
+  `its own submodules are not cloned` note now name only the submodules with such a submodule left out.
+
 ## v0.15.0 - 2026-12-24
 
 ### Added
