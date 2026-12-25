@@ -128,7 +128,7 @@ class FetchBack(Base):
         self.assertEqual(self.remote("sub", "detached"), c["refs/heads/detached"])
         self.assertEqual(self.remote("sub", "side"), c["refs/heads/side"])
 
-    def test_a_nested_scion_by_the_clones_record_with_its_parents_worktree_gone(self):
+    def nested_gone(self):
         """0.15.1: a nested scion's repository is the one the clone recorded (launch.json clone.scions, its name below
         .git/modules), not one git derives from the source's module dirs: those need the parent's worktree."""
         self.mark()
@@ -147,10 +147,21 @@ class FetchBack(Base):
             json.dump({"clone": {"base": self.base, "scions": [
                 {"name": "sub", "path": "sub", "commit": self.seed, "objects": "/x"},
                 {"name": "sub/modules/inner", "path": "sub/inner", "commit": seed, "objects": os.path.join(gd, "objects")}]}}, f)
+        return gd, c
+
+    def test_a_nested_scion_by_the_clones_record_with_its_parents_worktree_gone(self):
+        gd, c = self.nested_gone()
         refused, errs, fetched = self.fetch({"refs": {}, "scions": {"sub/inner": {"commits": [c[:12]], "tips": {"refs/pot/head": c}}}})
         self.assertIsNone(refused, errs)
         self.assertTrue(fetched, errs)
         self.assertEqual(git(gd, "--git-dir", gd, "--work-tree", gd, "rev-parse", "refs/remotes/pot-abcd/detached"), c)
+
+    def test_an_older_record_of_a_nested_scion_with_its_parents_worktree_gone(self):
+        # no tips: --fetch checks with rev-list in the module dir that every recorded commit came, as it fetched
+        gd, c = self.nested_gone()
+        refused, errs, fetched = self.fetch({"refs": {}, "scions": {"sub/inner": {"commits": [c[:12]]}}})
+        self.assertIsNone(refused, errs)
+        self.assertTrue(fetched, errs)
 
     def test_recorded_scions_take_sha1_and_sha256_ids(self):
         ok = [{"name": "a", "path": "a", "commit": "1" * 40}, {"name": "a/modules/b", "path": "a/b", "commit": "2" * 64}]

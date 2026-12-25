@@ -6106,7 +6106,8 @@ def fetch_back(host, rec, ev, rd):
             continue
         if tips is None:
             # an after event from before tips were recorded: the fetched refs must hold every commit it recorded
-            got = run_git(host, gd, "rev-list", *[sp.split(":", 1)[1] for sp in specs], "--not", m["commit"]).stdout.split()
+            got = run_git(host, gd, "--git-dir", gd, "--work-tree", gd, "rev-list", *[sp.split(":", 1)[1] for sp in specs],
+                          "--not", m["commit"]).stdout.split()
             lost = [x for x in rec_.get("commits") or [] if not any(g.startswith(str(x)) for g in got)]
             if lost:
                 failed.append(f"{path}: {len(lost)} of its commits are not in the run's staging ({', '.join(map(str, lost[:3]))})")
