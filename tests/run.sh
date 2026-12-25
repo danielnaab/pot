@@ -356,6 +356,15 @@ sec_kits() {
     <(sed 's/^    "version": "[^"]*"$/    "version": "0.15.0"/' "$ef") "$src/contracts/fixtures/exports-1/gate.json"
   expect "its producer is this pot" test "$(jq -r '"\(.producer.tool) \(.producer.version)"' "$ef")" = "pot $(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$src/core/pot.py")"
   expect "the producer's recipe is not an export" test "$(jq -c '[.exports[].name]' "$ef")" = '["gate","meeting-briefing"]'
+  # read-only evaluation (nix flake check --no-build, as tuteur ci check runs it) copies nothing into the store, so
+  # exportsFacts must read nothing through potSrc: a copy whose pot.py differs gives a potSrc no store holds yet
+  local ro=$work/pot-ro
+  mkdir -p "$ro" && tar -C "$pot" -cf - . | tar -C "$ro" -xf - && printf '# read-only probe %s\n' "$$-$RANDOM" >> "$ro/core/pot.py"
+  # shellcheck disable=SC2317 # run through ran
+  kfro() { nix eval --read-only --impure --raw --expr "let p = builtins.getFlake \"path:$ro\"; pkgs = p.inputs.nixpkgs.legacyPackages.$sys; in
+    (p.lib.pot.kitsFor { inherit pkgs; $1 }).exportsFacts" > "$2"; }
+  ran "kits: exportsFacts evaluates read-only, with potSrc not in the store" kfro "$gate" "$work/ro.json"
+  expect "and gives the same document" cmp -s "$work/ro.json" "$ef"
   expect "it is exports/1" valid contracts/exports-1.schema.json "$ef"
   ran "kits: a bundle of kit 1.3's recipes" kf "$gate"
   local gb && gb=$(tail -1 <<<"$out")

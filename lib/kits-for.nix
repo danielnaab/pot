@@ -22,7 +22,10 @@
 # The bundle: kit.json { version = 1; self; scions.<name>; protect; } (each kit a manifest that keeps its
 # `file`), bin/ (the tools) and closure (the store paths a run needs). compose.py validates it as it
 # builds, so a kit with an unknown field fails the producer's build, naming its file.
-{ potSrc }:
+# potVersion is pot's release, which flake.nix reads from core/pot.py as a plain path: never read through potSrc at
+# evaluation, which `nix flake check --no-build` (read-only: potSrc is not copied into the store) refuses on a
+# machine without the path, "path ... is not valid".
+{ potSrc, potVersion }:
 
 { pkgs, self ? null, scions ? { }, tools ? [ ], files ? [ ], recipes ? { } }:
 
@@ -235,9 +238,6 @@ let
     else if builtins.isList v then
       (if v == [ ] then "[]" else "[\n" + lib.concatMapStringsSep ",\n" (x: i + pretty i x) v + "\n" + ind + "]")
     else builtins.toJSON v;
-  # pot's release: VERSION in pot.py (AGENTS.md rule 4), read as flake.nix reads it
-  potVersion = builtins.head (builtins.match "VERSION = \"([^\"]+)\"" (lib.findFirst (lib.hasPrefix "VERSION = ")
-    (throw "pot.py: no VERSION line") (lib.splitString "\n" (builtins.readFile "${potSrc}/pot.py"))));
   exportsFacts = if kitRecipes == [ ] then ""
     else builtins.seq kitsJust (pretty "" {
       contract = "exports/1";
