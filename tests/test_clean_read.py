@@ -27,6 +27,11 @@ class CleanRead(unittest.TestCase):
     def test_write_access_keeps_it(self):
         self.assertFalse(pot.clean_read(CLEAN, {"access": "write"}))
 
+    def test_an_unknown_uncommitted_count_keeps_it(self):
+        # the look's git status failed (bwrap), or msb's status.txt never came back: None, or no count at all
+        self.assertFalse(pot.clean_read({**CLEAN, "uncommitted": None}, READ))
+        self.assertFalse(pot.clean_read({k: v for k, v in CLEAN.items() if k != "uncommitted"}, READ))
+
     def test_no_after_event_keeps_it(self):
         self.assertFalse(pot.clean_read(None, READ))
         self.assertFalse(pot.clean_read({"fetch_failed": "pending: pot runs a7a7"}, READ))
@@ -52,6 +57,7 @@ class DropClone(unittest.TestCase):
         with open(prog, "w") as f:
             f.write(f"#!{sys.executable} -I\n" + textwrap.dedent(f"""\
                 import sys
+                open({self.d + "/calls"!r}, "a").write(" ".join(sys.argv[1:-1]) + "\\n")
                 try:
                     sys.exit(int(open({self.d + "/cleanup-exit"!r}).read()))
                 except OSError:
@@ -59,9 +65,9 @@ class DropClone(unittest.TestCase):
                 """))
         os.chmod(prog, 0o755)
         self.host = types.SimpleNamespace(git=shutil.which("git") or "git", home=self.d, state=self.state,
-                                          root={"backends": {"bw": {"program": prog}}})
+                                          root={"backends": {"msb": {"program": prog}}})
         with open(os.path.join(self.rd, "log.jsonl"), "w") as f:
-            for e in ({"ev": "start", "mode": "clone", "backend": "bw", "time": "2026-12-25T10:00:00",
+            for e in ({"ev": "start", "mode": "clone", "backend": "msb", "time": "2026-12-25T10:00:00",
                        "clone": {"base": "0" * 40, "branch": "main"}},
                       {"ev": "exit", "status": 1, "time": "2026-12-25T10:01:00"}, CLEAN):
                 f.write(json.dumps(e) + "\n")
@@ -81,6 +87,30 @@ class DropClone(unittest.TestCase):
         rec, _ = pot.load_record(self.host, "c1ea", self.rd)
         self.assertEqual(rec["state"], "exited")
         self.assertTrue(rec["clone"]["discarded"])
+
+    def calls(self):
+        with open(os.path.join(self.d, "calls")) as f:
+            return f.read().splitlines()
+
+    def test_pots_own_discard_gives_plain_cleanup(self):
+        # never msb's cleanup --discard, which may remove a VM's uncollected commits
+        pot.drop_clone(self.host, "c1ea", self.rd, self.events(), "clean", discard=False)
+        self.assertEqual(self.calls(), ["cleanup"])
+
+    def test_the_persons_discard_gives_cleanup_discard(self):
+        pot.drop_clone(self.host, "c1ea", self.rd, self.events(), "person")
+        self.assertEqual(self.calls(), ["cleanup --discard"])
+
+    def test_a_live_runs_pins_keep_it(self):
+        # cleanup_run leaves a run whose pot still holds its placeholders' list: None, never False (which is 0)
+        import fcntl
+        fd = os.open(os.path.join(self.rd, pot.PINS_USED), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        _, why = pot.drop_clone(self.host, "c1ea", self.rd, self.events(), "clean", discard=False)
+        self.assertEqual(why, "it is still running")
+        self.assertTrue(os.path.isdir(os.path.join(self.rd, "clone")))
+        self.assertFalse(os.path.exists(os.path.join(self.d, "calls")))
 
     def test_kept_whole_when_the_cleanup_fails(self):
         with open(os.path.join(self.d, "cleanup-exit"), "w") as f:

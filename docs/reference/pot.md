@@ -490,10 +490,12 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   the run (`pot: run ID: its backend's run still holds it (pid N): pot review ID --discard once it ends`).
 - **Keeping clones.** A clone stays until `pot review ID --discard`, but for a read-only run's that left nothing in
   it: when the run's effective access was read and the host's look found no commits on any ref or in a submodule,
-  nothing uncommitted, no moved or new ref, no fetch failure and no ATTENTION item, pot discards the clone at the
-  run's end, whatever the command's exit status (a check's verdict is in its log and any check/1 note), as `pot
-  review ID --discard` would: the backend's cleanup first, the clone kept whole if it fails (the exit line then
-  says `the clone is kept until …: pot review ID --discard (not discarded: its backend's cleanup failed (exit 1))`).
+  no uncommitted files (a count of 0: a look that could not count them keeps the clone, since read access does not
+  make the clone read-only), no moved or new ref, no fetch failure and no ATTENTION item, pot discards the clone at
+  the run's end, whatever the command's exit status (a check's verdict is in its log and any check/1 note), by `pot
+  review ID --discard`'s steps: the backend's cleanup first (its plain `cleanup`, never msb's `cleanup --discard`,
+  which may remove a VM's uncollected commits), the clone kept whole if it fails (the exit line then says `the clone
+  is kept until …: pot review ID --discard (not discarded: its backend's cleanup failed (exit 1))`).
   Its log stays (`pot runs ID`), and its `discard` event says `why: "clean"`. A run that a reader recovered or left
   pending, or with write access, keeps its clone. Removing a clone never follows a link: a link
   in it is removed, never entered, so a folder it points to keeps its contents and mode. At each clone-mode start, `clones.keepDays`
