@@ -2531,7 +2531,7 @@ EOF
     local k3 && k3=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · .*/\1/p' <<<"$out" | tail -1)
     expect "K3: still flags (programs.pot)" test "$(rec "$k3" '.attention | index("root: pot.nix (programs.pot)")')" != null
   )
-  # a scion with submodules of its own: a clone holds only the first level, and says so
+  # a scion whose own submodule the source never initialised: the clone leaves it out, and says so
   prov nst && git_ -C "$work/src/nst" submodule add -q -- "$(url sbd)" deep 2>/dev/null && release nst v1.0.0
   by_hand nst && commit "nst"
   ran "dispatch: a scion with its own submodules" dl dispatch true
@@ -3207,6 +3207,16 @@ EOF
   gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
   expect "writes its line" test "$(git_ notes --ref "$note" show "$tree" | jq -c --arg r "$gid" 'select(.run == $r) | .outcome')" = '"pass"'
   expect "and its after event has no no_fact" jq -se 'map(select(.ev == "after"))[0] | has("no_fact") | not' "$work/nstate/runs/$gid/log.jsonl"
+  # a nested gitlink at a commit the source's module folder lacks: no checkout there, so no line
+  git_ -C "$work/src/nleaf" commit -q --allow-empty -m newer && git_ -C "$work/src/nleaf" push -q origin HEAD:refs/heads/main
+  git_ -C vendor/nmid update-index --cacheinfo "160000,$(git_ -C "$work/src/nleaf" rev-parse HEAD),leaf"
+  git_ -C vendor/nmid -c core.hooksPath=/dev/null commit -q -m "leaf moved" && commit "nmid moved"
+  tree=$(git_ rev-parse 'HEAD^{tree}')
+  ran "sibling: a gate where a nested gitlink is not in the source" nb_ dispatch --recipe gate
+  gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
+  refuse "writes no line" quiet git_ notes --ref "$note" show "$tree"
+  expect "and its after event says why" jq -se 'map(select(.ev == "after"))[0].no_fact == "submodules missing"' "$work/nstate/runs/$gid/log.jsonl"
+  git_ -C vendor/nmid/leaf fetch -q origin && git_ -C vendor/nmid/leaf checkout -q --detach FETCH_HEAD
 
   # H8: a read-only kit command runs in a root repository; a write run there is refused
   git_ clone -q --recurse-submodules "$c" "$work/nrr"

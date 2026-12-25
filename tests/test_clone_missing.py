@@ -155,6 +155,36 @@ class Missing(unittest.TestCase):
         self.assertEqual(info["missing"], ["a/inner"])
         self.assertEqual(info["nested"], ["a"])
 
+    def test_a_name_that_is_another_submodules_module_dir(self):
+        """a .gitmodules name is the run's content: one naming another scion's module directory (a/modules/inner, or
+        one under it) is left out, never cloned twice into one git directory (review round 1)."""
+        src = self.three()
+        git(src, "config", "-f", ".gitmodules", "submodule.a/modules/inner.path", "other")
+        git(src, "config", "-f", ".gitmodules", "submodule.a/modules/inner.url", "./x")
+        leaf = git(os.path.join(src, "a"), "rev-parse", "HEAD:inner")
+        git(src, "update-index", "--add", "--cacheinfo", f"160000,{leaf},other")
+        git(src, "add", ".gitmodules")
+        git(src, "commit", "-qm", "a name that is a's nested module dir")
+        info = self.clone(src)
+        self.assertEqual(info["missing"], ["other"])
+        self.assertEqual([s["name"] for s in info["scions"]], ["a", "a/modules/inner"])
+        self.assertTrue(os.path.isfile(os.path.join(info["path"], "a", "inner", ".git")))    # absorbed, a link
+
+    def test_a_failed_absorb_is_a_clone_error(self):
+        src = self.three()
+        real = CL.git
+        def fake(gitbin, cwd, *args, check=False):
+            if "absorbgitdirs" in args:
+                r = real(gitbin, cwd, "rev-parse", "--verify", "--quiet", "no-such-ref")
+                return r
+            return real(gitbin, cwd, *args, check=check)
+        CL.git = fake
+        try:
+            with self.assertRaises(CL.CloneError):
+                self.clone(src)
+        finally:
+            CL.git = real
+
     def test_nested_scions_keep_the_top_levels_restrictions(self):
         src = self.three()
         secret = "https://user:sekrit-token@forge.example/u/leaf.git?sig=sekrit-q#sekrit-f"
