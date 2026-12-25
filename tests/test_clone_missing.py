@@ -1,6 +1,6 @@
 """check/1 (0.15.0): a clone lists every gitlink of the base's tree it has no checkout of (clones.make_clone's
 `missing`): a submodule the source never checked out, a gitlink .gitmodules does not name, and each nested one the
-source never initialised: since 0.15.1 a clone checks out nested ones, at any depth, by the top level's rules).
+source never initialised (since 0.15.1 a clone checks out nested ones, at any depth, by the top level's rules).
 check_fact writes no line then (no_fact "submodules missing"). Needs git."""
 import os
 import shutil
