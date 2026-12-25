@@ -3201,7 +3201,7 @@ EOF
   prov nleaf && release nleaf v1.0.0
   prov nmid && git_ -C "$work/src/nmid" submodule add -q -- "$(url nleaf)" leaf && release nmid v1.0.0
   git_ submodule add -q -- "$(url nmid)" vendor/nmid && git_ submodule update -q --init --recursive -- vendor/nmid
-  commit "nested submodules"
+  git_ add -A && git_ -c core.hooksPath=/dev/null commit -q -m "nested submodules"     # host commits never run the hook
   tree=$(git_ rev-parse 'HEAD^{tree}')
   ran "sibling: a gate in a repository with nested submodules" nb_ dispatch --recipe gate
   gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
@@ -3210,14 +3210,15 @@ EOF
   # a nested gitlink at a commit the source's module folder lacks: no checkout there, so no line
   git_ -C "$work/src/nleaf" commit -q --allow-empty -m newer && git_ -C "$work/src/nleaf" push -q origin HEAD:refs/heads/main
   git_ -C vendor/nmid update-index --cacheinfo "160000,$(git_ -C "$work/src/nleaf" rev-parse HEAD),leaf"
-  git_ -C vendor/nmid -c core.hooksPath=/dev/null commit -q -m "leaf moved" && commit "nmid moved"
+  git_ -C vendor/nmid -c core.hooksPath=/dev/null commit -q -m "leaf moved"
+  git_ add -A && git_ -c core.hooksPath=/dev/null commit -q -m "nmid moved"
   tree=$(git_ rev-parse 'HEAD^{tree}')
   ran "sibling: a gate where a nested gitlink is not in the source" nb_ dispatch --recipe gate
   gid=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
   refuse "writes no line" quiet git_ notes --ref "$note" show "$tree"
   expect "and its after event says why" jq -se 'map(select(.ev == "after"))[0].no_fact == "submodules missing"' "$work/nstate/runs/$gid/log.jsonl"
   # every gitlink at a commit its remote has again, for the H8 clone below (--recurse-submodules)
-  git_ -C vendor/nmid/leaf fetch -q origin && git_ -C vendor/nmid/leaf checkout -q --detach FETCH_HEAD
+  git_ -C vendor/nmid/leaf fetch -q origin && git_ -C vendor/nmid/leaf checkout -q --detach origin/main
   git_ -C vendor/nmid push -q origin HEAD:refs/heads/main
 
   # H8: a read-only kit command runs in a root repository; a write run there is refused

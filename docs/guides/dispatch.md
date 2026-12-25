@@ -33,7 +33,8 @@ root repository such as `~/.workstation`. The terms are in [pot](../reference/po
    ```
 
    The submodules your repository has initialised are cloned, nested ones too; `pot runs ID` and `pot review ID` note
-   each submodule with a submodule of its own that is left out (one your repository never initialised).
+   each submodule with a submodule of its own that is left out (one your repository never initialised, or whose
+   commit its module folder lacks).
 
    When it ends, the exit line counts its commits on each branch it moved, and in each submodule:
    `pot: run 1ac1 · 1 commit on main: pot review 1ac1, then pot review 1ac1 --fetch`.

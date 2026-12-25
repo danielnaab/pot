@@ -3306,7 +3306,7 @@ def run(host, root, context, flags, cmd):
             json.dump(launch, f)
         with open(os.path.join(rundir, "explain.txt"), "w") as f:
             f.write(C.explain_text(policy, report, root))
-            # X7: each scion with a submodule of its own the clone left out (the source never initialised it)
+            # X7: each scion with a submodule of its own the clone left out (clones.clone_submodules)
             for p_ in (cinfo or {}).get("nested") or []:
                 f.write(f"note       {p_}: its own submodules are not cloned\n")
         with open(os.path.join(rundir, "why.json"), "w") as f:

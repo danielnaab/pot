@@ -2297,8 +2297,8 @@ The notes:
   unverified and its grant does not apply` ([What pot checks at start](#what-pot-checks-at-start));
 - each accepted [edge move](#edge-moves): `edge move to pot main@0123456789ab, signed by agent@host (potting-shed)`
   (release moves are in `pot explain` alone);
-- in clone mode, each submodule with a submodule of its own that was not cloned (your repository never initialised
-  it): `nix/agent-tools/.scions/notebook-kit: its own submodules are not cloned`;
+- in clone mode, each submodule with a submodule of its own that was not cloned (not initialised in your repository,
+  or at a commit its module folder lacks; see [dispatch](#dispatch)): `nix/agent-tools/.scions/notebook-kit: its own submodules are not cloned`;
 - a run that would get the resource scope where user systemd is missing: `no resource limits (no user systemd: pot
   doctor)`. Over the clones' size cap, a line of its own names the oldest runs in review ([dispatch](#dispatch)).
 

@@ -43,8 +43,9 @@ Only for a result that is a fact about the tree:
   is the same commit when the run ends. A `pot dispatch` run's clone holds no change at its base, but it checks out
   only the submodules initialised in the repository's main git dir (nested ones at any depth since 0.15.1, each from
   its parent's module directory): a submodule with no checkout in the clone (one never initialised in the
-  repository's main git dir, including one initialised only in a linked worktree, or one whose gitlink commit its
-  module directory lacks, nested ones included) refuses the line, as does a run that moved `HEAD`. Before 0.15.1
+  repository's main git dir, including one initialised only in a linked worktree, one whose gitlink commit its
+  module directory lacks, or one left out for a `.gitmodules` name that is another's module directory, nested ones
+  included) refuses the line, as does a run that moved `HEAD`. Before 0.15.1
   the clone checked out the first level only, so a repository with nested submodules got no check/1 line;
 - the run ended with an `exit` event in [runs/2](runs-2.md), its command started, and nothing interrupted it: pot
   passed it no hang-up or `SIGTERM` (a closed pane is not a verdict), and no ^C (`SIGINT`) ended it.
@@ -57,7 +58,7 @@ and runs/2's `after` event, logged after pot's attempt, gains `no_fact`:
 | `dirty` | the workspace was not clean at the start (never a clone's) |
 | `interrupted` | pot passed the run a hang-up or `SIGTERM`, or a ^C ended it: pot got `SIGINT`, or the command ended of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGKILL` (an OOM kill too) or `SIGTERM` (129, 130, 131, 137, 143): a killed command is no verdict. At a terminal the run is its own foreground group, so the command gets the ^C, not pot: a command that catches it and exits with another status is read as its own exit |
 | `not started` | the backend failed before it started the sandbox, or the command could not be run (126, 127) |
-| `submodules missing` | a submodule with no checkout in the clone, at any depth (one never initialised in the repository's main git dir, including one initialised only in a linked worktree, or one whose gitlink commit its module directory lacks; before 0.15.1, any nested one), or a tree pot could not list |
+| `submodules missing` | a submodule with no checkout in the clone, at any depth (one never initialised in the repository's main git dir, including one initialised only in a linked worktree, one whose gitlink commit its module directory lacks, or one left out for its name; before 0.15.1, any nested one), or a tree pot could not list |
 | `head unknown` | the backend cannot report the clone's `HEAD` when the run ends |
 | `head moved` | the clone's `HEAD` is not the base when the run ends |
 | `write failed` | pot could not write the note (it also says why on stderr), or the run's `after` was completed later by a reader (pot writes a note only at the run's own end) |
