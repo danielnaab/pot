@@ -229,8 +229,9 @@ def clone_submodules(gitbin, repo, commit, gitdir, path, name, chain, links, sci
             continue
         if s.get("url"):
             git(gitbin, wt, "remote", "add", "origin", without_credentials(s["url"]))
-        ok = (git(gitbin, wt, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", src,
-                  s["commit"]).returncode == 0
+        # --update-shallow: from a shallow module dir the commit comes with its shallow roots, so git can read it
+        ok = (git(gitbin, wt, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                  "--update-shallow", src, s["commit"]).returncode == 0
               and git(gitbin, wt, "checkout", "-q", "--detach", s["commit"]).returncode == 0)
         full = path + s["path"]
         scions.append({"name": own, "path": full, "commit": s["commit"], "objects": os.path.join(src, "objects")})

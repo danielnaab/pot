@@ -202,6 +202,34 @@ class Missing(unittest.TestCase):
         finally:
             CL.git = real
 
+    def shallow_src(self):
+        """a source whose submodule a is shallow (git submodule add --depth 1), a's own submodule inner shallow too."""
+        leaf = self.repo("leaf")
+        git(leaf, "commit", "-q", "--allow-empty", "-m", "leaf 2")
+        mid = self.repo("mid", sub=leaf)
+        git(mid, "commit", "-q", "--allow-empty", "-m", "mid 2")
+        src = os.path.join(self.d, "src")
+        git(self.d, "init", "-q", "-b", "main", src)
+        git(src, "submodule", "add", "-q", "--depth", "1", "file://" + mid, "a")
+        a = os.path.join(src, "a")
+        git(a, "submodule", "init", "-q")
+        git(a, "config", "submodule.inner.url", "file://" + leaf)      # a local path would ignore --depth
+        git(a, "submodule", "update", "-q", "--depth", "1")
+        git(src, "commit", "-qm", "base")
+        for m in (("a",), ("a", "modules", "inner")):
+            self.assertTrue(os.path.isfile(os.path.join(src, ".git", "modules", *m, "shallow")))
+        return src
+
+    def test_a_shallow_submodule_is_a_shallow_clone_git_can_read(self):
+        info = self.clone(self.shallow_src())
+        self.assertEqual(info["missing"], [])
+        for rel in ("a", "a/inner"):
+            wt = os.path.join(info["path"], rel)
+            self.assertEqual(git(wt, "rev-parse", "--is-shallow-repository"), "true", rel)
+            git(wt, "log", "--oneline")
+            git(wt, "fsck", "--no-progress")
+            git(wt, "gc", "-q")
+
     def test_nested_scions_keep_the_top_levels_restrictions(self):
         src = self.three()
         secret = "https://user:sekrit-token@forge.example/u/leaf.git?sig=sekrit-q#sekrit-f"
