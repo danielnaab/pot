@@ -33,6 +33,7 @@ import pins as P  # noqa: E402
 import status as ST  # noqa: E402
 import fg as F  # noqa: E402
 import facts as FX  # noqa: E402
+import sign as SG  # noqa: E402
 
 # pot's version, set here alone (CHANGELOG.md names it; pot doctor prints it; pot init pins it), and the flake
 # reference pot init's root takes pot from (POT_INIT_URL replaces the whole reference, tag included)
@@ -2438,6 +2439,8 @@ def startup_line(policy, report, ws, root):
         parts.append(f"{policy['backend']['name']} lacks {' '.join(lacks)}")
     for kid, r in report["noBinding"]:
         parts.append(f"{r.canonical.replace('capability ', '')}: no binding")
+    for kid, r, why in report.get("notHere") or []:
+        parts.append(why)
     if policy["access"] != C.resolve_context(root, ctx["name"])["access"]:
         parts.append(f"access {policy['access']}")
     once = [f"{f} {v}" for f, v in report["oneRun"] if f != "--access"]
@@ -2607,7 +2610,7 @@ def scope_for(host, root, ctx, flags, detach):
 
 
 # v2.20.1: children.sock too; under Seatbelt (a TCP proxy) a run with no git binding has no other
-RUN_SOCKETS = ("children.sock", "proxy.sock", "relay.sock", "git.sock", "nix.sock")
+RUN_SOCKETS = ("children.sock", "proxy.sock", "relay.sock", "git.sock", "sign.sock", "nix.sock")
 
 
 def helpers_alive(rd):
@@ -3963,6 +3966,7 @@ def after_event(bprog, rundir, recovered=False, fact=None):
         ev = {"ev": "after", "by": "host", "error": a.stderr.strip(), "fetch_failed": visible(f"the host's look failed ({why})")[:300]}
     if a.stderr.strip():
         err(a.stderr.strip())
+    host_signed(rundir, ev)
     for e in net_events(ev):
         log(rundir, e)
     if recovered:
@@ -3979,6 +3983,35 @@ def after_event(bprog, rundir, recovered=False, fact=None):
             signal.signal(signal.SIGINT, was)
     log(rundir, ev)
     return ev
+
+
+SIGNED_LOG = "signed.jsonl"     # git.sign's broker's log of the commits it signed (0.17.0)
+
+
+def host_signed(rundir, ev):
+    """git.sign (0.17.0): a run whose broker signed for it has its log, RUNDIR/signed.jsonl (host-written, never
+    through a link); then the after event gains `signed`, the ids the host signed, and a commit counts as unsigned
+    unless its id is there (a signature from anywhere else is not the host's). No log, no change."""
+    try:
+        fd = os.open(os.path.join(rundir, SIGNED_LOG), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except OSError:
+        ev["signed"] = []
+    else:
+        with os.fdopen(fd) as f:
+            ids = []
+            for line in f.read(64 << 20).splitlines():
+                try:
+                    c = json.loads(line).get("commit")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(c, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", c) and c not in ids:
+                    ids.append(c)
+            ev["signed"] = ids
+    short = {c[:12] for c in ev["signed"]}
+    if isinstance(ev.get("commits"), list):
+        ev["unsigned"] = sum(1 for c in ev["commits"] if c[:12] not in short)
 
 
 def recovered_fact(events):
@@ -6418,6 +6451,17 @@ def doctor(host, root, rootjson, as_json=False):
                 else:
                     t = (f"key file {sp(key['file'])}" if key.get("file") else "ssh") + " (not the ssh agent)"
                 blines.append((False, f"{name}: {t}", bj))
+            elif cap == "git.sign":
+                # 0.17.0: the relay signs with the key the binding names; the run's gitconfig names its public key
+                key = cfg.get("key") if isinstance(cfg.get("key"), dict) else {}
+                pub = key.get("public") or (key["file"] + ".pub" if key.get("file") else None)
+                literal = bool(pub) and pub.startswith(SG.SSH_KEY_TYPES)
+                found = literal or (bool(pub) and os.path.exists(C.expand(pub, host.home)))
+                if not found:
+                    bj["fix"] = "key.file with its .pub beside it, or key.agent = true with key.public"
+                t = (f"key file {sp(key['file'])}" if key.get("file") else "ssh agent") + \
+                    (", public key " + ("given" if literal else sp(pub)) if found else ": no public key, so runs with it stop")
+                blines.append((not found, f"{name}: {t}", bj))
             elif cap == "nix":
                 nx = shutil.which("nix")
                 # msb network review 5, finding 2: the relay needs the root's opt-in (nix_untrusted)

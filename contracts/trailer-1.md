@@ -55,6 +55,11 @@ trailer.
   write any `Pot-Run:` it likes, or none. What ties a commit to a run is the run's `after` event, which the host
   writes ([runs/2](runs-2.md): a clone run's `clone`, a `pot host` run's `commits`). A reader that needs proof
   looks the id up with `pot runs ID --json` on the machine that ran it.
+- **Checked by the host, for a commit the host signed (since 0.17.0).** A run with the `git.sign` capability has
+  its commits signed by the host's relay, which signs only a commit whose first `Pot-Run:` value, read with git's
+  own parser on the host, is that run's id ([git.sign](../docs/reference/pot.md#capabilities)). For such a commit,
+  its signature by the root's signing key, and its id in the run's `after` event's `signed`, the trailer is evidence
+  the host checked, not the run's claim alone. Every other commit's trailer stays a claim.
 - **Not unique across machines.** An id is unique in one pot state folder, not between machines.
 - **Absent is not "no run".** An editor's commit, a commit under an older git, and a commit made outside pot have
   none.
@@ -74,6 +79,7 @@ without its trailer it writes the fixture back, and every value validates agains
 ## Sources
 
 - [core/pot.py](../core/pot.py): `trailer`, and the run's `~/.gitconfig` that wires it
+- [core/broker.py](../core/broker.py): git.sign's relay, which reads the trailer before it signs
 - [tests/test_v2210.py](../tests/test_v2210.py): when the trailer is added and when it is not
 - [tests/run.sh](../tests/run.sh): the `contracts` section
 - [pot's reference: trailer](../docs/reference/pot.md#trailer)

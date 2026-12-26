@@ -1050,6 +1050,7 @@
           "enum": [
             "status.relay",
             "git.fetch",
+            "git.sign",
             "credential",
             "mcp",
             "nix"
@@ -1069,6 +1070,7 @@
           "enum": [
             "/run/pot/relay.sock",
             "/run/pot/git.sock",
+            "/run/pot/sign.sock",
             "/run/pot/nix.sock"
           ]
         },
@@ -1083,12 +1085,15 @@
         },
         "key": {
           "type": "object",
-          "description": "The root's binding key, as the root wrote it: { agent: true } or { file: \"~/…\" }.",
+          "description": "The root's binding key, as the root wrote it: { agent: true } or { file: \"~/…\" }; for git.sign, { agent: true, public } (public: the public key, or a file that holds it) or { file } (its .pub beside it).",
           "properties": {
             "agent": {
               "type": "boolean"
             },
             "file": {
+              "type": "string"
+            },
+            "public": {
               "type": "string"
             }
           }
@@ -1179,6 +1184,27 @@
             "properties": {
               "socket": {
                 "const": "/run/pot/git.sock"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "capability": {
+                "const": "git.sign"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "socket",
+              "see",
+              "key"
+            ],
+            "properties": {
+              "socket": {
+                "const": "/run/pot/sign.sock"
               }
             }
           }

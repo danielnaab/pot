@@ -455,7 +455,7 @@ def prepare(cfg, rundir, print_cmd=False):
     with open(os.path.join(rundir, "hidden.txt"), "w") as f:
         f.write("".join(i["value"] + "\n" for i in B.eff(policy, "hidden")))
     with open(os.path.join(rundir, "gitconfig"), "w") as f:
-        f.write(B.gitconfig_text(launch))
+        f.write(B.gitconfig_text(launch, policy))
     link(runhome, ".pot-hidden", os.path.join(rundir, "hidden.txt"), made)
     if not view and not os.path.lexists(os.path.join(runhome, ".gitconfig")):
         link(runhome, ".gitconfig", os.path.join(rundir, "gitconfig"), made)
