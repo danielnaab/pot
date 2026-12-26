@@ -150,8 +150,34 @@ def workspace_name(rec):
     return " ".join(x.get("name") or os.path.basename(x["path"]) for x in w) if w else "-"
 
 
-def record(rid, events, alive):
-    """The runs/2 record of run RID. alive(start event) says whether its process still runs."""
+SIGNED_LOG = "signed.jsonl"     # git.sign's broker's log of the commits it signed (0.17.0), in the run folder
+
+
+def read_signed(rundir):
+    """git.sign's log in RUNDIR, host-written, never through a link: the full ids, in order, each once. None when there
+    is none (no git.sign binding); [] when it can't be read. A line that is not whole JSON (the broker still writing
+    it) is left out."""
+    try:
+        fd = os.open(os.path.join(rundir, SIGNED_LOG), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return []
+    ids = []
+    with os.fdopen(fd, "rb") as f:
+        for line in f.read(64 << 20).splitlines():
+            try:
+                c = json.loads(line).get("commit")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(c, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", c) and c not in ids:
+                ids.append(c)
+    return ids
+
+
+def record(rid, events, alive, rundir=None):
+    """The runs/2 record of run RID. alive(start event) says whether its process still runs. RUNDIR, its folder: the
+    git.sign log, read live until the run has an after event."""
     s = first(events, "start") or {}
     ex = last(events, "exit")
     stop = last(events, "stop")
@@ -197,7 +223,19 @@ def record(rid, events, alive):
         **({"killed": (ex or {})["killed"]} if (ex or {}).get("killed") == "caller" else {}),
         # v2.21.0 (R0.5): a pot host run's commits on HEAD, with their signatures (its after look)
         **({"commits": (af or {}).get("signatures") or []} if mode == "none" and af else {}),
+        # 0.17.0: the commits the host's relay signed for it (git.sign): the after event's, else its live log; absent
+        # without the binding
+        **signed_of(af, rundir),
     }
+
+
+def signed_of(af, rundir):
+    """The record's `signed`: the after event's when there is one (absent there: no binding), else the run folder's
+    live log (absent: no binding)."""
+    if af is not None:
+        return {"signed": list(af["signed"])} if isinstance(af.get("signed"), list) else {}
+    got = read_signed(rundir) if rundir else None
+    return {} if got is None else {"signed": got}
 
 
 DUR = re.compile(r"([0-9]+)([mhd])")

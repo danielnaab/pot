@@ -2244,7 +2244,9 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
   `ended      unknown: pot ended without an exit (killed or crashed)`; `clone` (the base, commits, unsigned, size,
   `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files: `N uncommitted (they stay in the clone)`, or
 for an msb run `(discarded with the VM)`), for a `pot host` run `commits    N on HEAD
-  · M fetched · pot runs ID --json` (and `note       fetched commits not told apart (no reflog for REF)`), a `note`
+  · M fetched · pot runs ID --json` (and `note       fetched commits not told apart (no reflog for REF)`), for a
+  run with [`git.sign`](#capabilities) (since 0.17.0) `signed     N commits by the host (git.sign) · pot runs ID
+  --json` (or `none yet`), a `note`
   row for each submodule with a submodule of its own that was not cloned, `attention`, and `next` (for review,
   `pot review ID · pot review ID --fetch`, or after a failed staging with nothing staged `pot review ID · pot review ID --discard (the staging fetch failed: nothing to fetch)`; for stopped, the fix):
 
@@ -2259,7 +2261,12 @@ for an msb run `(discarded with the VM)`), for a `pot host` run `commits    N on
   ```
 
   An unknown id: `pot runs: no run ffff in pot's state (pot runs lists them)` (exit 1).
-- **`--json`** prints one record on one line, or `{ "version": 2, "runs": [ … ] }`.
+- **`--json`** prints one record on one line, or `{ "version": 2, "runs": [ … ] }`. Since 0.17.0 a record of a run
+  with the `git.sign` binding has `signed`: the full ids of the commits the host's relay signed for it, in order,
+  read from its log as they are signed while the run has no `after` event (a run still alive, such as a worker a lead
+  finishes the branch of), then from its `after` event. It is absent, not empty, for a run without the binding, and
+  `[]` for one with the binding and nothing signed yet. A lead checks a branch's commits against it before taking
+  them as host-signed.
 - **`--follow`:** `pot runs ID --follow` prints the run's events as they come, as lines `HH:MM:SS start CONTEXT
   ARGV`, `HH:MM:SS exit S`, `after N commits` (`(recovered)` when pot completed it later), `HH:MM:SS stopped (125,
   REASON)` and `denied HOST:PORT (Nx)`, until it ends, and exits with its status: 125 when it stopped, 1 when it was

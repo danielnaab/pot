@@ -25,7 +25,9 @@ v2.14.0's `sandbox` on).
   knows, or one bit of existence, bounded by the 100-refusal and 1000-signature caps, until host git's `cat-file`
   runs in a sandbox that mounts only the run's repository.
   pot never reads the private key, and it never enters the run. The run's `after` event gains `signed`, the ids the
-  host signed (runs/2: a key a log's event may gain); a commit counts as unsigned unless its id is there, so the
+  host signed (runs/2: a key a log's event may gain), and so does the runs/2 record, `pot runs ID --json` (read live
+  from the run's log while it runs, so a lead can check a live worker's branch; absent without the binding; `pot runs
+  ID` counts them); a commit counts as unsigned unless its id is there, so the
   exit line's re-signing hint and `pot review --fetch`'s `sign:` line drop for commits the host signed. For such a
   commit, trailer/1's `Pot-Run:` is one the host checked. policy.json/1 gains the values `git.sign` and
   `/run/pot/sign.sock`. Bubblewrap and Seatbelt; under the container and msb backends the capability is not

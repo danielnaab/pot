@@ -111,6 +111,7 @@ lock is still held, the record is `running` with `recovering: true`.
 | `stop` | object or `null` | for `stopped`: `{ reason, kits, fix, grantedSince }` |
 | `recovering` | `true`, or absent | another pot is completing the run's staging (its `recover.lock`), still after a reader's 15-second wait, or the run's backend said its `after` is not final (exit 75: busy, or a recovery it can retry; no `after` event yet, and `pot runs ID` shows the backend's line): the state is `running` until a reader completes it, or `pot review ID --discard` |
 | `commits` | list, or absent | since v2.21.0, a `pot host` run's (mode `none`) only: its `after` event's `signatures`, each `{ commit, status, signer, key, subject }` |
+| `signed` | list of strings, or absent | since 0.17.0, a run with the `git.sign` binding only: the full ids (40 or 64 hex digits) of the commits the host's relay signed for it, in order. From its `after` event's `signed` once there is one; before that (the run alive, or its `after` not yet written), read live from the run folder's log, which the host writes, a line not yet whole left out. Absent for a run without the binding (so absent and `[ ]`, bound with nothing signed, differ) |
 | `clone` | object or `null` | in clone mode: the `base` commit and `branch`, `commits` and `unsigned`, `submoduleCommits`, `nested` (the scions whose own submodules were not cloned), `fetchFailed` (the after event's `fetch_failed`, else `null`), the moved `refs`, `uncommitted` files left in the clone (for a run whose `start` names backend `msb`, left on the run's VM disk, which is discarded with the VM: counted, never kept), its `size`, when it was `fetched` or `discarded`, `keptUntil`, and, since v2.19.1, `agentConfig` (the after event's `agent_config`; `[ ]` when none) |
 | `attention` | list of strings | what the host's look found, as `pot review` shows it: `N unsigned` (when the host signs, until fetched), `root: …` or `root changed`, `host-run: …`, `repo kit: …`, `gitlinks: …`, `N new git metadata paths`, `N denied: …`, `fetch failed: …`; since 0.10.0, for a `pot host` run, `N bad signatures` and `unknown signer KEY` (one per key), never for a fetched commit. Never a bare commit count. |
 
@@ -133,7 +134,10 @@ Both read the logs again every half second.
 ## Schema and fixtures
 
 - [runs-2.schema.json](runs-2.schema.json) is a list (`{ "version": 2, "runs": [ … ] }`) or one record. A record's
-  fields are closed (`additionalProperties: false`): a new field is runs/3. It accepts the records that this pot
+  fields are closed (`additionalProperties: false`): a new field is runs/3, but for the kind the contracts allow
+  within a version, an optional field that a reader ignoring it could only run narrower for ([How a contract
+  changes](README.md#how-a-contract-changes)): since 0.17.0, `signed` (a reader that ignores it credits no commit as
+  host-signed). It accepts the records that this pot
   computes from older logs too (`command` without `typed`, or `null`; v2.18.0's `parent`, `via` and `killed`),
   since `pot runs --all` reads every log still in pot's state.
 - [runs-2.event.schema.json](runs-2.event.schema.json) is one line of a run's log. Every event needs `ev` and `by`;

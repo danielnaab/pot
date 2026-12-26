@@ -3985,9 +3985,6 @@ def after_event(bprog, rundir, recovered=False, fact=None):
     return ev
 
 
-SIGNED_LOG = "signed.jsonl"     # git.sign's broker's log of the commits it signed (0.17.0)
-
-
 def host_signed(rundir, ev):
     """git.sign (0.17.0): a run whose broker signed for it has its log, RUNDIR/signed.jsonl (host-written, never
     through a link); then the after event gains `signed`, the ids the host signed, and a commit counts as unsigned
@@ -3995,28 +3992,25 @@ def host_signed(rundir, ev):
     `commit_ids`, which pot reads and never logs (review of PR #59, finding 7); a look without them credits nothing.
     No log, no change but commit_ids gone."""
     full = ev.pop("commit_ids", None)
-    try:
-        fd = os.open(os.path.join(rundir, SIGNED_LOG), os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
+    got = R.read_signed(rundir)
+    if got is None:
         return
-    except OSError:
-        ev["signed"] = []
-    else:
-        with os.fdopen(fd) as f:
-            ids = []
-            for line in f.read(64 << 20).splitlines():
-                try:
-                    c = json.loads(line).get("commit")
-                except (ValueError, AttributeError):
-                    continue
-                if isinstance(c, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", c) and c not in ids:
-                    ids.append(c)
-            ev["signed"] = ids
+    ev["signed"] = got
     signed = set(ev["signed"])
     if isinstance(full, list):
         ev["unsigned"] = sum(1 for c in full if c not in signed)
     elif isinstance(ev.get("commits"), list):
         ev["unsigned"] = len(ev["commits"])
+
+
+def signed_line(rec):
+    """pot runs ID's line for git.sign's signed commits (the record's `signed`), None without the binding."""
+    if "signed" not in rec:
+        return None
+    n = len(rec["signed"])
+    if not n:
+        return "signed     none yet by the host (git.sign)"
+    return f"signed     {n} commit{'s' if n != 1 else ''} by the host (git.sign) · pot runs {rec['id']} --json"
 
 
 def recovered_fact(events):
@@ -5619,7 +5613,7 @@ def load_record(host, rid, rundir, recover=True):
                     os.close(fd)
             ev = R.read_log(lf)
             recovering = (not got or busy) and R.needs_after(ev, R.process_alive)
-    rec = R.record(rid, ev, R.process_alive)
+    rec = R.record(rid, ev, R.process_alive, rundir)
     if recovering:
         rec.update(state="running", lost=False, recovering=True)
     if rec["state"] == "stopped" and rec["stop"]:
@@ -5786,6 +5780,9 @@ def record_text(rec, ev, rd=None, review=False):
         if af.get("no_reflog"):
             lines.append("note       fetched commits not told apart (no reflog for "
                          + visible(", ".join(af["no_reflog"][:3])) + ")")
+    sl = signed_line(rec)
+    if sl:
+        lines.append(sl)
     for p_ in (c or {}).get("nested") or []:
         lines.append(f"note       {p_}: its own submodules are not cloned")
     if rec.get("recovering"):
