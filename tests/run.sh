@@ -1069,7 +1069,7 @@ FAKE
 
   # S: git.sign (0.17.0): the host's relay signs the run's own commits as it makes them, with the binding's key (made
   # here); a commit naming another run, and a tag, are refused, and git fails them; the key is hidden from the run
-  local osh && osh=$(nix build --no-link --print-out-paths "$np#openssh")/bin
+  local osh && osh=$(nix build --no-link --print-out-paths "$np#openssh^out")/bin
   rm -f "$work/sbsign" "$work/sbsign.pub" && "$osh/ssh-keygen" -q -t ed25519 -N '' -C pot-test -f "$work/sbsign"
   printf 'test@example.com namespaces="git" %s\n' "$(cat "$work/sbsign.pub")" > "$work/sbsigners"
   ran "pot: pot grant signer" tty_ $'y\n' "$work/sbr/bin/pot" grant signer
