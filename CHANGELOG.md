@@ -20,7 +20,10 @@ v2.14.0's `sandbox` on).
   as its object folder was when the run started (no link) and with no object alternates at all, and at most 1000 a
   run; after 100 refusals, and past 4 connections at once, it answers busy, and a connection idle for 30 seconds is
   closed. Each refusal fails the commit with its reason and goes
-  to the run's denials.
+  to the run's denials. A race remains: the run can watch its own object folder (inotify) and so time a link
+  swapped in and out between the broker's checks; each win is at most one commit over an object whose id it already
+  knows, or one bit of existence, bounded by the 100-refusal and 1000-signature caps, until host git's `cat-file`
+  runs in a sandbox that mounts only the run's repository.
   pot never reads the private key, and it never enters the run. The run's `after` event gains `signed`, the ids the
   host signed (runs/2: a key a log's event may gain); a commit counts as unsigned unless its id is there, so the
   exit line's re-signing hint and `pot review --fetch`'s `sign:` line drop for commits the host signed. For such a

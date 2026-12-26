@@ -1024,10 +1024,11 @@ does not know is an error.
      file of an id asked for (`… the run's repository's objects folder holds a link (pack/pack-….pack)`). A
      workspace that borrows objects can't use `git.sign`.
      **What remains:** a race. A link swapped in and swapped back out between the before and the after checks is
-     not seen. Under bubblewrap the run can't see the host's git (its own pid namespace), so it races blind; each
-     miss is a refusal that counts toward the cap of 100; and a win gets at most one commit signed over an object
-     whose id the run already knows, or tells it one bit (whether that object exists somewhere it pointed). A later
-     fix runs host git's `cat-file` under a sandbox that mounts only the run's repository.
+     not seen. Its own pid namespace hides host git's processes from the run, but not their file activity: the run
+     owns its object folder and can watch it (inotify), and so time the swap. Each win is still at most one commit
+     signed over an object whose id the run already knows, or one bit (whether that object exists somewhere it
+     pointed), bounded by the caps of 100 refusals and 1000 signatures. The real fix is host git's `cat-file` in a
+     sandbox that mounts only the run's repository.
   6. **At most 1000 signatures** a run: then `… busy: the run has had 1000 commits signed, its cap`. A rebase of a
      long branch fits. Refused requests start host git too: after 100 of them every request is `… busy: the run has
      had 100 signing requests refused, its cap`; and at most 4 signing connections are open at once, another

@@ -335,9 +335,10 @@ Costs accepted and options refused:
   finding 2, and its re-review). A snapshot at the start would trust what an earlier run in the same workspace
   planted (pot pins `.git/info`, not `objects/info`), and no repository of Daniel's uses alternates, so a workspace
   that borrows objects can't use `git.sign`. A link swapped in and out between the before and after checks still
-  races them: blind under bubblewrap's pid namespace, each miss counted toward the refusal cap, a win worth one
-  commit over an object whose id the run already knows, or one bit of existence. Running host git's `cat-file`
-  under a sandbox that mounts only the run's repository would close it; that, and pinning `objects/info`, change
+  races them: the pid namespace hides host git's processes, not its file activity, so the run can watch its own
+  object folder (inotify) and time the swap. Each win is still at most one commit over an object whose id the run
+  already knows, or one bit of existence, bounded by the 100-refusal and 1000-signature caps. The real fix is host
+  git's `cat-file` in a sandbox that mounts only the run's repository; that, and pinning `objects/info`, change
   sandbox policy, so they wait for their own change.
 - **No `encoding` header,** not even a UTF-8 spelling: git log re-encodes a message from it before readers parse its
   trailers, and the host checks raw bytes (review of PR #59, finding 1). git writes none for UTF-8, so nothing pot's
