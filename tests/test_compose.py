@@ -569,7 +569,8 @@ class Compose(unittest.TestCase):
         self.assertEqual(p["bindings"], [])
 
     def test_git_sign_binding_needs_a_key(self):
-        for key in ({}, {"agent": True}, {"file": "~/k", "agent": True}):
+        # review of PR #59, finding 5: key.file with key.public too is refused (which public key would be a guess)
+        for key in ({}, {"agent": True}, {"file": "~/k", "agent": True}, {"file": "~/k", "public": "ssh-ed25519 AAAA"}):
             r = root(kits={"d": {"requests": {"capabilities": [{"name": "git.sign"}]}}}, contexts={"work": {"include": ["d"]}},
                      bindings={"git.sign": {"*": {"key": key}}})
             with self.subTest(key=key), self.assertRaisesRegex(C.Refusal, 'bindings.git.sign."\\*" needs key.file, or key.agent = true with key.public'):

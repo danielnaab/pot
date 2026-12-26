@@ -63,7 +63,7 @@ class Parse(unittest.TestCase):
     T, P = "a" * 40, "b" * 40
 
     def test_a_commit(self):
-        c = S.parse_commit(commit_buf(self.T, [self.P, "c" * 40], extra="encoding ISO-8859-1\n"))
+        c = S.parse_commit(commit_buf(self.T, [self.P, "c" * 40]))
         self.assertEqual((c["tree"], c["parents"], c["algo"]), (self.T, [self.P, "c" * 40], "sha1"))
         self.assertEqual((c["committer"]["name"], c["committer"]["email"]), (NAME, EMAIL))
         self.assertEqual(c["message"], f"Fix the parser\n\nPot-Run: {RUN}\n".encode())
@@ -84,7 +84,7 @@ class Parse(unittest.TestCase):
     def test_other_headers_are_refused(self):
         self.refused(commit_buf(self.T, extra="mergetag object x\n"), "a header pot does not sign: mergetag")
         self.refused(commit_buf(self.T, extra=" continued\n"), "other than a commit object")
-        self.refused(commit_buf(self.T, extra="encoding a\nencoding b\n"), "other than a commit object")
+        self.refused(commit_buf(self.T, extra="author x <y> 1 +0000\n"), "other than a commit object")
 
     def test_malformed_is_refused(self):
         for buf in (b"", b"tree x\n\nm", commit_buf("A" * 40), commit_buf(self.T, ["b" * 64]),
@@ -95,6 +95,15 @@ class Parse(unittest.TestCase):
             with self.subTest(buf=buf[:60]):
                 self.refused(buf, "other than a commit object")
 
+    def test_an_encoding_header_is_refused(self):
+        # review of PR #59, finding 1: git log (and %(trailers), which trailer/1 tells readers to use) re-encodes the
+        # message from its encoding before it parses it, but the host reads the raw bytes; git writes no encoding
+        # header for UTF-8, so every one is refused, its UTF-8 spellings too
+        for enc in ("IBM037", "ISO-8859-1", "UTF-8", "utf8"):
+            with self.subTest(enc=enc):
+                self.refused(commit_buf(self.T, extra=f"encoding {enc}\n"),
+                             "the commit names an encoding: pot signs UTF-8 messages only")
+
     def test_the_size_cap(self):
         self.refused(commit_buf(self.T, msg="x" * S.MAX_BUFFER), "over 1 MiB")
 
@@ -102,16 +111,19 @@ class Parse(unittest.TestCase):
         # git drops "crud" (spaces, dots, commas, quotes …) at a name's ends, so a host name with one still matches
         c = S.parse_commit(commit_buf(self.T))
         self.assertTrue(S.committer_is(c, " Pot Agent. ", EMAIL))
+        # review of PR #59, finding 6: git also drops <, > and newlines inside a name or an email
+        self.assertTrue(S.committer_is(c, "Pot <Agent>", f"<{EMAIL}>"))
+        self.assertTrue(S.committer_is(S.parse_commit(commit_buf(self.T, committer=f"PotAgent <{EMAIL}>")), "Pot\nAgent", EMAIL))
         self.assertFalse(S.committer_is(c, "Pot Agent", "other@example.test"))
         self.assertFalse(S.committer_is(c, "Daniel", EMAIL))
 
     def test_the_signed_object(self):
         # the signature as git inserts it: at the header's end, gpgsig (gpgsig-sha256 in a sha256 repository), each
         # further line indented one space
-        buf = commit_buf(self.T, extra="encoding X\n")
+        buf = commit_buf(self.T)
         obj = S.signed_object(buf, SIG.encode(), "sha1")
         head = obj.split(b"\n\n", 1)[0].decode()
-        self.assertTrue(head.endswith("encoding X\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgZmFrZQ==\n -----END SSH SIGNATURE-----"))
+        self.assertTrue(head.endswith("+0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgZmFrZQ==\n -----END SSH SIGNATURE-----"))
         self.assertIn(b"\ngpgsig-sha256 ", S.signed_object(commit_buf("d" * 64), SIG.encode(), "sha256"))
 
     def test_the_trailer_value(self):
@@ -284,6 +296,119 @@ class Relay(unittest.TestCase):
         self.start(repo=os.path.join(other, ".git"))
         self.refused(self.good(), f"the commit's tree {self.tree[:12]} is not in the run's repository")
 
+    def test_an_ibm037_message_is_refused(self):
+        # review of PR #59, finding 1: in IBM037 these raw bytes are another message, with another trailer, as git log
+        # shows it; the raw bytes name this run
+        self.start()
+        self.refused(self.good(extra="encoding IBM037\n"), "the commit names an encoding: pot signs UTF-8 messages only")
+
+    def test_sha256_ids(self):
+        # the id of a signed commit in a sha256 repository: gpgsig-sha256, hashed with sha256, as git itself hashes it
+        r = os.path.join(self.dir, "r256")
+        os.makedirs(r)
+        git(r, "init", "-q", "--object-format=sha256")
+        git(r, "commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "base")
+        tree, head = git(r, "rev-parse", "HEAD^{tree}"), git(r, "rev-parse", "HEAD")
+        self.start(repo=os.path.join(r, ".git"))
+        buf = commit_buf(tree, [head])
+        self.assertTrue(self.ask(buf).startswith("OK "))
+        want = git(r, "hash-object", "-t", "commit", "--stdin", inp=S.signed_object(buf, SIG.encode(), "sha256"))
+        self.assertEqual(len(want), 64)
+        self.assertEqual([e["commit"] for e in self.signed()], [want])
+
+    def other_repo(self):
+        o = os.path.join(self.dir, "other")
+        os.makedirs(o)
+        git(o, "init", "-q")
+        return os.path.join(o, ".git")
+
+    def test_a_linked_objects_folder_is_refused(self):
+        # review of PR #59, finding 2: objects/ a link to another repository's
+        o = self.other_repo()
+        shutil.rmtree(os.path.join(o, "objects"))
+        os.symlink(os.path.join(self.repo, ".git", "objects"), os.path.join(o, "objects"))
+        self.start(repo=o)
+        self.refused(self.good(), "the run's repository's objects folder is not a folder of its own")
+
+    def test_an_objects_folder_linked_after_the_start_is_refused(self):
+        o = self.other_repo()
+        self.start(repo=o)
+        shutil.rmtree(os.path.join(o, "objects"))
+        os.symlink(os.path.join(self.repo, ".git", "objects"), os.path.join(o, "objects"))
+        self.refused(self.good(), "the run's repository's objects folder is not a folder of its own")
+
+    def test_alternates_the_run_wrote_are_refused(self):
+        # the run writes objects/info/alternates: another host repository's objects, or a probe of the host's
+        o = self.other_repo()
+        self.start(repo=o)
+        with open(os.path.join(o, "objects", "info", "alternates"), "w") as f:
+            f.write(os.path.join(self.repo, ".git", "objects") + "\n")
+        self.refused(self.good(), "the run's repository's objects/info/alternates is not what it was when the run started")
+
+    def test_alternates_there_at_the_start_are_kept(self):
+        # a workspace that already borrowed objects when pot started the broker (pot's own clones borrow none)
+        o = self.other_repo()
+        with open(os.path.join(o, "objects", "info", "alternates"), "w") as f:
+            f.write(os.path.join(self.repo, ".git", "objects") + "\n")
+        self.start(repo=o)
+        self.assertTrue(self.ask(self.good()).startswith("OK "))
+
+    def test_links_inside_the_objects_folder_are_refused(self):
+        # a loose object, a fan-out folder, or a pack linked in from another host repository
+        src = os.path.join(self.repo, ".git", "objects")
+        for kind in ("loose", "fanout", "pack"):
+            with self.subTest(kind=kind):
+                o = self.other_repo()
+                objs = os.path.join(o, "objects")
+                fan, rest = self.tree[:2], self.tree[2:]
+                if kind == "loose":
+                    os.makedirs(os.path.join(objs, fan))
+                    os.symlink(os.path.join(src, fan, rest), os.path.join(objs, fan, rest))
+                    what = f"{fan}/{rest}"
+                elif kind == "fanout":
+                    os.symlink(os.path.join(src, fan), os.path.join(objs, fan))
+                    what = fan
+                else:
+                    git(self.repo, "repack", "-q", "-a", "-d")
+                    for n in os.listdir(os.path.join(src, "pack")):
+                        os.symlink(os.path.join(src, "pack", n), os.path.join(objs, "pack", n))
+                    what = "pack/pack-"
+                try:
+                    self.start(repo=o)
+                    line = self.ask(commit_buf(self.tree))
+                    self.assertTrue(line.startswith("ERR the run's repository's objects folder holds a link"), line)
+                    self.assertIn(what, line)
+                    self.assertEqual(self.calls(), [])
+                finally:
+                    if self.proc:
+                        self.proc.terminate()
+                        self.proc.wait(5)
+                        self.proc.stdout.close()
+                        self.proc = None
+                    shutil.rmtree(os.path.dirname(o))
+
+    def test_the_refusal_cap(self):
+        # review of PR #59, finding 4: refusals start host git too, so they count
+        self.start("--max-sign-refusals", "2")
+        self.assertIn("no Pot-Run: trailer", self.ask(self.good(msg="a\n")))
+        self.assertIn("no Pot-Run: trailer", self.ask(self.good(msg="b\n")))
+        self.assertEqual(self.ask(self.good()), "ERR busy: the run has had 2 signing requests refused, its cap\n")
+        self.assertEqual(self.calls(), [])
+        self.assertIn("busy: the run has had 2 signing requests refused", self.denials())
+
+    def test_connections_at_once(self):
+        self.start("--max-sign-connections", "1")
+        held = socket.socket(socket.AF_UNIX)
+        held.settimeout(10)
+        held.connect(os.path.join(self.dir, "sign.sock"))
+        self.socks.append(held)
+        import time
+        time.sleep(0.3)     # the broker has taken it
+        self.assertEqual(self.ask(self.good()), "ERR busy: 1 signing requests at once\n")
+        held.close()
+        time.sleep(0.3)
+        self.assertTrue(self.ask(self.good()).startswith("OK "))
+
     def test_the_count_cap(self):
         self.start("--max-signs", "2")
         self.assertTrue(self.ask(self.good(msg=f"a\n\nPot-Run: {RUN}\n")).startswith("OK "))
@@ -422,6 +547,20 @@ class RunSide(unittest.TestCase):
         with open(os.path.join(rd, "sign-key.pub")) as f:
             self.assertEqual(f.read(), PUB + "\n")
 
+    def test_seatbelt_allows_the_shim_and_the_socket(self):
+        # review of PR #59, finding 8: what the profile allows of the run folder (sandbox-exec itself needs a Mac)
+        import seatbelt
+        rd = os.path.join(self.dir, "run")
+        os.makedirs(rd)
+        pol = sign_policy({"file": self.key}, rd)
+        self.assertIn(os.path.join(rd, "sign.sock"), seatbelt.binding_sockets(pol, rd, self.launch))
+        self.assertIn("bin", seatbelt.OWN_DIRS)     # the run reads and runs <run dir>/bin/pot-sign
+        self.B.write_own({"python": "/py", "shim": "/lib/shim.py"}, rd, pol, self.launch)
+        self.assertTrue(os.access(os.path.join(rd, "bin", "pot-sign"), os.X_OK))
+        self.assertIn(f'program = "{rd}/bin/pot-sign"', self.B.gitconfig_text(self.launch, pol))
+        for n in ("signed.jsonl", "sign-scratch", "sign-key.pub"):     # host-only: never in what the run reads
+            self.assertNotIn(n, seatbelt.OWN_FILES + seatbelt.OWN_DIRS)
+
     def test_no_identity_stops_the_run(self):
         with self.assertRaisesRegex(self.B.Stop, "git.sign needs the host's user.name and user.email"):
             self.B.sign_args({"git": "g"}, sign_policy({"file": self.key}), {"git": {"name": NAME}}, program="/k")
@@ -449,15 +588,48 @@ class AfterEvent(unittest.TestCase):
         with open(os.path.join(self.dir, "signed.jsonl"), "w") as f:
             f.write(json.dumps({"commit": "a" * 40, "time": "t"}) + "\n" + json.dumps({"commit": "c" * 40, "time": "t"}) + "\n")
         # b has a signature (gpgsig, or %G? not N) the host did not make: it is not credited
-        ev = {"commits": ["a" * 12, "b" * 12], "unsigned": 0}
+        ev = {"commits": ["a" * 12, "b" * 12], "commit_ids": ["a" * 40, "b" * 40], "unsigned": 0}
         pot.host_signed(self.dir, ev)
         self.assertEqual(ev["signed"], ["a" * 40, "c" * 40])
         self.assertEqual(ev["unsigned"], 1)
-        ev = {"commits": [], "unsigned": 0}
+        self.assertNotIn("commit_ids", ev)      # the look's full ids are pot's, never logged
+        ev = {"commits": [], "commit_ids": [], "unsigned": 0}
         os.unlink(os.path.join(self.dir, "signed.jsonl"))
         open(os.path.join(self.dir, "signed.jsonl"), "w").close()
         pot.host_signed(self.dir, ev)
         self.assertEqual(ev, {"commits": [], "unsigned": 0, "signed": []})
+
+    def test_full_ids_are_compared(self):
+        # review of PR #59, finding 7: a commit whose id only begins as a signed one's is not credited
+        import pot
+        with open(os.path.join(self.dir, "signed.jsonl"), "w") as f:
+            f.write(json.dumps({"commit": "a" * 12 + "0" * 28, "time": "t"}) + "\n")
+        ev = {"commits": ["a" * 12], "commit_ids": ["a" * 12 + "1" * 28], "unsigned": 0}
+        pot.host_signed(self.dir, ev)
+        self.assertEqual(ev["unsigned"], 1)
+        # a look without full ids credits nothing
+        ev = {"commits": ["a" * 12], "unsigned": 0}
+        pot.host_signed(self.dir, ev)
+        self.assertEqual(ev["unsigned"], 1)
+
+    def test_the_in_place_look_gives_full_ids(self):
+        import pins as P
+        top = os.path.realpath(os.path.join(self.dir, "ws"))
+        os.makedirs(top)
+        git(top, "init", "-q", "-b", "main")
+        git(top, "commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "base")
+        cfg = {"git": GIT}
+        old = {k: os.environ.get(k) for k in GENV if k.startswith("GIT_")}
+        os.environ.update({k: v for k, v in GENV.items() if k.startswith("GIT_")})
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in old.items()])
+        pins = P.Pins(top, os.path.join(top, ".git"), [], cfg)
+        pins.scan()
+        before = P.before_look(cfg, [pins])
+        git(top, "commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "new")
+        ev = {"commits": [], "unsigned": 0, "touches_host_run": [], "repo_kit_change": [], "new_git_metadata": []}
+        P.look_after(cfg, {"workspace": [{"path": top, "common": os.path.join(top, ".git"), "protected": []}]}, before, ev, {}, {})
+        self.assertEqual(ev["commit_ids"], [git(top, "rev-parse", "HEAD")])
+        self.assertEqual(ev["commits"], [ev["commit_ids"][0][:12]])
 
     def test_a_link_is_not_read(self):
         import pot
