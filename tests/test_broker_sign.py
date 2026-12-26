@@ -693,5 +693,62 @@ class AfterEvent(unittest.TestCase):
         self.assertEqual(ev["unsigned"], 1)
 
 
+class Record(unittest.TestCase):
+    """runs/2's record (`pot runs ID --json`): `signed`, the ids the host's relay signed for the run, read live from the
+    run folder's signed.jsonl while the run has no after event, then from its after event; absent without git.sign."""
+
+    START = {"ev": "start", "run": RUN, "context": "work", "mode": "in-place", "argv": ["claude"], "time": "t"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def log(self, *lines, raw=b""):
+        with open(os.path.join(self.dir, "signed.jsonl"), "wb") as f:
+            f.write(b"".join(json.dumps({"commit": c, "time": "t"}).encode() + b"\n" for c in lines) + raw)
+
+    def test_a_live_run_reads_its_log(self):
+        import runs as R
+        self.log("a" * 40, "b" * 40)
+        rec = R.record(RUN, [self.START], lambda s: True, self.dir)
+        self.assertEqual(rec["state"], "running")
+        self.assertEqual(rec["signed"], ["a" * 40, "b" * 40])
+
+    def test_a_partial_last_line_is_left_out(self):
+        # the broker may be writing it as pot reads
+        import runs as R
+        self.log("a" * 40, raw=b'{"commit": "bbbb')
+        self.assertEqual(R.record(RUN, [self.START], lambda s: True, self.dir)["signed"], ["a" * 40])
+
+    def test_bound_with_nothing_signed_is_an_empty_list(self):
+        import runs as R
+        self.log()
+        self.assertEqual(R.record(RUN, [self.START], lambda s: True, self.dir)["signed"], [])
+
+    def test_an_ended_run_reads_its_after_event(self):
+        import runs as R
+        self.log("c" * 40)      # the log says otherwise: the after event, the host's final word, wins
+        ev = [self.START, {"ev": "exit", "status": 0, "time": "t"},
+              {"ev": "after", "by": "host", "commits": ["a" * 12], "unsigned": 0, "signed": ["a" * 40]}]
+        self.assertEqual(R.record(RUN, ev, lambda s: False, self.dir)["signed"], ["a" * 40])
+
+    def test_without_the_binding_it_is_absent(self):
+        import runs as R
+        self.assertNotIn("signed", R.record(RUN, [self.START], lambda s: True, self.dir))
+        ev = [self.START, {"ev": "exit", "status": 0, "time": "t"}, {"ev": "after", "by": "host", "commits": [], "unsigned": 0}]
+        self.assertNotIn("signed", R.record(RUN, ev, lambda s: False, self.dir))
+        self.assertNotIn("signed", R.record(RUN, [self.START], lambda s: True))     # no run folder given
+
+    def test_the_text_view_counts_them(self):
+        import pot
+        rec = {"id": RUN, "signed": ["a" * 40, "b" * 40]}
+        self.assertEqual(pot.signed_line(rec), f"signed     2 commits by the host (git.sign) · pot runs {RUN} --json")
+        self.assertEqual(pot.signed_line({"id": RUN, "signed": []}), "signed     none yet by the host (git.sign)")
+        self.assertIsNone(pot.signed_line({"id": RUN}))
+
+
 if __name__ == "__main__":
     unittest.main()
