@@ -471,7 +471,10 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   `no commits`: `pot: run 5d5b · fetch failed: listing its refs: error: …: pot review 5d5b`, or with a good ref too
   `pot: run 5d5b · 1 commit on main · fetch failed: refs/heads/bad: error: bogus commit object b40ae24…: pot review
   5d5b, then pot review 5d5b --fetch`. With no commits, or with none `pot: run 1ac1 · no commits; the clone is kept
-  until 2026-12-01: pot review 1ac1 --discard` (and `no commits` wherever a clone has none). Unsigned commits and new git metadata are left to `pot review`.
+  until 2026-12-01: pot review 1ac1 --discard` (and `no commits` wherever a clone has none). A run whose command
+  had read access (a kit command or recipe that declares `access = "read"`, or `--access read`) and left nothing in
+  its clone has its clone discarded at once: `pot: run 1ac1 · no commits; read-only, its clone discarded: pot runs
+  1ac1` (Keeping clones, below). Unsigned commits and new git metadata are left to `pot review`.
 - **If pot ended first** (killed, or a crash), the next `pot runs`, `pot runs ID` or `pot review` that reads the run
   completes the host's look, records it with `recovered: true`, and cleans up. One pot recovers a run at a time
   (`runs/<id>/recover.lock`); another reader waits up to 15 seconds for it, and if it is still busy shows the run
@@ -485,7 +488,16 @@ pot [CONTEXT] --clone [--from REF] [--detach] CMD …      # --clone is --mode c
   on stderr `pot: run ID: recovery pending: …`), and a later reader tries again. `pot review ID --discard` stays the
   way out: it runs the backend's cleanup, then removes the clone, refused while the backend's own run still holds
   the run (`pot: run ID: its backend's run still holds it (pid N): pot review ID --discard once it ends`).
-- **Keeping clones.** A clone stays until `pot review ID --discard`. Removing a clone never follows a link: a link
+- **Keeping clones.** A clone stays until `pot review ID --discard`, but for a read-only run's that left nothing in
+  it: when the run's effective access was read and the host's look found no commits on any ref or in a submodule,
+  no uncommitted files (a count of 0: a look that could not count them keeps the clone, since read access does not
+  make the clone read-only), no moved or new ref, no fetch failure and no ATTENTION item, pot discards the clone at
+  the run's end, whatever the command's exit status (a check's verdict is in its log and any check/1 note), by `pot
+  review ID --discard`'s steps: the backend's cleanup first (its plain `cleanup`, never msb's `cleanup --discard`,
+  which may remove a VM's uncollected commits), the clone kept whole if it fails (the exit line then says `the clone
+  is kept until …: pot review ID --discard (not discarded: its backend's cleanup failed (exit 1))`).
+  Its log stays (`pot runs ID`), and its `discard` event says `why: "clean"`. A run that a reader recovered or left
+  pending, or with write access, keeps its clone. Removing a clone never follows a link: a link
   in it is removed, never entered, so a folder it points to keeps its contents and mode. At each clone-mode start, `clones.keepDays`
   (default 14) and `clones.maxSize` (default `"20G"`) remove clones that were fetched, discarded or have no
   commits, oldest first; never a running one, and **never unfetched commits**. Each only once its backend's
@@ -2359,7 +2371,8 @@ pot: --net pypi.org:443 was for this run.
 - For each one-run flag used, its one permanent fix ([Messages](#messages)). Each line appears once.
 - In clone mode, the first line is the commits to review instead: `pot: run 1ac1 · 1 commit on main: pot review
   1ac1, then pot review 1ac1 --fetch`, or `pot: run 1ac1 · no commits; the clone is kept until 2026-12-01: pot
-  review 1ac1 --discard`. Unsigned commits and new git metadata are not on a clone's exit line: `pot review` shows
+  review 1ac1 --discard`, or for a read-only run that left nothing, `pot: run 1ac1 · no commits; read-only, its
+  clone discarded: pot runs 1ac1`. Unsigned commits and new git metadata are not on a clone's exit line: `pot review` shows
   them, and `--fetch` offers to sign.
 
 ### Terminal status

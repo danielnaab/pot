@@ -5,6 +5,27 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Changed
+
+- **A read-only clone run that leaves nothing has its clone discarded at its end.** A `pot dispatch` or `pot
+  --clone` run whose command had read access (a kit command or recipe with `access = "read"`, or `--access read`)
+  and left nothing kept a clone with nothing to review for `clones.keepDays` (a post-commit gate dispatching a
+  read-only check after every commit held gigabytes of them). When the host's look finds no commits on any ref or
+  in a submodule, a count of 0 uncommitted files (a look that could not count them keeps the clone), no new ref, no
+  fetch failure and no ATTENTION item, pot discards the clone by `pot review ID --discard`'s steps, whatever the exit
+  status: the backend's cleanup first, its plain `cleanup` (never msb's `cleanup --discard`, which may remove a VM's
+  uncollected commits), and the clone kept whole if that fails. The log stays; the exit line says `pot: run 1ac1 · no commits; read-only, its clone discarded: pot runs
+  1ac1`, and runs/2's `discard` event has a new `why`, `clean`. Write-access runs are unchanged.
+
+### Fixed
+
+- **A cleanup that left a live run alone no longer reads as done.** When another pot still held a run's
+  placeholders' list, the backend's cleanup was skipped and reported as exit 0, so `pot review ID --discard` and
+  pruning went on as if the run were cleaned. It now reads as `it is still running`, and nothing of the run is
+  removed.
+
 ## v0.15.2 - 2026-12-25
 
 ### Fixed

@@ -2876,7 +2876,7 @@ def cleanup_run(host, prog, rundir, lost=False, discard=False):
     locks = placeholder_locks(host, launch if isinstance(launch, dict) else {})
     try:
         if lost and pins_live(rundir):
-            return False
+            return None     # a live run's: left alone (never False, which reads as 0, cleaned)
         mine = []
         for e in read_list(os.path.join(rundir, PINS_USED)) + read_list(os.path.join(rundir, "placeholders.json")):
             if e not in mine:
@@ -3457,10 +3457,29 @@ def run(host, root, context, flags, cmd):
                 # N1: nothing was staged; the run is in review, with the failure
                 say(f"pot: run {rid}" + (f" · exit {status}" if status else "") + f"{gone}{ffs}: pot review {rid}")
             else:
-                keep = int((root.get("clones") or {}).get("keepDays", 14))
-                until = (datetime.date.today() + datetime.timedelta(days=keep)).isoformat()
-                say(f"pot: run {rid}" + (f" · exit {status}" if status else "")
-                    + f" · no commits{gone}; the clone is kept until {until}: pot review {rid} --discard")
+                dropped, kept = False, None
+                if clean_read(ev, policy):
+                    # a read-only run that left nothing: its clone has nothing to review, so pot discards it now, as
+                    # pot review ID --discard would (kept whole if the backend's cleanup fails). This pot's hold on
+                    # the run's placeholders goes first, so the cleanup's own check finds the run ended
+                    if used_fd is not None:
+                        os.close(used_fd)
+                        used_fd = None
+                    try:
+                        _, kept = drop_clone(host, rid, rundir, R.read_log(os.path.join(rundir, "log.jsonl")), "clean",
+                                             discard=False)
+                    except (OSError, CL.CloneError) as e:
+                        kept = visible(str(e))[:200] or type(e).__name__     # the exit line and status still come
+                    dropped = kept is None
+                if dropped:
+                    say(f"pot: run {rid}" + (f" · exit {status}" if status else "")
+                        + f" · no commits{gone}; read-only, its clone discarded: pot runs {rid}")
+                else:
+                    keep = int((root.get("clones") or {}).get("keepDays", 14))
+                    until = (datetime.date.today() + datetime.timedelta(days=keep)).isoformat()
+                    say(f"pot: run {rid}" + (f" · exit {status}" if status else "")
+                        + f" · no commits{gone}; the clone is kept until {until}: pot review {rid} --discard"
+                        + (f" (not discarded: {kept})" if kept else ""))
         elif not flags.get("wrapped"):
             say(f"pot: run {rid}" + (f" · exit {status}" if status else ""))
         for line in lines:
@@ -6166,6 +6185,37 @@ def backend_holds(rd):
         os.close(fd)
 
 
+def drop_clone(host, rid, rd, ev, why, discard=True):
+    """--discard's steps: the backend's cleanup first (its VM stopped and gone, what it placed removed), then the
+    clone, staging and msb/ of run RID, and a discard event with WHY (person; clean: a read-only run's own end). The
+    clone's size and None, or None and why it was kept whole (the backend's cleanup did not exit 0). DISCARD: the
+    person's --discard, whose msb cleanup --discard may remove a VM's uncollected commits; pot's own discard (clean)
+    gives plain cleanup, which never does, so a run that left something there is kept."""
+    kept = cleaned(host, rid, rd, ev, discard=discard)
+    if kept:
+        return None, kept
+    size = CL.size_of(rd, None)
+    CL.remove_clone(host.state, rd)
+    log(rd, {"ev": "discard", "by": "host", "why": why, "time": now_iso()})
+    return size, None
+
+
+def clean_read(ev, policy):
+    """Whether a clone run's end leaves nothing to review in its clone: its access was read, and the host's look
+    (EV, the logged after event) found no commits on any ref or in a submodule, nothing uncommitted, no moved or new
+    ref, no fetch failure and no ATTENTION item, and it is neither recovered nor pending."""
+    if policy.get("access") != "read" or not ev or ev.get("recovered"):
+        return False
+    # uncommitted: a count of 0 alone; None (the look's git status failed, or msb's status.txt never came back) or
+    # none at all is not known clean, and read access does not make the clone read-only
+    if ev.get("uncommitted") != 0 or isinstance(ev.get("uncommitted"), bool):
+        return False
+    if ev.get("commits") or any((ev.get("refCommits") or {}).values()) or ev.get("refs") \
+            or ev.get("fetch_failed") or any(v.get("commits") for v in (ev.get("scions") or {}).values()):
+        return False
+    return not R.attention(ev)
+
+
 def discard(host, rec, ev, rd):
     rid = rec["id"]
     if rec.get("recovering") and rd in PENDING:
@@ -6186,12 +6236,9 @@ def discard(host, rec, ev, rd):
         return 0
     # the backend's cleanup first (its VM stopped and gone, what it placed removed): nothing of the run is deleted
     # unless it exited 0, and the run stays listed for another --discard
-    why = cleaned(host, rid, rd, ev, discard=True)
+    size, why = drop_clone(host, rid, rd, ev, "person")
     if why:
         raise C.Refusal(f"pot: run {rid}: kept: {why}; pot review {rid} --discard again")
-    size = CL.size_of(rd, None)
-    CL.remove_clone(host.state, rd)
-    log(rd, {"ev": "discard", "by": "host", "why": "person", "time": now_iso()})
     print(f"pot: discarded run {rid}'s clone ({CL.human(size)}); its log stays: pot runs {rid}")
     for r_ in c.get("fetched") or []:
         if r_.startswith("refs/remotes/"):

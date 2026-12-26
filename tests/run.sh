@@ -2002,6 +2002,23 @@ EOF
   refused "dispatch: --fetch after --discard" d_ review "$rid" --fetch
   expect "says so" holds "pot: run $rid's clone was discarded"
 
+  # a read-only run that leaves nothing in its clone: pot discards the clone at the run's end, whatever its exit
+  ran "dispatch: a read-only run that commits nothing" dl dispatch --access read true
+  local cr && cr=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · no commits; read-only.*/\1/p' <<<"$out")
+  expect "the exit line says its clone is discarded" holdsj "pot: run $cr · no commits; read-only, its clone discarded: pot runs $cr"
+  expect "the clone is gone" test ! -e "$st/$cr/clone"
+  expect "its log stays" test -f "$st/$cr/log.jsonl"
+  expect "the record has clone.discarded" test "$(rec "$cr" '"\(.state) \(.clone.discarded != null)"')" = "exited true"
+  expect "the discard event says why: clean" jq -e 'select(.ev == "discard" and .by == "host" and .why == "clean")' "$st/$cr/log.jsonl"
+  expect "runs/2: the events validate" valid_lines contracts/runs-2.event.schema.json "$st/$cr/log.jsonl"
+  refused "dispatch: a read-only run that fails and leaves nothing" dl dispatch --access read false
+  cr=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · exit 1 · no commits; read-only.*/\1/p' <<<"$out")
+  expect "its clone is discarded too" test -n "$cr" -a ! -e "$st/$cr/clone"
+  ran "dispatch: a write-access run that commits nothing" dl dispatch true
+  cr=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · no commits; the clone is kept until .*/\1/p' <<<"$out")
+  expect "keeps its clone, as before" test -n "$cr" -a -d "$st/$cr/clone"
+  refuse "with no discard event" jq -e 'select(.ev == "discard")' "$st/$cr/log.jsonl"
+
   # --from, kits from the base
   git_ checkout -q -b side && echo s > side.txt && commit side && git_ checkout -q main
   ran "dispatch: --from a branch" d_ dispatch --from side bash -c 'git branch --show-current; test -f side.txt && echo has-side'
@@ -2710,6 +2727,7 @@ let
       fd0) if [ -p /dev/stdin ]; then echo "nk-chk fd0: a pipe"; else echo "nk-chk fd0: not a pipe"; fi
         if ${pkgs.coreutils}/bin/ls /proc/self/fd/0/ >/dev/null 2>&1; then echo "nk-chk fd0: a directory it can list"; fi; exit 0 ;;
       cat) exec ${pkgs.coreutils}/bin/cat ;;
+      quiet) echo "nk-chk: quiet"; exit 0 ;;
       inject) (echo injected > /proc/self/fd/0) 2>/dev/null; echo "nk-chk: tried"; exit 0 ;;
       procs) n=0; for p in /proc/[0-9]*; do case "$(${pkgs.coreutils}/bin/tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in *"sleep 3100"*) n=$((n+1)) ;; esac; done
         echo "nk-chk procs=$n"; exit 0 ;;
@@ -3123,6 +3141,13 @@ EOF
   ran "sibling: pot dispatch --recipe" nb_ dispatch --recipe check
   expect "runs the recipe's command with its words, in the clone" holds "nk-chk POT=dispatch parent=- args=--all"
   local rcp && rcp=$(nb_ runs --json 2>/dev/null | jq -r '.runs[0].id')
+  expect "a read-only recipe that leaves a file in its clone (nk-chk-wrote, uncommitted) keeps it" test -d "$work/nstate/runs/$rcp/clone"
+  ran "sibling: a read-only kit command that leaves nothing in its clone" nb_ dispatch nk-chk quiet
+  expect "(it ran)" holds "nk-chk: quiet"
+  local qid && qid=$(sed -n 's/^pot: run \([0-9a-f]\{4\}\) · no commits; read-only.*/\1/p' <<<"$out")
+  expect "its exit line says its clone is discarded" holdsj "pot: run $qid · no commits; read-only, its clone discarded: pot runs $qid"
+  expect "its clone is gone" test -n "$qid" -a ! -e "$work/nstate/runs/$qid/clone"
+  expect "its discard event says why: clean" jq -e 'select(.ev == "discard" and .why == "clean")' "$work/nstate/runs/$qid/log.jsonl"
   ran "sibling: the recipe run's record" nb_ runs "$rcp" --json
   expect "its argv is the recipe's command's program, with the recipe's words" \
     test "$(jq -c '[(.argv[0] | endswith("/bin/nk-chk")), .argv[1:]]' <<<"$out")" = '[true,["--all"]]'
