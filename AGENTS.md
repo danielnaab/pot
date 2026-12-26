@@ -35,7 +35,9 @@ itself.
    first.
 3. `tests/run.sh` after a change to `core/`, `lib/`, `nix/` or `kits/`. It takes minutes; do not run two at once.
    Before a release, also `tests/run.sh rollback` ([Release checks](docs/development.md#release-checks)).
-4. **The host gate.** Inside a sandbox (no bubblewrap), `tests/run.sh` ends "all passed" with the runs of its pot,
-   pi, dispatch and sibling sections skipped ([Test](docs/development.md#test)). A sandboxed agent's green run
-   does not cover dispatch, clones or retention: its report names the skipped sections and reasons from the
-   fixtures, and the repository's check, run on the host, passes before a pull request.
+4. **The host gate.** Inside a sandbox, where bubblewrap can't create a user namespace, `tests/run.sh` ends "all
+   passed" with the runs of its pot, pi, dispatch and sibling sections skipped ([Test](docs/development.md#test));
+   on macOS the runs of pi, dispatch and sibling are skipped too. A sandboxed agent's green run does not cover
+   dispatch, clones or retention: its report names the skipped sections and reasons from the fixtures, and
+   `nix flake check`, `nix flake check ./dev` and `tests/run.sh`, run unsandboxed on a Linux host, pass before a
+   pull request.
