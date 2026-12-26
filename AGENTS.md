@@ -38,4 +38,4 @@ itself.
 4. **The host gate.** Inside a sandbox (no bubblewrap), `tests/run.sh` ends "all passed" with the runs of its pot,
    pi, dispatch and sibling sections skipped ([Test](docs/development.md#test)). A sandboxed agent's green run
    does not cover dispatch, clones or retention: its report names the skipped sections and reasons from the
-   fixtures, and the repository's check run on the host (`wt check`) passes before a pull request.
+   fixtures, and the repository's check, run on the host, passes before a pull request.
