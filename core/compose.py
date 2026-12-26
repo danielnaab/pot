@@ -2189,7 +2189,7 @@ def binding_entry(k, r, b, inp, ctx):
         e.update(see=["ssh shim (GIT_SSH_COMMAND)"], remotes=[remote], key=cfg.get("key") or {"agent": True})
     elif r.value == "git.sign":
         key = cfg.get("key") if isinstance(cfg.get("key"), dict) else {}
-        if bool(key.get("file")) == bool(key.get("agent")) or (key.get("agent") and not key.get("public")):
+        if bool(key.get("file")) == bool(key.get("agent")) or bool(key.get("agent")) != bool(key.get("public")):
             raise Refusal(f"pot ({ctx['name']}): bindings.git.sign.\"{sel}\" needs key.file, or key.agent = true with "
                           "key.public (the key that signs the run's commits)")
         e.update(see=["signer shim (gpg.ssh.program)"], key=key)

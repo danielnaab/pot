@@ -1513,6 +1513,7 @@ def clone_after(cfg, rundir, policy, launch, b, ev):
                 elif in_head and l.startswith("gpgsig "):
                     signed.add(commits[-1])
             ev["commits"] += [c[:12] for c in commits]
+            ev.setdefault("commit_ids", []).extend(commits)   # the full ids, for git.sign's credit (pot.host_signed)
             ev["unsigned"] += sum(1 for c in commits if c not in signed)
             changed = set()
             for o in moved.values():

@@ -570,6 +570,7 @@ def look_after(cfg, policy, before, ev, hidden_tracked, repo_kit_paths):
             r = git(cfg, top, "rev-list", *newrefs, "--not", *olds) if olds else git(cfg, top, "rev-list", *newrefs)
             commits = [c for c in r.stdout.split() if c]
             ev["commits"] += [c[:12] for c in commits]
+            ev.setdefault("commit_ids", []).extend(commits)   # the full ids, for git.sign's credit (pot.host_signed)
             if commits:
                 sig = git(cfg, top, "log", "--no-walk", "--format=%G?", *commits).stdout.split()
                 ev["unsigned"] += sum(1 for s in sig if s == "N")
@@ -662,6 +663,7 @@ def main(argv):
             except OSError:
                 pass
         look_after(cfg, policy, before, ev, before.get("hiddenTracked") or {}, launch.get("repoKitPaths") or {})
+        ev.pop("commit_ids", None)      # git.sign's, which the container backend does not carry: its event unchanged
         print(json.dumps(ev))
         return 0
     except (OSError, ValueError, KeyError) as e:

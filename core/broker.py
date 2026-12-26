@@ -3,7 +3,8 @@
 Usage: broker.py --context NAME --denials FILE [--status SOCK --workmux BIN [--pane PANE] [--max-status N]]
                  [--git SOCK --ssh BIN (--binding --remote PATTERN... [--key-file F])... [--max-fetches N]]
                  [--sign SOCK --sign-git GIT --keygen BIN --sign-key FILE [--sign-agent] --run ID
-                  --committer-name NAME --committer-email EMAIL --signed FILE [--repo GITDIR]... [--max-signs N]]
+                  --committer-name NAME --committer-email EMAIL --signed FILE [--repo GITDIR]... [--max-signs N]
+                  [--max-sign-refusals N] [--max-sign-connections N]]
                  [--worker-groups]
 
 status.relay: the run's `workmux` shim sends one JSON line, its argv. Only `set-window-status` and
@@ -37,7 +38,13 @@ git.sign: the run's `pot-sign` shim (its git's gpg.ssh.program) sends one JSON l
   exist, with their types, in the run's repository (one --repo: a git directory whose objects/ holds them), asked of
   host git in that scratch repository with the run's objects as an alternate (never in the run's repository, whose
   config the run may write: no lazy fetch, no hook, no config of the run's is read); and the run has had fewer than
-  --max-signs signatures (MAX_SIGNS by default; then "ERR busy"). Then host --keygen (ssh-keygen, or the host's
+  --max-signs signatures (MAX_SIGNS by default; then "ERR busy"). The run writes its object folder, so host git reads
+  it only as it was when the broker started (review of PR #59, finding 2), checked before and after host git reads
+  it: objects/ a folder of its own, not a link (its real path the start's); objects/info/alternates exactly as it was
+  then (pot's clones borrow no objects; an in-place workspace may, by the person's choice); no link in objects/pack/,
+  nor at the fan-out folder or loose object of an id asked for. Refused requests start host git too: after
+  --max-sign-refusals of them (MAX_REFUSALS) every request is "ERR busy"; and at most --max-sign-connections sign
+  connections are open at once (MAX_CONNECTIONS), another answered "ERR busy" before it is read. Then host --keygen (ssh-keygen, or the host's
   gpg.ssh.program) signs it, `-Y sign -n git -f KEY` (-U with --sign-agent: KEY is a public key whose private key is
   in the agent), from a private file, and the signed commit's id (the buffer with git's signature header inserted) is
   appended to --signed, one JSON line {commit, time}. One request is checked and signed at a time. pot never reads
@@ -74,6 +81,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -563,6 +571,9 @@ async def git(r, w):
 SIGN_TIME = 60                  # seconds the signer, or one host git call, may take (an agent that asks to confirm)
 SIGN_LINE = 2 << 20             # a sign request's bytes: a 1 MiB buffer in base64, and room
 SIGNED = [0]                    # signatures made for this run
+REFUSED = [0]                   # sign requests refused
+OPEN = [0]                      # sign connections open now
+OBJECTS = []                    # each --repo's objects folder as the broker started: {objects, real, alternates}
 SIGNING = []                    # the asyncio.Lock that checks and signs one request at a time, made in main()
 SCRATCH = {}                    # algorithm: the broker's own empty bare repository, where host git reads the run's objects
 SIG_BEGIN, SIG_END = b"-----BEGIN SSH SIGNATURE-----\n", b"-----END SSH SIGNATURE-----\n"
@@ -589,6 +600,58 @@ def make_scratch():
             SCRATCH[algo] = d
     fd = os.open(A["signed"], os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     os.close(fd)
+    for repo in REPOS:
+        objs = os.path.join(repo, "objects")
+        OBJECTS.append({"objects": objs, "real": os.path.realpath(objs) if own_dir(objs) else None,
+                        "alternates": alternates_of(objs)})
+
+
+def own_dir(path):
+    """Whether PATH is a folder, not a link to one."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def alternates_of(objs):
+    """OBJS/info/alternates's bytes, None when there is none; a link there (or at info/) is never followed: "link"."""
+    info = os.path.join(objs, "info")
+    try:
+        if stat.S_ISLNK(os.lstat(info).st_mode):
+            return "link"
+        fd = os.open(os.path.join(info, "alternates"), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "link"
+    with os.fdopen(fd, "rb") as f:
+        return f.read(1 << 16)
+
+
+def objects_as_started(snap, oids):
+    """The run's objects folder as the broker started (OBJECTS), or refused: a folder of its own at the same real
+    path, its alternates unchanged, no link in pack/ or at an asked id's fan-out folder or loose object."""
+    objs = snap["objects"]
+    if snap["real"] is None or not own_dir(objs) or os.path.realpath(objs) != snap["real"]:
+        raise PermissionError("the run's repository's objects folder is not a folder of its own")
+    if alternates_of(objs) != snap["alternates"]:
+        raise PermissionError("the run's repository's objects/info/alternates is not what it was when the run started")
+    try:
+        names = sorted(os.listdir(os.path.join(objs, "pack")))
+    except FileNotFoundError:
+        names = []
+    if os.path.lexists(os.path.join(objs, "pack")) and not own_dir(os.path.join(objs, "pack")):
+        names = None
+    links = ["pack"] if names is None else [f"pack/{n}" for n in names if os.path.islink(os.path.join(objs, "pack", n))]
+    for oid in oids:
+        fan, rest = oid[:2], oid[2:]
+        if os.path.islink(os.path.join(objs, fan)):
+            links.append(fan)
+        elif os.path.islink(os.path.join(objs, fan, rest)):
+            links.append(f"{fan}/{rest}")
+    if links:
+        raise PermissionError(f"the run's repository's objects folder holds a link ({clean(links[0], 120)})")
 
 
 async def work(argv, env, data=None):
@@ -645,12 +708,15 @@ async def objects_ok(commit):
     if scratch is None:
         raise PermissionError(f"host git can't read {commit['algo']} objects")
     want = [("tree", commit["tree"], "tree")] + [("parent", p, "commit") for p in commit["parents"]]
+    oids = [oid for _, oid, _ in want]
     first = want[0]
-    for n, repo in enumerate(REPOS):
+    for n, snap in enumerate(OBJECTS):
+        objects_as_started(snap, oids)
         env = git_env(scratch)
-        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate(os.path.join(repo, "objects"))
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate(snap["objects"])
         rc, out = await work([A["sign-git"], "cat-file", "--batch-check=%(objectname) %(objecttype)"], env,
-                             "".join(oid + "\n" for _, oid, _ in want).encode())
+                             "".join(oid + "\n" for oid in oids).encode())
+        objects_as_started(snap, oids)      # and still so once host git has read it
         got = out.decode("ascii", "replace").splitlines() if rc == 0 else []
         lacks = [w for i, w in enumerate(want) if i >= len(got) or got[i] != f"{w[1]} {w[2]}"]
         if not lacks:
@@ -683,12 +749,37 @@ async def signature(buf):
     return sig
 
 
+class Capped(PermissionError):
+    """A sign request refused because the run's refusals reached their cap: it starts nothing, so it is not counted."""
+
+
 async def sign_req(r, w):
+    most = int(A.get("max-sign-connections") or S.MAX_CONNECTIONS)
+    if OPEN[0] >= most:
+        note(f"git.sign busy: {most} connections at once")
+        w.write(f"ERR busy: {most} signing requests at once\n".encode())
+        try:
+            await w.drain()
+        except OSError:
+            pass
+        w.close()
+        return
+    OPEN[0] += 1
+    try:
+        await sign_one(r, w)
+    finally:
+        OPEN[0] -= 1
+
+
+async def sign_one(r, w):
+    refusals = int(A.get("max-sign-refusals") or S.MAX_REFUSALS)
     try:
         try:
             line = await r.readline()
         except ValueError:      # past SIGN_LINE
             raise PermissionError("the run asked to sign a buffer over 1 MiB") from None
+        if REFUSED[0] >= refusals:
+            raise Capped(f"busy: the run has had {refusals} signing requests refused, its cap")
         head = json.loads(line)
         ns = head["namespace"]
         if ns != S.NAMESPACE:
@@ -719,10 +810,12 @@ async def sign_req(r, w):
         w.write(b"OK " + base64.b64encode(sig) + b"\n")
         await w.drain()
     except PermissionError as e:
+        REFUSED[0] += not isinstance(e, Capped)
         denied(str(e))
         w.write(f"ERR {e}\n".encode())
         await w.drain()
     except (ValueError, KeyError, TypeError, binascii.Error):
+        REFUSED[0] += 1
         w.write(b"ERR malformed request\n")
         await w.drain()
     except OSError:

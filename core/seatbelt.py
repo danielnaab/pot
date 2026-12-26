@@ -484,10 +484,7 @@ def prepare(cfg, rundir, print_cmd=False):
     prof.paths("allow file-read-metadata", "literal",
                ancestors(reads + writes + own_writes + own_reads + own_dirs + [runhome]))
     # sockets: the run's own (in HOME and TMPDIR), pot's bindings (the run's folder), and socket requests
-    socks = [os.path.join(rundir, os.path.basename(b["socket"])) for b in policy.get("bindings") or [] if b.get("socket")]
-    socks += [real(i["path"]) for i in B.eff(policy, "socket") if os.path.exists(i["path"])]
-    if B.has_siblings(policy, launch):
-        socks.append(os.path.join(rundir, "children.sock"))      # v2.20.0: the siblings' broker
+    socks = binding_sockets(policy, rundir, launch)
     prof.rule("allow network-bind network-outbound",
               [f"(local unix-socket (subpath {prof.p(d)}))" for d in (runhome, runtmp)]
               + [f"(remote unix-socket (subpath {prof.p(d)}))" for d in (runhome, runtmp)])
@@ -524,6 +521,16 @@ def prepare(cfg, rundir, print_cmd=False):
         json.dump(launch, f)
     if print_cmd:
         print_command(cfg, rundir, policy, launch, prof)
+
+
+def binding_sockets(policy, rundir, launch):
+    """The sockets the profile lets the run connect to: pot's bindings' (the run's folder: relay, git.fetch, git.sign,
+    nix), socket requests, and the siblings' broker."""
+    socks = [os.path.join(rundir, os.path.basename(b["socket"])) for b in policy.get("bindings") or [] if b.get("socket")]
+    socks += [real(i["path"]) for i in B.eff(policy, "socket") if os.path.exists(i["path"])]
+    if B.has_siblings(policy, launch):
+        socks.append(os.path.join(rundir, "children.sock"))      # v2.20.0: the siblings' broker
+    return socks
 
 
 def unseen(policy):

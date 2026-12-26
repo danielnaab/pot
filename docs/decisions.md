@@ -303,7 +303,7 @@ Why:
 What the signature attests, and what it does not:
 
 - **It does:** the host's pot, at run *X*'s request, signed this exact commit object with the root's key; its
-  committer is the run's identity, its `Pot-Run:` is *X*, its tree and parents were in the run's repository, and
+  committer is the run's configured identity, its `Pot-Run:` is *X*, its tree and parents were in the run's repository, and
   run *X*'s log lists its id (the `after` event's `signed`, the only list that credits a commit as host-signed).
 - **It does not:** that anyone reviewed it, that its tests pass, or that its content is safe. Reading the diff,
   the host gate and the merge stay where they were. A lead's re-signature used to come after the gate, so an agent
@@ -322,9 +322,19 @@ Costs accepted and options refused:
 - **Bubblewrap and Seatbelt only.** They share the shim and the broker's arguments (`core/bwrap.py`); the container
   and msb backends render theirs in Rust, so there the capability is not carried out yet, with a reason in
   `pot explain`, rather than half-wired.
+- **The committer is the host user.** The relay checks that the committer is the run's configured identity, and pot
+  configures the run with the host user's `user.name` and `user.email` (on Daniel's machines, Daniel). So a
+  relay-signed commit can carry the host user as its committer under the agent key: the key and the trailer say an
+  agent run made it, the committer field does not. A committer identity of the run's own was left for later
+  (review of PR #59, finding 3).
 - **The object check reads the run's object folder** through a scratch repository of the broker's own, never the
-  run's repository, whose configuration the run may write (a lazy fetch there would run a command on the host). The
-  run's alternates are still followed, so "in the run's repository" means reachable from its object folder.
+  run's repository, whose configuration the run may write (a lazy fetch there would run a command on the host).
+  The run writes that folder, so it is read only as it was when the broker started: a folder of its own, its
+  alternates unchanged (pot's clones borrow none), no link in `pack/` or at an asked id's loose file (review of PR
+  #59, finding 2). What the person's own alternates lead to, in place, still counts as the run's repository.
+- **No `encoding` header,** not even a UTF-8 spelling: git log re-encodes a message from it before readers parse its
+  trailers, and the host checks raw bytes (review of PR #59, finding 1). git writes none for UTF-8, so nothing pot's
+  runs make is lost.
 
 Reopen when the container or msb backend carries the shim, or when a run must sign a commit another run made.
 

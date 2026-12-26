@@ -3991,7 +3991,10 @@ SIGNED_LOG = "signed.jsonl"     # git.sign's broker's log of the commits it sign
 def host_signed(rundir, ev):
     """git.sign (0.17.0): a run whose broker signed for it has its log, RUNDIR/signed.jsonl (host-written, never
     through a link); then the after event gains `signed`, the ids the host signed, and a commit counts as unsigned
-    unless its id is there (a signature from anywhere else is not the host's). No log, no change."""
+    unless its id is there (a signature from anywhere else is not the host's), compared whole: the look's full ids,
+    `commit_ids`, which pot reads and never logs (review of PR #59, finding 7); a look without them credits nothing.
+    No log, no change but commit_ids gone."""
+    full = ev.pop("commit_ids", None)
     try:
         fd = os.open(os.path.join(rundir, SIGNED_LOG), os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -4009,9 +4012,11 @@ def host_signed(rundir, ev):
                 if isinstance(c, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", c) and c not in ids:
                     ids.append(c)
             ev["signed"] = ids
-    short = {c[:12] for c in ev["signed"]}
-    if isinstance(ev.get("commits"), list):
-        ev["unsigned"] = sum(1 for c in ev["commits"] if c[:12] not in short)
+    signed = set(ev["signed"])
+    if isinstance(full, list):
+        ev["unsigned"] = sum(1 for c in full if c not in signed)
+    elif isinstance(ev.get("commits"), list):
+        ev["unsigned"] = len(ev["commits"])
 
 
 def recovered_fact(events):

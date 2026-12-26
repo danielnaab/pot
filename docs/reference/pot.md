@@ -989,14 +989,20 @@ does not know is an error.
   never runs for one:
   1. **The namespace** is `git`: `pot (work): the run asked to sign in namespace file: only git commits are signed`.
   2. **The buffer is a commit object**, which the broker parses itself: the headers `tree`, `parent` (any number),
-     `author`, `committer` and an optional `encoding`, in that order, one line each, then a blank line and the
-     message, at most 1 MiB (`… the run asked to sign a buffer over 1 MiB`). A tag object, or anything else,
-     `… the run asked to sign something other than a commit object`; a buffer that already holds a `gpgsig` or
-     `gpgsig-sha256` header, `… the commit already holds a signature`; any other header (a merge's `mergetag`),
-     `… the commit has a header pot does not sign: mergetag`.
+     `author` and `committer`, in that order, one line each, then a blank line and the message, at most 1 MiB
+     (`… the run asked to sign a buffer over 1 MiB`). A tag object, or anything else, `… the run asked to sign
+     something other than a commit object`; a buffer that already holds a `gpgsig` or `gpgsig-sha256` header,
+     `… the commit already holds a signature`; an `encoding` header, whatever it names, `… the commit names an
+     encoding: pot signs UTF-8 messages only` (git writes none for a UTF-8 message; with one, `git log` and
+     `%(trailers)` re-encode the message before they read it, so the `Pot-Run:` they show would not be the bytes the
+     host checked); any other header (a merge's `mergetag`), `… the commit has a header pot does not sign:
+     mergetag`.
   3. **The committer is the run's identity**, the `user.name` and `user.email` pot writes into the run's
-     `~/.gitconfig` (git's trimming of a name's ends applied): `… the commit's committer is NAME <EMAIL>, not the
-     run's (…)`. The author may differ: a cherry-pick or an amend keeps it.
+     `~/.gitconfig`, as git writes them (the characters it drops at their ends, and `<`, `>` and newlines inside):
+     `… the commit's committer is NAME <EMAIL>, not the run's (…)`. The author may differ: a cherry-pick or an amend
+     keeps it. That identity is the host user's, from the host's git config at the workspace (on a person's machine,
+     the person), so a relay-signed commit carries the host user as its committer under the root's signing key: the
+     signature says which key signed and the trailer which run asked, not that the person committed it.
   4. **The message's first `Pot-Run:` trailer is this run's id** ([trailer/1](../../contracts/trailer-1.md)), read
      by host git's own parser (`git interpret-trailers --parse --no-divider`, from a private file, in a scratch
      repository of the broker's own, with no system or global config), never through the run's repository:
@@ -1008,9 +1014,18 @@ does not know is an error.
      workspace's git directory, in a clone the clone's. Host git asks, in the broker's scratch repository with the
      run's `objects/` as an alternate, so no configuration, hook or lazy fetch of the run's repository is read or
      run: `… the commit's parent 1a2b3c4d5e6f is not in the run's repository`. A commit in a submodule is not in the
-     run's repository, so it is refused.
+     run's repository, so it is refused. The run writes its object folder, so host git reads it only as it was when
+     the run's broker started, checked before and after it reads: `objects/` a folder, not a link, at the same real
+     path (`… the run's repository's objects folder is not a folder of its own`); `objects/info/alternates` exactly
+     as it was (`… the run's repository's objects/info/alternates is not what it was when the run started`: pot's
+     clones borrow no objects, and a workspace in place keeps whatever it borrowed before the run); and no link in
+     `objects/pack/`, nor at the fan-out folder or loose file of an id asked for (`… the run's repository's objects
+     folder holds a link (pack/pack-….pack)`). So the run can't have a commit signed over another host
+     repository's objects, nor ask whether an object exists anywhere on the host.
   6. **At most 1000 signatures** a run: then `… busy: the run has had 1000 commits signed, its cap`. A rebase of a
-     long branch fits.
+     long branch fits. Refused requests start host git too: after 100 of them every request is `… busy: the run has
+     had 100 signing requests refused, its cap`; and at most 4 signing connections are open at once, another
+     answered `busy: 4 signing requests at once` before it is read.
 
   Then host `ssh-keygen -Y sign -n git -f KEY` signs it (your `gpg.ssh.program` when your git config names one,
   as host git would; `-U` and the public key for an agent-held key), one request at a time, with a minute's
@@ -1023,7 +1038,7 @@ does not know is an error.
   credited. A run without the capability, or without a binding, is unchanged: unsigned commits, and the re-signing
   hint.
   - **What the signature says.** The host's pot, at run *X*'s request, signed this exact commit object with the
-    root's key; its committer is the run's identity, its `Pot-Run:` is *X* (the host checked it), its tree and
+    root's key; its committer is the run's identity (the host user's), its `Pot-Run:` is *X* (the host checked it), its tree and
     parents were in the run's repository, and run *X*'s log lists its id. Not that anyone reviewed it, that its
     tests pass, or that its content is safe: read the diff and gate it as before.
   - **What the run cannot make the host sign:** a tag, a commit naming another run or none, a commit with another
@@ -1146,7 +1161,7 @@ programs.pot.bindings = {
 |---|---|
 | `status.relay` | `workmux = true` |
 | `git.fetch` | `broker = "git"`; `key.agent = true` or `key.file = "~/…"` |
-| `git.sign` | `key.file = "~/…"` (the private key, which only `ssh-keygen` reads; its `.pub` beside it names the key in the run's `~/.gitconfig`), or `key.agent = true` with `key.public` (the public key, or a file that holds it; the agent holds the private key). Its selector is `*`. A binding with neither, or both, is refused: `pot (work): bindings.git.sign."*" needs key.file, or key.agent = true with key.public …`. With no public key, or no `user.name` and `user.email` at the workspace (the run's committer), a run stops before its command starts. |
+| `git.sign` | `key.file = "~/…"` (the private key, which only `ssh-keygen` reads; its `.pub` beside it names the key in the run's `~/.gitconfig`), or `key.agent = true` with `key.public` (the public key, or a file that holds it; the agent holds the private key). Its selector is `*`. A binding with neither, or both, or `key.file` with `key.public`, is refused: `pot (work): bindings.git.sign."*" needs key.file, or key.agent = true with key.public …`. With no public key, or no `user.name` and `user.email` at the workspace (the run's committer), a run stops before its command starts. |
 | `nix` | `via = "daemon-untrusted"`; `trustDaemon = true`, which the relay needs: the root trusts the host's nix daemon with the run's builds, its environment, remote builders and hooks ([the nix capability](#capabilities)) |
 | `credential` | `via = "env"` (the default: the variables hold the value) or `"file"` (each variable names a file that holds it, in `/run/pot/secrets`); `from.file = "~/…"` or `from.envFile = "~/…"` (a [key file](#key-files)), or `from.env = "NAME"` (the host's variable); `refresh`, the host command that the startup line names when the variables are unset or expired. `via = "proxy"` is refused: `… 1a carries env and file (proxy comes in a later release)` (the message's `1a` is this release). |
 | `mcp` | `url`; `via = "env"` or `"file"`, as for `credential`; `env`, the variable that holds the key; `from.file` (a [key file](#key-files)) and the other `from` forms; `header` (default `"Authorization"`) and `scheme` (default `"Bearer"`; `""` sends the bare key) |
