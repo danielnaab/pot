@@ -544,6 +544,54 @@ class Compose(unittest.TestCase):
         self.assertEqual((c["effective"], c["why"]), (False, "no binding"))
         self.assertEqual(len(rep["noBinding"]), 1)
 
+    def test_git_sign_bound(self):
+        # 0.17.0: git.sign is carried out (the host's signing relay); its binding names the root's key, a reference only
+        r = root(kits={"d": {"requests": {"capabilities": [{"name": "git.sign"}]}}}, contexts={"work": {"include": ["d"]}},
+                 bindings={"git.sign": {"*": {"key": {"file": "~/.ssh/agent_signing"}}}})
+        g = granted(("root:d", ["capability git.sign"]))
+        p, rep = C.compose(inp(r=r, grants=g))
+        c = [i for i in p["items"] if i["kind"] == "capability"][0]
+        self.assertEqual((c["effective"], c.get("why")), (True, None))
+        self.assertEqual(p["bindings"], [{"capability": "git.sign", "selector": "*", "kit": "root:d",
+                                          "request": "capability git.sign", "socket": "/run/pot/sign.sock",
+                                          "see": ["signer shim (gpg.ssh.program)"],
+                                          "key": {"file": "~/.ssh/agent_signing"}}])
+        self.assertIn("~/.ssh/agent_signing", C.binding_files(r))     # the private key is hidden from every run
+        self.assertEqual(C.binding_desc("git.sign", {"key": {"file": "~/.ssh/agent_signing"}}),
+                         "host signing relay (commits of this run's only), key ~/.ssh/agent_signing")
+
+    def test_git_sign_without_binding(self):
+        r = root(kits={"d": {"requests": {"capabilities": [{"name": "git.sign"}]}}}, contexts={"work": {"include": ["d"]}})
+        g = granted(("root:d", ["capability git.sign"]))
+        p, rep = C.compose(inp(r=r, grants=g))
+        c = [i for i in p["items"] if i["kind"] == "capability"][0]
+        self.assertEqual((c["effective"], c["why"]), (False, "no binding"))
+        self.assertEqual(p["bindings"], [])
+
+    def test_git_sign_binding_needs_a_key(self):
+        for key in ({}, {"agent": True}, {"file": "~/k", "agent": True}):
+            r = root(kits={"d": {"requests": {"capabilities": [{"name": "git.sign"}]}}}, contexts={"work": {"include": ["d"]}},
+                     bindings={"git.sign": {"*": {"key": key}}})
+            with self.subTest(key=key), self.assertRaisesRegex(C.Refusal, 'bindings.git.sign."\\*" needs key.file, or key.agent = true with key.public'):
+                C.compose(inp(r=r, grants=granted(("root:d", ["capability git.sign"]))))
+
+    def test_git_sign_under_the_container_and_msb_backends(self):
+        # their shims and broker are rendered in Rust: git.sign is bound under bubblewrap and Seatbelt only, for now
+        for kind in ("container", "msb"):
+            r = root(kits={"d": {"requests": {"capabilities": [{"name": "git.sign"}]}}}, contexts={"work": {"include": ["d"]}},
+                     bindings={"git.sign": {"*": {"key": {"file": "~/.ssh/agent_signing"}}}},
+                     backends={kind: {"kind": kind, "program": "/x"}})
+            i = inp(r=r, grants=granted(("root:d", ["capability git.sign"])))
+            i["backendName"] = kind
+            p, rep = C.compose(i)
+            c = [x for x in p["items"] if x["kind"] == "capability"][0]
+            with self.subTest(kind=kind):
+                self.assertEqual((c["effective"], c["why"]),
+                                 (False, "git.sign is bound under bubblewrap and Seatbelt only in this release"))
+                self.assertEqual(p["bindings"], [])
+                self.assertEqual([(k, why) for k, _, why in rep["notHere"]],
+                                 [("root:d", "git.sign is bound under bubblewrap and Seatbelt only in this release")])
+
     def unverified(self, **extra):
         return {"name": "sk", "path": "s/sk", "identity": "git:u", "url": "u", "commit": "c", "tag": None,
                 "verified": False, "manifest": {"requests": {"network": ["sk.example"]},
