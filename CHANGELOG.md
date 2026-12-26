@@ -17,8 +17,9 @@ v2.14.0's `sandbox` on).
   `git`, under 1 MiB, with no signature, `encoding` or other extra header, whose committer is the run's identity (the
   host user's `user.name` and `user.email`, so the host user is the committer of a relay-signed commit), whose first
   `Pot-Run:` trailer (git's parser, on the host) is the run's id, whose tree and parents are in the run's repository
-  as its object folder was when the run started (no link, no new alternates), and at most 1000 a run; after 100
-  refusals, and past 4 connections at once, it answers busy. Each refusal fails the commit with its reason and goes
+  as its object folder was when the run started (no link) and with no object alternates at all, and at most 1000 a
+  run; after 100 refusals, and past 4 connections at once, it answers busy, and a connection idle for 30 seconds is
+  closed. Each refusal fails the commit with its reason and goes
   to the run's denials.
   pot never reads the private key, and it never enters the run. The run's `after` event gains `signed`, the ids the
   host signed (runs/2: a key a log's event may gain); a commit counts as unsigned unless its id is there, so the

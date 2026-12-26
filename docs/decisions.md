@@ -329,9 +329,16 @@ Costs accepted and options refused:
   (review of PR #59, finding 3).
 - **The object check reads the run's object folder** through a scratch repository of the broker's own, never the
   run's repository, whose configuration the run may write (a lazy fetch there would run a command on the host).
-  The run writes that folder, so it is read only as it was when the broker started: a folder of its own, its
-  alternates unchanged (pot's clones borrow none), no link in `pack/` or at an asked id's loose file (review of PR
-  #59, finding 2). What the person's own alternates lead to, in place, still counts as the run's repository.
+  The run writes that folder, so it is read only as it was when the broker started (a folder of its own at the same
+  real path), with no link in `pack/` or at an asked id's loose file, and with no object alternates at all: a
+  repository with `objects/info/alternates`, or a link at `objects/info` or at it, is refused (review of PR #59,
+  finding 2, and its re-review). A snapshot at the start would trust what an earlier run in the same workspace
+  planted (pot pins `.git/info`, not `objects/info`), and no repository of Daniel's uses alternates, so a workspace
+  that borrows objects can't use `git.sign`. A link swapped in and out between the before and after checks still
+  races them: blind under bubblewrap's pid namespace, each miss counted toward the refusal cap, a win worth one
+  commit over an object whose id the run already knows, or one bit of existence. Running host git's `cat-file`
+  under a sandbox that mounts only the run's repository would close it; that, and pinning `objects/info`, change
+  sandbox policy, so they wait for their own change.
 - **No `encoding` header,** not even a UTF-8 spelling: git log re-encodes a message from it before readers parse its
   trailers, and the host checks raw bytes (review of PR #59, finding 1). git writes none for UTF-8, so nothing pot's
   runs make is lost.
