@@ -45,6 +45,7 @@ def main(argv):
             B.FETCH_FAILED.append(P.visible(f"the host's look failed ({type(e).__name__}: {e})")[:300])
             print(P.visible(f"pot: the host's look at the clone failed: {type(e).__name__}: {e}"), file=sys.stderr)
             ev["fetch_failed"] = "; ".join(B.FETCH_FAILED)
+    ev.pop("commit_ids", None)      # git.sign's, which the container backend does not carry: its event unchanged
     print(json.dumps(ev))
     return 0
 

@@ -859,16 +859,17 @@ item on its own.
 ### Capabilities
 
 A capability is a request named by its effect, and a root [binding](#bindings) carries it out. Every name is
-reserved now. 0.1.0 binds the first five; the others come in a later release.
+reserved now. 0.1.0 binds the first five, 0.17.0 `git.sign`; the others come in a later release.
 
-| Capability | Binding in 0.1.0 | Class |
+| Capability | Binding | Class |
 |---|---|---|
 | `status.relay` | a relay and a `workmux` shim | ordinary |
 | `git.fetch { remote }` | an ssh shim and a host broker that allows only `git-upload-pack` | ordinary |
 | `credential { host; env }` | by `env` or `file`. Later: a proxy that replaces the auth header; `sigv4`. | powerful |
 | `mcp { server }` | a fixed MCP config, with a `credential` by `env` or `file`. Later: by proxy. | powerful |
 | `nix { build }` | a relay to an untrusted Nix daemon | powerful |
-| `git.push { remote; refs }`, `git.sign`, `ops.read` | later | powerful |
+| `git.sign` | since 0.17.0: a signer shim and the host's signing relay, which signs the run's own commits as it makes them (bubblewrap and Seatbelt) | powerful |
+| `git.push { remote; refs }`, `ops.read` | later | powerful |
 | `delegate { … }` | later | powerful |
 
 Also reserved: the network forms `host-loopback:PORT` and `{ host; via = "forward"; }`. A field that this version
@@ -976,6 +977,85 @@ does not know is an error.
     The broker sets `SIGCHLD` to its default before it starts any (review 3): inherited ignored, the kernel would
     reap ssh at its exit, unseen, and its pid, its group's id, could name another group; a worker reaped by another
     all the same is never signalled again, its place is freed, and the log says so once.
+- **`git.sign`** (since 0.17.0): the run's commits are signed as it makes them, by the host, with the key the
+  root's binding names, so the ids the run reports are final (no re-signing rebase). The run's `~/.gitconfig` sets
+  `commit.gpgsign = true`, `gpg.format = ssh`, `user.signingkey = key::<the binding's public key>` and
+  `gpg.ssh.program = /run/pot/bin/pot-sign` (under Seatbelt, the run folder's `bin/pot-sign`); `tag.gpgsign` stays
+  false. git runs the shim as it would `ssh-keygen -Y sign -n git -f KEYFILE BUFFER`; the shim sends the namespace
+  and the buffer to the run's broker on `/run/pot/sign.sock`, writes the signature it gets back to `BUFFER.sig`, or
+  prints the broker's reason and exits 1, and git fails the commit as for any signer's failure. The shim does
+  nothing else: `pot (work): pot-sign only signs (git's -Y sign): verify signatures on the host`. The broker signs
+  only when every check passes, in this order; each refusal goes to the run's stderr and its denials, and the signer
+  never runs for one:
+  1. **The namespace** is `git`: `pot (work): the run asked to sign in namespace file: only git commits are signed`.
+  2. **The buffer is a commit object**, which the broker parses itself: the headers `tree`, `parent` (any number),
+     `author` and `committer`, in that order, one line each, then a blank line and the message, at most 1 MiB
+     (`… the run asked to sign a buffer over 1 MiB`). A tag object, or anything else, `… the run asked to sign
+     something other than a commit object`; a buffer that already holds a `gpgsig` or `gpgsig-sha256` header,
+     `… the commit already holds a signature`; an `encoding` header, whatever it names, `… the commit names an
+     encoding: pot signs UTF-8 messages only` (git writes none for a UTF-8 message; with one, `git log` and
+     `%(trailers)` re-encode the message before they read it, so the `Pot-Run:` they show would not be the bytes the
+     host checked); any other header (a merge's `mergetag`), `… the commit has a header pot does not sign:
+     mergetag`.
+  3. **The committer is the run's identity**, the `user.name` and `user.email` pot writes into the run's
+     `~/.gitconfig`, as git writes them (the characters it drops at their ends, and `<`, `>` and newlines inside):
+     `… the commit's committer is NAME <EMAIL>, not the run's (…)`. The author may differ: a cherry-pick or an amend
+     keeps it. That identity is the host user's, from the host's git config at the workspace (on a person's machine,
+     the person), so a relay-signed commit carries the host user as its committer under the root's signing key: the
+     signature says which key signed and the trailer which run asked, not that the person committed it.
+  4. **The message's first `Pot-Run:` trailer is this run's id** ([trailer/1](../../contracts/trailer-1.md)), read
+     by host git's own parser (`git interpret-trailers --parse --no-divider`, from a private file, in a scratch
+     repository of the broker's own, with no system or global config), never through the run's repository:
+     `… the commit's message has no Pot-Run: trailer (this run is 7f3a)`, or `… the commit's Pot-Run: is 1c2d, not
+     this run's (7f3a)`. [pot trailer](#trailer) writes it for a `-m` or `-F` message, an amend and a merge; an
+     editor's message needs it written by hand (git 2.54 or later runs the hook). A commit kept from another run
+     (a rebase of an earlier run's branch) names that run, and is refused: sign it on the host.
+  5. **The tree and each parent exist** in the run's repository, with their types (a tree, commits): in place the
+     workspace's git directory, in a clone the clone's. Host git asks, in the broker's scratch repository with the
+     run's `objects/` as an alternate, so no configuration, hook or lazy fetch of the run's repository is read or
+     run: `… the commit's parent 1a2b3c4d5e6f is not in the run's repository`. A commit in a submodule is not in the
+     run's repository, so it is refused. The run writes its object folder, so host git reads it only as it was when
+     the run's broker started, checked before and after it reads: `objects/` a folder, not a link, at the same real
+     path (`… the run's repository's objects folder is not a folder of its own`); no object alternates at all,
+     `objects/info` absent or a plain folder with no `alternates` in it, of any kind (`… the run's repository has
+     object alternates: git.sign signs only in a repository whose objects are its own`: pot's clones borrow no
+     objects, and an earlier run in the same workspace could have planted either before this run started, so their
+     being there at the start trusts nothing); and no link in `objects/pack/`, nor at the fan-out folder or loose
+     file of an id asked for (`… the run's repository's objects folder holds a link (pack/pack-….pack)`). A
+     workspace that borrows objects can't use `git.sign`.
+     **What remains:** a race. A link swapped in and swapped back out between the before and the after checks is
+     not seen. Its own pid namespace hides host git's processes from the run, but not their file activity: the run
+     owns its object folder and can watch it (inotify), and so time the swap. Each win is still at most one commit
+     signed over an object whose id the run already knows, or one bit (whether that object exists somewhere it
+     pointed), bounded by the caps of 100 refusals and 1000 signatures. The real fix is host git's `cat-file` in a
+     sandbox that mounts only the run's repository.
+  6. **At most 1000 signatures** a run: then `… busy: the run has had 1000 commits signed, its cap`. A rebase of a
+     long branch fits. Refused requests start host git too: after 100 of them every request is `… busy: the run has
+     had 100 signing requests refused, its cap`; and at most 4 signing connections are open at once, another
+     answered `busy: 4 signing requests at once` before it is read; one that sends no request within 30 seconds is
+     answered `no request in 30 s` and closed, so idle connections can't hold the run's own signing.
+
+  Then host `ssh-keygen -Y sign -n git -f KEY` signs it (your `gpg.ssh.program` when your git config names one,
+  as host git would; `-U` and the public key for an agent-held key), one request at a time, with a minute's
+  timeout. pot never reads the private key: the signer does, as for the [check/1 notes commit](#the-check1-note). The
+  key must be in your agent or unencrypted: the broker has no terminal to ask for a passphrase. The broker computes
+  the id the signed commit has (the buffer with git's signature header inserted) and appends `{commit, time}` to
+  the run folder's `signed.jsonl`, which the run cannot see; the run's `after` event lists them in `signed`
+  ([runs/2](../../contracts/runs-2.md)), and a commit counts as signed (for `unsigned`, the exit line's hint and
+  `pot review --fetch`'s `sign:` line) only when its id is there, so a signature the host did not make is not
+  credited. A run without the capability, or without a binding, is unchanged: unsigned commits, and the re-signing
+  hint.
+  - **What the signature says.** The host's pot, at run *X*'s request, signed this exact commit object with the
+    root's key; its committer is the run's identity (the host user's), its `Pot-Run:` is *X* (the host checked it), its tree and
+    parents were in the run's repository, and run *X*'s log lists its id. Not that anyone reviewed it, that its
+    tests pass, or that its content is safe: read the diff and gate it as before.
+  - **What the run cannot make the host sign:** a tag, a commit naming another run or none, a commit with another
+    committer, a commit over objects it lacks, or anything outside namespace `git` (ssh signatures are
+    namespace-separated, so no `file` signature and no ssh login). The private key never enters the run, and the
+    binding's `key.file` is hidden from every run.
+  - **Backends.** Bubblewrap and Seatbelt, in place and in a clone. Under the container and msb backends the
+    capability is not carried out in this release: `pot explain` shows `git.sign is bound under bubblewrap and
+    Seatbelt only in this release`, and so does the startup line.
 - **`credential`:** `pot` reads the value on the host when the run starts. With `via = "env"` (the default) it
   sets the value as the request's `env` variables. With `via = "file"` (since 0.2.0) it writes the value to
   `/run/pot/secrets/NAME`, a file of the run's own (mode 400, your user's, read-only to the run and seen by no
@@ -1076,6 +1156,7 @@ no binding is inert: the startup line notes `CAPABILITY: no binding`, and `pot e
 programs.pot.bindings = {
   "status.relay"."*" = { workmux = true; };
   "git.fetch"."ssh://forgejo@platform-vm:2222/*" = { broker = "git"; key.agent = true; };
+  "git.sign"."*" = { key.file = "~/.ssh/agent_signing"; };
   nix."*" = { via = "daemon-untrusted"; trustDaemon = true; };
   credential."api.anthropic.com kit=claude-code@personal" = {
     via = "env"; from.file = "~/.config/pot/claude-token-personal"; };
@@ -1088,6 +1169,7 @@ programs.pot.bindings = {
 |---|---|
 | `status.relay` | `workmux = true` |
 | `git.fetch` | `broker = "git"`; `key.agent = true` or `key.file = "~/…"` |
+| `git.sign` | `key.file = "~/…"` (the private key, which only `ssh-keygen` reads; its `.pub` beside it names the key in the run's `~/.gitconfig`), or `key.agent = true` with `key.public` (the public key, or a file that holds it; the agent holds the private key). Its selector is `*`. A binding with neither, or both, or `key.file` with `key.public`, is refused: `pot (work): bindings.git.sign."*" needs key.file, or key.agent = true with key.public …`. With no public key, or no `user.name` and `user.email` at the workspace (the run's committer), a run stops before its command starts. |
 | `nix` | `via = "daemon-untrusted"`; `trustDaemon = true`, which the relay needs: the root trusts the host's nix daemon with the run's builds, its environment, remote builders and hooks ([the nix capability](#capabilities)) |
 | `credential` | `via = "env"` (the default: the variables hold the value) or `"file"` (each variable names a file that holds it, in `/run/pot/secrets`); `from.file = "~/…"` or `from.envFile = "~/…"` (a [key file](#key-files)), or `from.env = "NAME"` (the host's variable); `refresh`, the host command that the startup line names when the variables are unset or expired. `via = "proxy"` is refused: `… 1a carries env and file (proxy comes in a later release)` (the message's `1a` is this release). |
 | `mcp` | `url`; `via = "env"` or `"file"`, as for `credential`; `env`, the variable that holds the key; `from.file` (a [key file](#key-files)) and the other `from` forms; `header` (default `"Authorization"`) and `scheme` (default `"Bearer"`; `""` sends the bare key) |
@@ -2088,7 +2170,8 @@ pot review [RUN] [--fetch|--discard] [--since T] [--until T] [--command NAME] [-
     scions/sbd: its commits are in that submodule's refs/remotes/pot-1ac1/* (a fix there goes to its provider)
   ```
 
-  `sign:` appears only when your git config signs: it makes a local branch `pot-ID` of the run's commits and
+  `sign:` appears only when your git config signs and some of the run's commits are unsigned (with `git.sign`,
+  those the host did not sign for the run): it makes a local branch `pot-ID` of the run's commits and
   signs them, and `take it:` then merges that branch (`git merge pot-1ac1`); without signing, `take it:` is
   `git merge pot-1ac1/main`. `--fetch` fetches only the refs the run moved, and names the base's branch first,
   then the others by name, as the exit line counts them. Each repository is fetched on its own, with only the refs
@@ -2161,7 +2244,9 @@ states are `running`, `exited` (also a run whose pot ended without an exit: kill
   `ended      unknown: pot ended without an exit (killed or crashed)`; `clone` (the base, commits, unsigned, size,
   `kept until` or `discarded`, `fetched: pot-ID/main`, uncommitted files: `N uncommitted (they stay in the clone)`, or
 for an msb run `(discarded with the VM)`), for a `pot host` run `commits    N on HEAD
-  · M fetched · pot runs ID --json` (and `note       fetched commits not told apart (no reflog for REF)`), a `note`
+  · M fetched · pot runs ID --json` (and `note       fetched commits not told apart (no reflog for REF)`), for a
+  run with [`git.sign`](#capabilities) (since 0.17.0) `signed     N commits by the host (git.sign) · pot runs ID
+  --json` (or `none yet`), a `note`
   row for each submodule with a submodule of its own that was not cloned, `attention`, and `next` (for review,
   `pot review ID · pot review ID --fetch`, or after a failed staging with nothing staged `pot review ID · pot review ID --discard (the staging fetch failed: nothing to fetch)`; for stopped, the fix):
 
@@ -2176,7 +2261,12 @@ for an msb run `(discarded with the VM)`), for a `pot host` run `commits    N on
   ```
 
   An unknown id: `pot runs: no run ffff in pot's state (pot runs lists them)` (exit 1).
-- **`--json`** prints one record on one line, or `{ "version": 2, "runs": [ … ] }`.
+- **`--json`** prints one record on one line, or `{ "version": 2, "runs": [ … ] }`. Since 0.17.0 a record of a run
+  with the `git.sign` binding has `signed`: the full ids of the commits the host's relay signed for it, in order,
+  read from its log as they are signed while the run has no `after` event (a run still alive, such as a worker a lead
+  finishes the branch of), then from its `after` event. It is absent, not empty, for a run without the binding, and
+  `[]` for one with the binding and nothing signed yet. A lead checks a branch's commits against it before taking
+  them as host-signed.
 - **`--follow`:** `pot runs ID --follow` prints the run's events as they come, as lines `HH:MM:SS start CONTEXT
   ARGV`, `HH:MM:SS exit S`, `after N commits` (`(recovered)` when pot completed it later), `HH:MM:SS stopped (125,
   REASON)` and `denied HOST:PORT (Nx)`, until it ends, and exits with its status: 125 when it stopped, 1 when it was
@@ -2362,7 +2452,9 @@ pot: --net pypi.org:443 was for this run.
   A long line wraps at the terminal's width (else 100 columns), its continuations indented four spaces.
 - New git metadata and gitlinks, and changed host-run files.
 - Unsigned commits on local branches and `HEAD` (never `refs/remotes`), only when your git config signs
-  (`commit.gpgsign`). On a branch with no commit yet, the hint is
+  (`commit.gpgsign`). With `git.sign`, a commit counts as unsigned unless the host signed it for this run (its id in
+  the after event's `signed`), so a run whose commits the relay signed has no hint. On a branch with no commit yet,
+  the hint is
   `git rebase --root --exec 'git commit --amend --no-edit -S'`.
 - [Memory](#claude-code) that the run wrote: files for you to read, and copy into the host's memory by hand if you
   want them. Nothing applies them.
@@ -2490,7 +2582,9 @@ handler is also exported to the run as the function `BASH_FUNC_command_not_found
 when it is absent.
 
 Inside, git uses a generated `~/.gitconfig`: `user.name` and `user.email` from the host's git config at the
-workspace, `commit.gpgsign` and `tag.gpgsign` false, and `safe.directory = *`. Commits are unsigned. Since v2.21.0
+workspace, `commit.gpgsign` and `tag.gpgsign` false, and `safe.directory = *`. Commits are unsigned, but with
+[`git.sign`](#capabilities) (since 0.17.0): then `commit.gpgsign` is true and the host signs each commit through the
+`pot-sign` shim. Since v2.21.0
 it also wires the run's pot as a `prepare-commit-msg` hook (`hook.pot-trailer`, [pot trailer](#trailer)), so the
 run's commits carry `Pot-Run: <id>`.
 

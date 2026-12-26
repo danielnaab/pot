@@ -279,6 +279,73 @@ Costs accepted and options refused:
 
 Reopen when a file pot does not generate needs the same treatment (a kit-declared generator, run sandboxed).
 
+## The host signs a run's commits as it makes them
+
+Since 0.17.0, a run granted `git.sign` under a root that binds it has its commits signed by the host as it makes
+them, through a relay on the run's broker ([git.sign](reference/pot.md#capabilities)): the run's git calls the
+`pot-sign` shim as its ssh signer, and the broker signs a buffer only when it is a commit object of this run's own
+(namespace `git`, no other header, under 1 MiB, the run's committer, its `Pot-Run:` naming the run, its tree and
+parents in the run's repository, under a count cap), with the key the root's binding names. Decided 2026-12-26.
+
+Why:
+
+- **The ids a run reports are final.** Before, a lead re-signed a run's commits by rebase after the run, which
+  changed every id the worker had reported, in place and in a clone alike.
+- **The relay, not signing at staging.** Signing as the host stages a clone's commits misses in-place runs, and
+  still changes the ids. There is no staging fallback: a root without the binding gets unsigned commits and the
+  re-signing hint, as before.
+- **pot stays key-agnostic, and no repository chooses its signer.** The root's binding names the key (principle 3);
+  pot never reads a private key, `ssh-keygen` does, as it already does for the check/1 notes commit. The key never
+  enters the run, and its file is hidden from every run.
+- **The trailer becomes evidence for a relay-signed commit.** The host reads the message's `Pot-Run:` with git's
+  own parser and signs only when it names the run, so for such a commit trailer/1's claim is one the host checked.
+
+What the signature attests, and what it does not:
+
+- **It does:** the host's pot, at run *X*'s request, signed this exact commit object with the root's key; its
+  committer is the run's configured identity, its `Pot-Run:` is *X*, its tree and parents were in the run's repository, and
+  run *X*'s log lists its id (the `after` event's `signed`, the only list that credits a commit as host-signed).
+- **It does not:** that anyone reviewed it, that its tests pass, or that its content is safe. Reading the diff,
+  the host gate and the merge stay where they were. A lead's re-signature used to come after the gate, so an agent
+  key's signature also meant "a lead gated it"; with the relay it no longer does. Nothing reads it that way:
+  tuteur's `ci signers` reads an `agent@` signature as "an agent made this, it needs a `Pot-Run:`", and pot's
+  `edgeSigners` count only commits on a provider's `main`, which only a person's merge puts there.
+
+Costs accepted and options refused:
+
+- **A compromised run can have its own work signed,** whatever it contains, on any base it has, up to the cap: the
+  same exposure as a lead re-signing a branch without reading it. It cannot have a tag, another run's commit, another
+  committer's, a commit over objects it lacks, or anything outside namespace `git` signed (no `file` signature, no
+  ssh login).
+- **A commit kept from another run is refused:** a rebase of an earlier run's branch keeps that run's `Pot-Run:`.
+  Sign such commits on the host, as before.
+- **Bubblewrap and Seatbelt only.** They share the shim and the broker's arguments (`core/bwrap.py`); the container
+  and msb backends render theirs in Rust, so there the capability is not carried out yet, with a reason in
+  `pot explain`, rather than half-wired.
+- **The committer is the host user.** The relay checks that the committer is the run's configured identity, and pot
+  configures the run with the host user's `user.name` and `user.email` (on Daniel's machines, Daniel). So a
+  relay-signed commit can carry the host user as its committer under the agent key: the key and the trailer say an
+  agent run made it, the committer field does not. A committer identity of the run's own was left for later
+  (review of PR #59, finding 3).
+- **The object check reads the run's object folder** through a scratch repository of the broker's own, never the
+  run's repository, whose configuration the run may write (a lazy fetch there would run a command on the host).
+  The run writes that folder, so it is read only as it was when the broker started (a folder of its own at the same
+  real path), with no link in `pack/` or at an asked id's loose file, and with no object alternates at all: a
+  repository with `objects/info/alternates`, or a link at `objects/info` or at it, is refused (review of PR #59,
+  finding 2, and its re-review). A snapshot at the start would trust what an earlier run in the same workspace
+  planted (pot pins `.git/info`, not `objects/info`), and no repository of Daniel's uses alternates, so a workspace
+  that borrows objects can't use `git.sign`. A link swapped in and out between the before and after checks still
+  races them: the pid namespace hides host git's processes, not its file activity, so the run can watch its own
+  object folder (inotify) and time the swap. Each win is still at most one commit over an object whose id the run
+  already knows, or one bit of existence, bounded by the 100-refusal and 1000-signature caps. The real fix is host
+  git's `cat-file` in a sandbox that mounts only the run's repository; that, and pinning `objects/info`, change
+  sandbox policy, so they wait for their own change.
+- **No `encoding` header,** not even a UTF-8 spelling: git log re-encodes a message from it before readers parse its
+  trailers, and the host checks raw bytes (review of PR #59, finding 1). git writes none for UTF-8, so nothing pot's
+  runs make is lost.
+
+Reopen when the container or msb backend carries the shim, or when a run must sign a commit another run made.
+
 ## Sources
 
 - [pot](reference/pot.md), [siblings, not nesting](reference/pot-siblings.md)
@@ -286,6 +353,7 @@ Reopen when a file pot does not generate needs the same treatment (a kit-declare
 - [core/pot.py](../core/pot.py): finding the flake, the bundle and the missing-bundle warning, grants, runs;
   `release_moves`, `generated_why`, `scion_accepts`, `edge_pairs`
 - [core/releases.py](../core/releases.py): fetching and verifying release tags, and edge commits (`Edges`)
+- [core/broker.py](../core/broker.py) and [core/sign.py](../core/sign.py): git.sign's relay and its checks
 - [lib/kits-for.nix](../lib/kits-for.nix): `kitsFor`, which any producer calls, and `kitsJust`, the text of
   `kits.just`
 - graft's [decisions](https://github.com/danielnaab/graft/blob/v2/docs/decisions.md): "Enforce the boundary in a

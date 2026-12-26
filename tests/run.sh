@@ -562,6 +562,9 @@ EOF
         };
         kits.fetcher.commands.fetchtest = { program = "\${nixpkgs.legacyPackages.\${s}.bashInteractive}/bin/bash";
           requests.capabilities = [ { name = "git.fetch"; remote = "ssh://git@fake.example/*"; } ]; };
+        # 0.17.0: git.sign, bound below to a key the test makes ($work/sbsign), never one of the host's
+        kits.signer.commands.signtest = { program = "\${nixpkgs.legacyPackages.\${s}.bashInteractive}/bin/bash";
+          requests.capabilities = [ { name = "git.sign"; } ]; };
         kits.fixed.commands.fixedtest = { program = "\${nixpkgs.legacyPackages.\${s}.bashInteractive}/bin/bash";
           fixedDirs = { "~/.claude/plugins" = "$work/cfg/plugins"; "~/.claude/skills" = "$work/cfg/skills"; };
           realDirs = [ "~/.claude/plugins" ]; skillDirs = [ "synced" ];
@@ -579,6 +582,7 @@ EOF
           mcp.s = { url = "https://mcp.example/mcp"; via = "env"; env = "MCPKEY"; from.file = "$work/sbmcp.env"; };
           nix."*" = { via = "daemon-untrusted"; trustDaemon = true; };
           "git.fetch"."ssh://git@fake.example/*" = { broker = "git"; key.agent = true; };
+          "git.sign"."*" = { key.file = "$work/sbsign"; };
         };
         # instances chosen by the caller's variables (agent.select.env): the most specific match wins
         kits."sel@a" = { version = "1.1"; agent.select.env.SELV = "a"; commands.seltest.program = "\${nixpkgs.legacyPackages.\${s}.bashInteractive}/bin/bash"; };
@@ -1062,6 +1066,33 @@ FAKE
   expect "the broker ran upload-pack alone" test "$(grep -c . "$work/ssh.log")" = 1
   expect "with a config of its own, connection sharing off" grep -q "^-F .* -- fake.example git-upload-pack .* | batchmode yes controlmaster no" "$work/ssh.log"
   expect "and logs each fetch" grep -q "fetch ssh://git@fake.example$work/sbk.git" "$work"/sbstate/runs/*/bindings.log
+
+  # S: git.sign (0.17.0): the host's relay signs the run's own commits as it makes them, with the binding's key (made
+  # here); a commit naming another run, and a tag, are refused, and git fails them; the key is hidden from the run
+  local osh && osh=$(nix build --no-link --print-out-paths "$np#openssh^out")/bin
+  rm -f "$work/sbsign" "$work/sbsign.pub" && "$osh/ssh-keygen" -q -t ed25519 -N '' -C pot-test -f "$work/sbsign"
+  printf 'test@example.com namespaces="git" %s\n' "$(cat "$work/sbsign.pub")" > "$work/sbsigners"
+  ran "pot: pot grant signer" tty_ $'y\n' "$work/sbr/bin/pot" grant signer
+  # shellcheck disable=SC2016 # the run's shell expands them
+  ran "pot: git.sign" env PATH="$osh:$PATH" POT_QUIET=1 "$work/sbr/bin/pot" signtest -c '
+    echo "run=$POT_RUN"; git config --get gpg.ssh.program
+    [ -r "$1" ] && echo key-readable || echo key-hidden
+    git commit -q --allow-empty -m signed -m "Pot-Run: $POT_RUN" && echo "head=$(git rev-parse HEAD)"
+    git commit -q --allow-empty -m other -m "Pot-Run: ffff" 2>&1; echo "after=$(git rev-parse HEAD)"
+    git tag -s -m t sbsigned 2>&1; true' _ "$work/sbsign"
+  local srid shead && srid=$(sed -n 's/^run=//p' <<<"$out") && shead=$(sed -n 's/^head=//p' <<<"$out")
+  expect "the run's git signs through the shim" holds "/run/pot/bin/pot-sign"
+  expect "the private key is hidden from the run" holds "key-hidden"
+  expect "the commit is made" test -n "$shead"
+  expect "another run's commit is refused" holds "pot (work): the commit's Pot-Run: is ffff, not this run's ($srid)"
+  expect "and not made" test "$(sed -n 's/^after=//p' <<<"$out")" = "$shead"
+  expect "a tag is refused" holds "pot (work): the run asked to sign something other than a commit object"
+  expect "host git verifies the signature (G)" test "$(git -c gpg.ssh.allowedSignersFile="$work/sbsigners" \
+    -c gpg.ssh.program="$osh/ssh-keygen" log -1 --format=%G? "$shead")" = G
+  expect "the after event lists the id it signed" \
+    test "$(jq -r 'select(.ev == "after") | .signed[]' "$work/sbstate/runs/$srid/log.jsonl")" = "$shead"
+  expect "and counts nothing unsigned" test "$(jq -r 'select(.ev == "after") | .unsigned' "$work/sbstate/runs/$srid/log.jsonl")" = 0
+  expect "the refusals are in the run's denials" grep -q "the commit's Pot-Run: is ffff" "$work/sbstate/runs/$srid/denials"
 
   # S: status.relay: control characters in a status text arrive cut
   # shellcheck disable=SC2016 # the run's shell expands them

@@ -1,7 +1,10 @@
-"""pot's host-side broker for one run: the status.relay and git.fetch bindings (design §6.3, §8).
+"""pot's host-side broker for one run: the status.relay, git.fetch and git.sign bindings (design §6.3, §8).
 
 Usage: broker.py --context NAME --denials FILE [--status SOCK --workmux BIN [--pane PANE] [--max-status N]]
                  [--git SOCK --ssh BIN (--binding --remote PATTERN... [--key-file F])... [--max-fetches N]]
+                 [--sign SOCK --sign-git GIT --keygen BIN --sign-key FILE [--sign-agent] --run ID
+                  --committer-name NAME --committer-email EMAIL --signed FILE [--repo GITDIR]... [--max-signs N]
+                  [--max-sign-refusals N] [--max-sign-connections N] [--sign-read-time S]]
                  [--worker-groups]
 
 status.relay: the run's `workmux` shim sends one JSON line, its argv. Only `set-window-status` and
@@ -25,6 +28,28 @@ git.fetch: the run's ssh shim (GIT_SSH_COMMAND) sends one JSON line, {argv, prot
   KRB5CCNAME; nothing is ever delegated; only the options compose.SSH_CARRIED lists are carried, and a value -G
   can't print faithfully (a known hosts path with a space) refuses the fetch (review 3, findings 1 and 6). Each -G
   is given the fetch's command, as git gives it (review 3).
+git.sign: the run's `pot-sign` shim (its git's gpg.ssh.program) sends one JSON line, {namespace, buffer (base64)};
+  the broker answers "OK <signature, base64>" or "ERR <why>", the refusal also in the denials. It signs only when every
+  check passes, each before anything runs for the next: the namespace is `git`; the buffer is a commit object, at most
+  1 MiB, with no signature header and no header pot does not sign (sign.parse_commit); its committer is the run's
+  identity (--committer-name, --committer-email: what pot wrote in the run's ~/.gitconfig); the first Pot-Run: trailer
+  of its message, read by host git's own parser (`interpret-trailers --parse`, from a private file, in a scratch
+  repository of the broker's own, no system or global config), is this run's id (--run); its tree and each parent
+  exist, with their types, in the run's repository (one --repo: a git directory whose objects/ holds them), asked of
+  host git in that scratch repository with the run's objects as an alternate (never in the run's repository, whose
+  config the run may write: no lazy fetch, no hook, no config of the run's is read); and the run has had fewer than
+  --max-signs signatures (MAX_SIGNS by default; then "ERR busy"). The run writes its object folder, so host git reads
+  it only as it was when the broker started (review of PR #59, finding 2), checked before and after host git reads
+  it: objects/ a folder of its own, not a link (its real path the start's); no object alternates at all (objects/info
+  absent or a plain folder, no info/alternates in it; a link is a refusal: re-review of PR #59, probes B and C); no
+  link in objects/pack/, nor at the fan-out folder or loose object of an id asked for. Refused requests start host git too: after
+  --max-sign-refusals of them (MAX_REFUSALS) every request is "ERR busy"; and at most --max-sign-connections sign
+  connections are open at once (MAX_CONNECTIONS), another answered "ERR busy" before it is read; one that sends no
+  line in --sign-read-time seconds (SIGN_READ) is answered "ERR no request in N s" and closed. Then host --keygen (ssh-keygen, or the host's
+  gpg.ssh.program) signs it, `-Y sign -n git -f KEY` (-U with --sign-agent: KEY is a public key whose private key is
+  in the agent), from a private file, and the signed commit's id (the buffer with git's signature header inserted) is
+  appended to --signed, one JSON line {commit, time}. One request is checked and signed at a time. pot never reads
+  the key; the signer does.
 --max-status N, --max-fetches N (opt-in; pot-msb passes them, since each request starts a host process outside the
   VM's memory cap): a request read and allowed while N of its kind run is answered "ERR busy: N … at once" and
   closed, before workmux or ssh starts. Without them there is no limit. At most RESOLVE_MAX `ssh -G` run at once,
@@ -48,17 +73,23 @@ Bounded (msb network review 1, finding 4): each refusal is written to the denial
   2, finding 6).
 """
 import asyncio
+import base64
+import binascii
+import datetime
 import json
 import os
 import re
 import select
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compose as C  # noqa: E402
+import sign as S  # noqa: E402
 
 
 def usage(why):
@@ -68,21 +99,24 @@ def usage(why):
 
 A = {}
 BINDINGS = []  # git.fetch's, in order: {"remotes": [PATTERN], "key": FILE or None (the agent's keys)}
+REPOS = []     # git.sign's: the run's repositories (git directories), where a signed commit's tree and parents are
 args = sys.argv[1:]
 while args:
     k = args.pop(0)
     if k == "--binding":
         BINDINGS.append({"remotes": [], "key": None})
         continue
-    if k == "--worker-groups":
-        A["worker-groups"] = True
+    if k in ("--worker-groups", "--sign-agent"):
+        A[k[2:]] = True
         continue
     if not args:
         usage(f"{k} needs a value")
     v = args.pop(0)
     if k in ("--remote", "--key-file") and not BINDINGS:
         usage("--remote and --key-file follow --binding (one git.fetch binding each)")
-    if k == "--remote":
+    if k == "--repo":
+        REPOS.append(v)
+    elif k == "--remote":
         BINDINGS[-1]["remotes"].append(v)
     elif k == "--key-file":
         if BINDINGS[-1]["key"] is not None:
@@ -535,6 +569,269 @@ async def git(r, w):
                 pass
         w.close()
 
+SIGN_TIME = 60                  # seconds the signer, or one host git call, may take (an agent that asks to confirm)
+SIGN_READ = 30                  # seconds a sign connection may take to send its request's line (--sign-read-time)
+SIGN_LINE = 2 << 20             # a sign request's bytes: a 1 MiB buffer in base64, and room
+SIGNED = [0]                    # signatures made for this run
+REFUSED = [0]                   # sign requests refused
+OPEN = [0]                      # sign connections open now
+OBJECTS = []                    # each --repo's objects folder as the broker started: {objects, real, alternates}
+SIGNING = []                    # the asyncio.Lock that checks and signs one request at a time, made in main()
+SCRATCH = {}                    # algorithm: the broker's own empty bare repository, where host git reads the run's objects
+SIG_BEGIN, SIG_END = b"-----BEGIN SSH SIGNATURE-----\n", b"-----END SSH SIGNATURE-----\n"
+
+
+def git_env(gitdir):
+    """Host git's environment for git.sign's checks: GITDIR (a scratch repository of the broker's) its repository, no
+    system or global config, no replace refs, no lazy fetch, no prompt; none of the caller's GIT_ variables."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_DIR=gitdir, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_NO_REPLACE_OBJECTS="1",
+               GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_CEILING_DIRECTORIES=os.path.dirname(os.getcwd()),
+               LC_ALL="C")
+    return env
+
+
+def make_scratch():
+    """The scratch repositories (sha1, and sha256 where host git has it), in the working folder, before LISTENING."""
+    base = os.path.join(os.getcwd(), "sign-scratch")
+    for algo in ("sha1", "sha256"):
+        d = os.path.join(base, algo)
+        r = subprocess.run([A["sign-git"], "init", "-q", "--bare", f"--object-format={algo}", d], env=git_env(d),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            SCRATCH[algo] = d
+    fd = os.open(A["signed"], os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    for repo in REPOS:
+        objs = os.path.join(repo, "objects")
+        OBJECTS.append({"objects": objs, "real": os.path.realpath(objs) if own_dir(objs) else None})
+
+
+def own_dir(path):
+    """Whether PATH is a folder, not a link to one."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+ALTERNATES = "the run's repository has object alternates: git.sign signs only in a repository whose objects are its own"
+
+
+def no_alternates(objs):
+    """Refused unless OBJS borrows no objects: objects/info absent or a plain folder, and no info/alternates in it, of
+    any kind. A link there is a refusal, never a value to compare (re-review of PR #59, probes B and C: an earlier run
+    in the same workspace can plant either before this run's broker starts)."""
+    info = os.path.join(objs, "info")
+    try:
+        st = os.lstat(info)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise PermissionError(ALTERNATES) from None
+    if not stat.S_ISDIR(st.st_mode) or os.path.lexists(os.path.join(info, "alternates")):
+        raise PermissionError(ALTERNATES)
+
+
+def objects_as_started(snap, oids):
+    """The run's objects folder as the broker started (OBJECTS), or refused: a folder of its own at the same real
+    path, no alternates at all (no_alternates), no link in pack/ or at an asked id's fan-out folder or loose object."""
+    objs = snap["objects"]
+    if snap["real"] is None or not own_dir(objs) or os.path.realpath(objs) != snap["real"]:
+        raise PermissionError("the run's repository's objects folder is not a folder of its own")
+    no_alternates(objs)
+    try:
+        names = sorted(os.listdir(os.path.join(objs, "pack")))
+    except FileNotFoundError:
+        names = []
+    if os.path.lexists(os.path.join(objs, "pack")) and not own_dir(os.path.join(objs, "pack")):
+        names = None
+    links = ["pack"] if names is None else [f"pack/{n}" for n in names if os.path.islink(os.path.join(objs, "pack", n))]
+    for oid in oids:
+        fan, rest = oid[:2], oid[2:]
+        if os.path.islink(os.path.join(objs, fan)):
+            links.append(fan)
+        elif os.path.islink(os.path.join(objs, fan, rest)):
+            links.append(f"{fan}/{rest}")
+    if links:
+        raise PermissionError(f"the run's repository's objects folder holds a link ({clean(links[0], 120)})")
+
+
+async def work(argv, env, data=None):
+    """A worker's (exit status, stdout), DATA on its stdin; PermissionError when it takes over SIGN_TIME."""
+    p = None
+    try:
+        p = await spawn(*argv, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                        stdout=subprocess.PIPE)
+        if data is not None:
+            try:
+                p.stdin.write(data)
+                await p.stdin.drain()
+                p.stdin.close()
+            except (OSError, ConnectionError):
+                pass    # it exited before it read it all: its status says so
+        out = await asyncio.wait_for(p.stdout.read(), SIGN_TIME)
+        return await asyncio.wait_for(p.wait(), SIGN_TIME), out
+    except asyncio.TimeoutError:
+        raise PermissionError(f"{os.path.basename(argv[0])} took over {SIGN_TIME} s") from None
+    finally:
+        await stop(p)
+
+
+def alternate(path):
+    """PATH as one GIT_ALTERNATE_OBJECT_DIRECTORIES entry (git's C-style quoting when it holds a separator)."""
+    if any(c in path for c in ':"\\\n'):
+        return '"' + path.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+    return path
+
+
+async def trailer_ok(commit):
+    """The message's first Pot-Run: trailer, by host git's parser, from a private file: this run's id, or refused."""
+    fd, path = tempfile.mkstemp(prefix="sign.", dir=os.getcwd())
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(commit["message"])
+        rc, out = await work([A["sign-git"], "interpret-trailers", "--parse", "--no-divider", path],
+                             git_env(SCRATCH["sha1"]))
+    finally:
+        os.unlink(path)
+    if rc != 0:
+        raise PermissionError("host git could not read the commit's trailers")
+    got = S.first_trailer(out.decode("utf-8", "replace"), "Pot-Run")
+    if got is None:
+        raise PermissionError(f"the commit's message has no Pot-Run: trailer (this run is {A['run']})")
+    if got != A["run"]:
+        raise PermissionError(f"the commit's Pot-Run: is {clean(got, 40)}, not this run's ({A['run']})")
+
+
+async def objects_ok(commit):
+    """The commit's tree (a tree) and each parent (a commit) in one of the run's repositories, or refused, naming the
+    first one the first repository lacks."""
+    scratch = SCRATCH.get(commit["algo"])
+    if scratch is None:
+        raise PermissionError(f"host git can't read {commit['algo']} objects")
+    want = [("tree", commit["tree"], "tree")] + [("parent", p, "commit") for p in commit["parents"]]
+    oids = [oid for _, oid, _ in want]
+    first = want[0]
+    for n, snap in enumerate(OBJECTS):
+        objects_as_started(snap, oids)
+        env = git_env(scratch)
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate(snap["objects"])
+        rc, out = await work([A["sign-git"], "cat-file", "--batch-check=%(objectname) %(objecttype)"], env,
+                             "".join(oid + "\n" for oid in oids).encode())
+        objects_as_started(snap, oids)      # and still so once host git has read it
+        got = out.decode("ascii", "replace").splitlines() if rc == 0 else []
+        lacks = [w for i, w in enumerate(want) if i >= len(got) or got[i] != f"{w[1]} {w[2]}"]
+        if not lacks:
+            return
+        if n == 0:
+            first = lacks[0]
+    raise PermissionError(f"the commit's {first[0]} {first[1][:12]} is not in the run's repository")
+
+
+async def signature(buf):
+    """BUF signed by host --keygen with the binding's key, from a private folder removed after; refused when the
+    signer fails or gives something other than an ssh signature."""
+    d = tempfile.mkdtemp(prefix="sign.", dir=os.getcwd())
+    try:
+        path = os.path.join(d, "commit")
+        with open(path, "wb") as f:
+            f.write(buf)
+        argv = [A["keygen"], "-Y", "sign", "-n", S.NAMESPACE, "-f", A["sign-key"]] + (["-U"] if A.get("sign-agent") else [])
+        rc, _ = await work(argv + [path], dict(os.environ))
+        try:
+            with open(path + ".sig", "rb") as f:
+                sig = f.read(65536)
+        except OSError:
+            sig = b""
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    sig = sig.replace(b"\r\n", b"\n")
+    if rc != 0 or not sig.startswith(SIG_BEGIN) or not sig.endswith(SIG_END) or b"\r" in sig:
+        raise PermissionError(f"the host's signer gave no signature ({os.path.basename(A['keygen'])} exited {rc})")
+    return sig
+
+
+class Capped(PermissionError):
+    """A sign request refused because the run's refusals reached their cap: it starts nothing, so it is not counted."""
+
+
+async def sign_req(r, w):
+    most = int(A.get("max-sign-connections") or S.MAX_CONNECTIONS)
+    if OPEN[0] >= most:
+        note(f"git.sign busy: {most} connections at once")
+        w.write(f"ERR busy: {most} signing requests at once\n".encode())
+        try:
+            await w.drain()
+        except OSError:
+            pass
+        w.close()
+        return
+    OPEN[0] += 1
+    try:
+        await sign_one(r, w)
+    finally:
+        OPEN[0] -= 1
+
+
+async def sign_one(r, w):
+    refusals = int(A.get("max-sign-refusals") or S.MAX_REFUSALS)
+    wait = int(A.get("sign-read-time") or SIGN_READ)
+    try:
+        try:
+            line = await asyncio.wait_for(r.readline(), wait)
+        except ValueError:      # past SIGN_LINE
+            raise PermissionError("the run asked to sign a buffer over 1 MiB") from None
+        except asyncio.TimeoutError:    # an idle connection holds no place for long (it started nothing: not counted)
+            note(f"git.sign: no request in {wait} s")
+            w.write(f"ERR no request in {wait} s\n".encode())
+            await w.drain()
+            return
+        if REFUSED[0] >= refusals:
+            raise Capped(f"busy: the run has had {refusals} signing requests refused, its cap")
+        head = json.loads(line)
+        ns = head["namespace"]
+        if ns != S.NAMESPACE:
+            raise PermissionError(f"the run asked to sign in namespace {clean(ns, 40)}: only git commits are signed")
+        buf = base64.b64decode(head["buffer"], validate=True)
+        try:
+            commit = S.parse_commit(buf)
+        except S.Refused as e:
+            raise PermissionError(str(e)) from None
+        if not S.committer_is(commit, A["committer-name"], A["committer-email"]):
+            c = commit["committer"]
+            raise PermissionError(f"the commit's committer is {clean(c['name'], 80)} <{clean(c['email'], 80)}>, not the "
+                                  f"run's ({A['committer-name']} <{A['committer-email']}>)")
+        async with SIGNING[0]:
+            await trailer_ok(commit)
+            await objects_ok(commit)
+            cap = int(A.get("max-signs") or S.MAX_SIGNS)
+            if SIGNED[0] >= cap:
+                raise PermissionError(f"busy: the run has had {cap} commits signed, its cap")
+            sig = await signature(buf)
+            oid = S.object_id(S.signed_object(buf, sig, commit["algo"]), commit["algo"])
+            when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            fd = os.open(A["signed"], os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            with os.fdopen(fd, "a") as f:
+                f.write(json.dumps({"commit": oid, "time": when}) + "\n")
+            SIGNED[0] += 1
+        note(f"signed {oid}")
+        w.write(b"OK " + base64.b64encode(sig) + b"\n")
+        await w.drain()
+    except PermissionError as e:
+        REFUSED[0] += not isinstance(e, Capped)
+        denied(str(e))
+        w.write(f"ERR {e}\n".encode())
+        await w.drain()
+    except (ValueError, KeyError, TypeError, binascii.Error):
+        REFUSED[0] += 1
+        w.write(b"ERR malformed request\n")
+        await w.drain()
+    except OSError:
+        pass
+    finally:
+        w.close()
+
 
 async def orphaned(parent):
     while os.getppid() == parent:
@@ -558,6 +855,11 @@ async def main():
         servers.append(await asyncio.start_unix_server(guarded("status.relay", status), sock=C.listening(A["status"])))
     if A.get("git"):
         servers.append(await asyncio.start_unix_server(guarded("git.fetch", git), sock=C.listening(A["git"])))
+    if A.get("sign"):
+        SIGNING.append(asyncio.Lock())
+        make_scratch()
+        servers.append(await asyncio.start_unix_server(guarded("git.sign", sign_req), sock=C.listening(A["sign"]),
+                                                       limit=SIGN_LINE))
     ended = asyncio.Event()
     for s in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(s, ended.set)
@@ -567,6 +869,8 @@ async def main():
     for s in servers:
         s.close()
     await asyncio.gather(*(stop(p) for p in list(WORKERS)))  # then asyncio.run cancels the requests: no new worker
+    if A.get("sign"):
+        shutil.rmtree(os.path.join(os.getcwd(), "sign-scratch"), ignore_errors=True)
 
 
 if not hasattr(os, "waitid"):

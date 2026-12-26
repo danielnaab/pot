@@ -5,6 +5,35 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **`git.sign`: the host signs a run's commits as it makes them.** A run granted `git.sign` under a root with
+  `bindings."git.sign"."*" = { key.file = "~/.ssh/agent_signing"; }` (or `key.agent = true` with `key.public`)
+  commits signed, in place and in a clone, so the ids it reports are final: no re-signing rebase. The run's
+  `~/.gitconfig` signs commits through a `pot-sign` shim (`gpg.ssh.program`, `user.signingkey = key::<public key>`);
+  the run's broker signs, with host `ssh-keygen` (or your `gpg.ssh.program`), only a commit object in namespace
+  `git`, under 1 MiB, with no signature, `encoding` or other extra header, whose committer is the run's identity (the
+  host user's `user.name` and `user.email`, so the host user is the committer of a relay-signed commit), whose first
+  `Pot-Run:` trailer (git's parser, on the host) is the run's id, whose tree and parents are in the run's repository
+  as its object folder was when the run started (no link) and with no object alternates at all, and at most 1000 a
+  run; after 100 refusals, and past 4 connections at once, it answers busy, and a connection idle for 30 seconds is
+  closed. Each refusal fails the commit with its reason and goes
+  to the run's denials. A race remains: the run can watch its own object folder (inotify) and so time a link
+  swapped in and out between the broker's checks; each win is at most one commit over an object whose id it already
+  knows, or one bit of existence, bounded by the 100-refusal and 1000-signature caps, until host git's `cat-file`
+  runs in a sandbox that mounts only the run's repository.
+  pot never reads the private key, and it never enters the run. The run's `after` event gains `signed`, the ids the
+  host signed (runs/2: a key a log's event may gain), and so does the runs/2 record, `pot runs ID --json` (read live
+  from the run's log while it runs, so a lead can check a live worker's branch; absent without the binding; `pot runs
+  ID` counts them); a commit counts as unsigned unless its id is there, so the
+  exit line's re-signing hint and `pot review --fetch`'s `sign:` line drop for commits the host signed. For such a
+  commit, trailer/1's `Pot-Run:` is one the host checked. policy.json/1 gains the values `git.sign` and
+  `/run/pot/sign.sock`. Bubblewrap and Seatbelt; under the container and msb backends the capability is not
+  carried out yet (`git.sign is bound under bubblewrap and Seatbelt only in this release`). Without a binding,
+  nothing changes. `pot doctor` lists the binding, marked when its public key is missing.
+
 ## v0.16.0 - 2026-12-25
 
 ### Changed

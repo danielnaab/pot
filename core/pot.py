@@ -33,6 +33,7 @@ import pins as P  # noqa: E402
 import status as ST  # noqa: E402
 import fg as F  # noqa: E402
 import facts as FX  # noqa: E402
+import sign as SG  # noqa: E402
 
 # pot's version, set here alone (CHANGELOG.md names it; pot doctor prints it; pot init pins it), and the flake
 # reference pot init's root takes pot from (POT_INIT_URL replaces the whole reference, tag included)
@@ -2438,6 +2439,8 @@ def startup_line(policy, report, ws, root):
         parts.append(f"{policy['backend']['name']} lacks {' '.join(lacks)}")
     for kid, r in report["noBinding"]:
         parts.append(f"{r.canonical.replace('capability ', '')}: no binding")
+    for kid, r, why in report.get("notHere") or []:
+        parts.append(why)
     if policy["access"] != C.resolve_context(root, ctx["name"])["access"]:
         parts.append(f"access {policy['access']}")
     once = [f"{f} {v}" for f, v in report["oneRun"] if f != "--access"]
@@ -2607,7 +2610,7 @@ def scope_for(host, root, ctx, flags, detach):
 
 
 # v2.20.1: children.sock too; under Seatbelt (a TCP proxy) a run with no git binding has no other
-RUN_SOCKETS = ("children.sock", "proxy.sock", "relay.sock", "git.sock", "nix.sock")
+RUN_SOCKETS = ("children.sock", "proxy.sock", "relay.sock", "git.sock", "sign.sock", "nix.sock")
 
 
 def helpers_alive(rd):
@@ -3963,6 +3966,7 @@ def after_event(bprog, rundir, recovered=False, fact=None):
         ev = {"ev": "after", "by": "host", "error": a.stderr.strip(), "fetch_failed": visible(f"the host's look failed ({why})")[:300]}
     if a.stderr.strip():
         err(a.stderr.strip())
+    host_signed(rundir, ev)
     for e in net_events(ev):
         log(rundir, e)
     if recovered:
@@ -3979,6 +3983,34 @@ def after_event(bprog, rundir, recovered=False, fact=None):
             signal.signal(signal.SIGINT, was)
     log(rundir, ev)
     return ev
+
+
+def host_signed(rundir, ev):
+    """git.sign (0.17.0): a run whose broker signed for it has its log, RUNDIR/signed.jsonl (host-written, never
+    through a link); then the after event gains `signed`, the ids the host signed, and a commit counts as unsigned
+    unless its id is there (a signature from anywhere else is not the host's), compared whole: the look's full ids,
+    `commit_ids`, which pot reads and never logs (review of PR #59, finding 7); a look without them credits nothing.
+    No log, no change but commit_ids gone."""
+    full = ev.pop("commit_ids", None)
+    got = R.read_signed(rundir)
+    if got is None:
+        return
+    ev["signed"] = got
+    signed = set(ev["signed"])
+    if isinstance(full, list):
+        ev["unsigned"] = sum(1 for c in full if c not in signed)
+    elif isinstance(ev.get("commits"), list):
+        ev["unsigned"] = len(ev["commits"])
+
+
+def signed_line(rec):
+    """pot runs ID's line for git.sign's signed commits (the record's `signed`), None without the binding."""
+    if "signed" not in rec:
+        return None
+    n = len(rec["signed"])
+    if not n:
+        return "signed     none yet by the host (git.sign)"
+    return f"signed     {n} commit{'s' if n != 1 else ''} by the host (git.sign) · pot runs {rec['id']} --json"
 
 
 def recovered_fact(events):
@@ -5581,7 +5613,7 @@ def load_record(host, rid, rundir, recover=True):
                     os.close(fd)
             ev = R.read_log(lf)
             recovering = (not got or busy) and R.needs_after(ev, R.process_alive)
-    rec = R.record(rid, ev, R.process_alive)
+    rec = R.record(rid, ev, R.process_alive, rundir)
     if recovering:
         rec.update(state="running", lost=False, recovering=True)
     if rec["state"] == "stopped" and rec["stop"]:
@@ -5748,6 +5780,9 @@ def record_text(rec, ev, rd=None, review=False):
         if af.get("no_reflog"):
             lines.append("note       fetched commits not told apart (no reflog for "
                          + visible(", ".join(af["no_reflog"][:3])) + ")")
+    sl = signed_line(rec)
+    if sl:
+        lines.append(sl)
     for p_ in (c or {}).get("nested") or []:
         lines.append(f"note       {p_}: its own submodules are not cloned")
     if rec.get("recovering"):
@@ -6418,6 +6453,17 @@ def doctor(host, root, rootjson, as_json=False):
                 else:
                     t = (f"key file {sp(key['file'])}" if key.get("file") else "ssh") + " (not the ssh agent)"
                 blines.append((False, f"{name}: {t}", bj))
+            elif cap == "git.sign":
+                # 0.17.0: the relay signs with the key the binding names; the run's gitconfig names its public key
+                key = cfg.get("key") if isinstance(cfg.get("key"), dict) else {}
+                pub = key.get("public") or (key["file"] + ".pub" if key.get("file") else None)
+                literal = bool(pub) and pub.startswith(SG.SSH_KEY_TYPES)
+                found = literal or (bool(pub) and os.path.exists(C.expand(pub, host.home)))
+                if not found:
+                    bj["fix"] = "key.file with its .pub beside it, or key.agent = true with key.public"
+                t = (f"key file {sp(key['file'])}" if key.get("file") else "ssh agent") + \
+                    (", public key " + ("given" if literal else sp(pub)) if found else ": no public key, so runs with it stop")
+                blines.append((not found, f"{name}: {t}", bj))
             elif cap == "nix":
                 nx = shutil.which("nix")
                 # msb network review 5, finding 2: the relay needs the root's opt-in (nix_untrusted)

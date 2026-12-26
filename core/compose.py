@@ -134,7 +134,7 @@ CAPABILITIES = {
     "mcp": {"fields": {"server": str}, "key": "server", "class": "powerful", "phase": "1a"},
     "nix": {"fields": {"build": (bool, str)}, "key": None, "class": "powerful", "phase": "1a"},
     "git.push": {"fields": {"remote": str, "refs": list}, "key": "remote", "class": "powerful", "phase": "2"},
-    "git.sign": {"fields": {}, "key": None, "class": "powerful", "phase": "2"},
+    "git.sign": {"fields": {}, "key": None, "class": "powerful", "phase": "1a"},     # carried out from 0.17.0
     "ops.read": {"fields": {}, "key": None, "class": "powerful", "phase": "2"},
     "delegate": {"fields": {"contexts": list, "commands": list, "workspaces": (str, list), "widen": dict},
                  "key": None, "class": "powerful", "phase": "3"},
@@ -1435,7 +1435,7 @@ def compose(inp):
     ctx = resolve_context(root, inp["context"])
     flags = inp.get("flags") or {}
     report = {"notes": [], "stale": [], "kits": [], "refusals": [], "context": ctx, "command": None,
-              "unsetEnv": [], "oneRun": [], "noBinding": [], "bindingFiles": []}
+              "unsetEnv": [], "oneRun": [], "noBinding": [], "notHere": [], "bindingFiles": []}
     machine = inp["machine"]
     grants = inp["grants"]
 
@@ -1768,6 +1768,9 @@ def compose(inp):
                 if eff and b is None:
                     eff, why = False, "no binding"
                     report["noBinding"].append((k["id"], r))
+                elif eff and r.value in BOUND_UNDER and backend_kind(root, inp) not in BOUND_UNDER[r.value][0]:
+                    eff, why = False, BOUND_UNDER[r.value][1]
+                    report["notHere"].append((k["id"], r, why))
                 elif eff and CAPABILITIES[r.value]["phase"] != "1a":
                     eff, why = False, "comes in a later release"
                 elif eff:
@@ -2118,7 +2121,16 @@ def children_lines(table, width=100, seatbelt=False):
 STATUS_WORDS = {"match": "granted", "none": "requests nothing", "never": "not granted", "grown": "asks for more",
                 "source": "changed source", "unverified": "unverified"}
 
-BINDING_SOCKETS = {"status.relay": "relay.sock", "git.fetch": "git.sock", "nix": "nix.sock"}
+BINDING_SOCKETS = {"status.relay": "relay.sock", "git.fetch": "git.sock", "nix": "nix.sock", "git.sign": "sign.sock"}
+# a capability carried out by some backends only: (the backend kinds, why it is not effective under another). git.sign's
+# shim and broker arguments are bwrap.py's, which Seatbelt shares; the container and msb backends render their own
+BOUND_UNDER = {"git.sign": (("bwrap", "seatbelt", None), "git.sign is bound under bubblewrap and Seatbelt only in this release")}
+
+
+def backend_kind(root, inp):
+    """The run's backend's kind (the root's backends.<name>.kind: bwrap, seatbelt, container, msb), None when the root
+    names none for it (a root without the table: bubblewrap or Seatbelt)."""
+    return ((root.get("backends") or {}).get(inp.get("backendName", "bubblewrap")) or {}).get("kind")
 
 
 def cap_key(r):
@@ -2175,6 +2187,12 @@ def binding_entry(k, r, b, inp, ctx):
     elif r.value == "git.fetch":
         remote = r.data.get("remote", "*")
         e.update(see=["ssh shim (GIT_SSH_COMMAND)"], remotes=[remote], key=cfg.get("key") or {"agent": True})
+    elif r.value == "git.sign":
+        key = cfg.get("key") if isinstance(cfg.get("key"), dict) else {}
+        if bool(key.get("file")) == bool(key.get("agent")) or bool(key.get("agent")) != bool(key.get("public")):
+            raise Refusal(f"pot ({ctx['name']}): bindings.git.sign.\"{sel}\" needs key.file, or key.agent = true with "
+                          "key.public (the key that signs the run's commits)")
+        e.update(see=["signer shim (gpg.ssh.program)"], key=key)
     elif r.value == "nix":
         e.update(see=["nix", "NIX_REMOTE"], via=cfg.get("via", "daemon-untrusted"),
                  notes=["the whole store is visible (closure-store dropped)",
@@ -2589,6 +2607,9 @@ def binding_desc(cap, cfg, root_name=None):
         return "workmux relay"
     if cap == "git.fetch":
         return "ssh broker (fetch only)" + (f", key {cfg['key']['file']}" if (cfg.get("key") or {}).get("file") else ", the host's ssh agent")
+    if cap == "git.sign":
+        k = cfg.get("key") or {}
+        return "host signing relay (commits of this run's only), " + (f"key {k['file']}" if k.get("file") else "the host's ssh agent")
     if cap == "nix":
         return "untrusted daemon relay: exposes the whole store read-only, drops closure-store"
     if cap in ("credential", "mcp"):

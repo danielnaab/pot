@@ -377,6 +377,14 @@
             "type": "integer",
             "minimum": 0
           },
+          "signed": {
+            "description": "Since 0.17.0, a run with the git.sign binding: the full ids of the commits the host's relay signed for it.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+            }
+          },
           "signs": {
             "type": "boolean"
           },
