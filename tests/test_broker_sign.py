@@ -337,20 +337,71 @@ class Relay(unittest.TestCase):
         os.symlink(os.path.join(self.repo, ".git", "objects"), os.path.join(o, "objects"))
         self.refused(self.good(), "the run's repository's objects folder is not a folder of its own")
 
+    ALTS = "the run's repository has object alternates: git.sign signs only in a repository whose objects are its own"
+
     def test_alternates_the_run_wrote_are_refused(self):
         # the run writes objects/info/alternates: another host repository's objects, or a probe of the host's
         o = self.other_repo()
         self.start(repo=o)
         with open(os.path.join(o, "objects", "info", "alternates"), "w") as f:
             f.write(os.path.join(self.repo, ".git", "objects") + "\n")
-        self.refused(self.good(), "the run's repository's objects/info/alternates is not what it was when the run started")
+        self.refused(self.good(), self.ALTS)
 
-    def test_alternates_there_at_the_start_are_kept(self):
-        # a workspace that already borrowed objects when pot started the broker (pot's own clones borrow none)
+    def test_alternates_planted_before_the_start_are_refused(self):
+        # re-review of PR #59, probe B: an earlier in-place run wrote objects/info/alternates (pot pins .git/info, not
+        # objects/info); its being there when the broker starts trusts nothing
         o = self.other_repo()
         with open(os.path.join(o, "objects", "info", "alternates"), "w") as f:
             f.write(os.path.join(self.repo, ".git", "objects") + "\n")
         self.start(repo=o)
+        self.refused(self.good(), self.ALTS)
+
+    def test_a_linked_info_folder_is_refused(self):
+        # probe C: objects/info a link planted before the start, then alternates rewritten through it at will; a link
+        # is a refusal, never a value to compare
+        o = self.other_repo()
+        elsewhere = os.path.join(self.dir, "elsewhere-info")
+        os.makedirs(elsewhere)
+        shutil.rmtree(os.path.join(o, "objects", "info"))
+        os.symlink(elsewhere, os.path.join(o, "objects", "info"))
+        self.start(repo=o)
+        self.refused(self.good(), self.ALTS)
+        with open(os.path.join(elsewhere, "alternates"), "w") as f:
+            f.write(os.path.join(self.repo, ".git", "objects") + "\n")
+        line = self.ask(self.good())
+        self.assertTrue(line.startswith(f"ERR {self.ALTS}"), line)
+
+    def test_a_linked_or_odd_alternates_file_is_refused(self):
+        for kind in ("link", "folder", "empty"):
+            with self.subTest(kind=kind):
+                o = self.other_repo()
+                alt = os.path.join(o, "objects", "info", "alternates")
+                if kind == "link":
+                    os.symlink(os.path.join(self.dir, "nowhere"), alt)     # dangling: still a refusal
+                elif kind == "folder":
+                    os.makedirs(alt)
+                else:
+                    open(alt, "w").close()      # empty, but there: refused all the same
+                try:
+                    self.start(repo=o)
+                    line = self.ask(self.good())
+                    self.assertTrue(line.startswith(f"ERR {self.ALTS}"), line)
+                    self.assertEqual(self.calls(), [])
+                finally:
+                    self.proc.terminate()
+                    self.proc.wait(5)
+                    self.proc.stdout.close()
+                    self.proc = None
+                    shutil.rmtree(os.path.dirname(o))
+
+    def test_an_idle_connection_times_out(self):
+        # four idle sockets don't hold the run's own signing: a connection that sends no line in time is closed
+        self.start("--max-sign-connections", "1", "--sign-read-time", "1")
+        held = socket.socket(socket.AF_UNIX)
+        held.settimeout(10)
+        held.connect(os.path.join(self.dir, "sign.sock"))
+        self.socks.append(held)
+        self.assertEqual(held.recv(100), b"ERR no request in 1 s\n")
         self.assertTrue(self.ask(self.good()).startswith("OK "))
 
     def test_links_inside_the_objects_folder_are_refused(self):
