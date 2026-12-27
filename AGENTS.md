@@ -23,6 +23,10 @@ itself.
    `tests/golden.json` is never regenerated to make a check pass: a moved digest re-asks every grant.
 4. Do not change `CHANGELOG.md` sections of released versions. pot's version is `VERSION` in `core/pot.py`, alone.
 5. Test first for a change in behaviour: a failing case in `tests/run.sh` or `tests/test_*.py`, then the change.
+6. **This repository is public.** Code, tests, docs, examples, commit messages and pull request bodies carry no
+   private detail: no private repository, host, worktree or organisation names, no commit ids from private
+   repositories. What a public tool of the same family documents may be named; anything specific to one
+   installation belongs in that installation's own configuration.
 
 ## Verify
 
@@ -31,3 +35,9 @@ itself.
    first.
 3. `tests/run.sh` after a change to `core/`, `lib/`, `nix/` or `kits/`. It takes minutes; do not run two at once.
    Before a release, also `tests/run.sh rollback` ([Release checks](docs/development.md#release-checks)).
+4. **The host gate.** Inside a sandbox, where bubblewrap can't create a user namespace, `tests/run.sh` ends "all
+   passed" with the runs of its pot, pi, dispatch and sibling sections skipped ([Test](docs/development.md#test));
+   on macOS the runs of pi, dispatch and sibling are skipped too. A sandboxed agent's green run does not cover
+   dispatch, clones or retention: its report names the skipped sections and reasons from the fixtures, and
+   `nix flake check`, `nix flake check ./dev` and `tests/run.sh`, run unsandboxed on a Linux host, pass before a
+   pull request.

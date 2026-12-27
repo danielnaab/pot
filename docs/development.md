@@ -43,7 +43,12 @@ tests/consumer-eval.sh           # a consumer (tests/consumer) evaluated read-on
 ```
 
 `tests/run.sh` takes minutes; do not run two at once. Runs need unprivileged user namespaces; without them, the
-parts that start runs are skipped, saying so. On macOS the `pot` section runs the Seatbelt backend's own part
+parts that start runs are skipped, saying so. What is skipped prints a `skip …` line as it goes; where a
+section's runs need user namespaces the line is `skip pot: runs (…)`, `skip pi:`, `skip dispatch:` or `skip nest:`
+(the sibling section), and the section returns there. The run still ends "all passed", with no summary. The
+container and msb backends are skipped on any host unless asked for (`POT_TEST_PODMAN`, `POT_TEST_DOCKER`,
+`POT_TEST_MSB`). So in a sandbox, where bubblewrap can't create a user namespace, a green run covers none of
+dispatch, clones or retention: read its `skip` lines, and let an unsandboxed run on a Linux host decide. On macOS the `pot` section runs the Seatbelt backend's own part
 (`pot_seatbelt`). It is what proves that a Seatbelt run reads no other process's arguments or environment, with
 `tests/test_seatbelt.py`'s `ProcessInfo` run directly on a Mac under a nix python
 (`python3 -m unittest test_seatbelt` from a folder holding `core/`'s modules and the test): `nix flake check`'s
