@@ -638,7 +638,7 @@ STUB
     pot_seatbelt "$c"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip pot: runs (bubblewrap can't create an unprivileged user namespace here)"
     return 0
@@ -1939,7 +1939,7 @@ EOF
     echo "skip dispatch: runs (bubblewrap's; the pot section's Seatbelt runs cover dispatch on macOS)"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip dispatch: runs (bubblewrap can't create an unprivileged user namespace here)"
     cd "$work"; return 0
@@ -2870,7 +2870,7 @@ EOF
     echo "skip nest: runs (bubblewrap's, which is Linux's; the pot section's Seatbelt runs cover wrapped commands on macOS)"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip nest: runs (bubblewrap can't create an unprivileged user namespace here)"
     return 0
@@ -3654,7 +3654,7 @@ STUB
     echo "skip pi: runs (bubblewrap's, which is Linux's)"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip pi: runs (bubblewrap's, which need an unprivileged user namespace)"
     return 0
@@ -3854,7 +3854,7 @@ sec_rollback() {
     echo "skip rollback (its runs are bubblewrap's, which is Linux's)"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip rollback (bubblewrap can't create an unprivileged user namespace here)"
     return 0
