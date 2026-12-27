@@ -1713,7 +1713,7 @@ pot_seatbelt() {
   refuse "pot (seatbelt): pot's state" sb_ ls "$work/sbstate" 2>/dev/null
   refuse "pot (seatbelt): the grants file" sb_ cat "$work/sbgrants/grants.json" 2>/dev/null
   refuse "pot (seatbelt): the real home" sb_ ls "$(eval echo "~$(id -un)")" 2>/dev/null
-  refuse "pot (seatbelt): a store path outside the closure" sb_ ls "$(nix build --no-link --print-out-paths "$np#cowsay")" 2>/dev/null
+  refuse "pot (seatbelt): a store path outside the closure" sb_ ls "$(nix build --no-link --print-out-paths "$np#cowsay^out")" 2>/dev/null
   rm -rf -- "$work/sbhidden/x"
 
   # the network: the proxy's port and the run's token, nothing else
