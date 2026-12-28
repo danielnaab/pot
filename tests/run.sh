@@ -164,6 +164,9 @@ print(json.dumps(rec))' "$src/core" "$f")
   done
   expect "contracts: runs/2's list.json holds those records, newest first" \
     test "$(jq -cS '.runs' "$fx/list.json")" = "$(jq -cS -s 'sort_by(.started) | reverse' "$fx"/[0-9a-f][0-9a-f][0-9a-f][0-9a-f].record.json)"
+  expect "contracts: runs/2's fixtures hold a run the host signed for (git.sign's signed, in its after event and record)" quiet \
+    jq -se 'any(.[]; .ev == "after" and (.signed | length > 0))' "$fx/9b0e.log.jsonl"
+  expect "and in its record" quiet jq -e '.signed | length > 0' "$fx/9b0e.record.json"
   out=$(jq '.state = "review" | .clone = null' "$fx/41c7.record.json")
   refuse "contracts: runs/2 refuses a review with no clone" quiet valid "$rs"
   out=$(jq '.runs[0].owner = "ada"' "$fx/list.json")
@@ -638,7 +641,7 @@ STUB
     pot_seatbelt "$c"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip pot: runs (bubblewrap can't create an unprivileged user namespace here)"
     return 0
@@ -1713,7 +1716,7 @@ pot_seatbelt() {
   refuse "pot (seatbelt): pot's state" sb_ ls "$work/sbstate" 2>/dev/null
   refuse "pot (seatbelt): the grants file" sb_ cat "$work/sbgrants/grants.json" 2>/dev/null
   refuse "pot (seatbelt): the real home" sb_ ls "$(eval echo "~$(id -un)")" 2>/dev/null
-  refuse "pot (seatbelt): a store path outside the closure" sb_ ls "$(nix build --no-link --print-out-paths "$np#cowsay")" 2>/dev/null
+  refuse "pot (seatbelt): a store path outside the closure" sb_ ls "$(nix build --no-link --print-out-paths "$np#cowsay^out")" 2>/dev/null
   rm -rf -- "$work/sbhidden/x"
 
   # the network: the proxy's port and the run's token, nothing else
@@ -1939,7 +1942,7 @@ EOF
     echo "skip dispatch: runs (bubblewrap's; the pot section's Seatbelt runs cover dispatch on macOS)"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip dispatch: runs (bubblewrap can't create an unprivileged user namespace here)"
     cd "$work"; return 0
@@ -2870,7 +2873,7 @@ EOF
     echo "skip nest: runs (bubblewrap's, which is Linux's; the pot section's Seatbelt runs cover wrapped commands on macOS)"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip nest: runs (bubblewrap can't create an unprivileged user namespace here)"
     return 0
@@ -3654,7 +3657,7 @@ STUB
     echo "skip pi: runs (bubblewrap's, which is Linux's)"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip pi: runs (bubblewrap's, which need an unprivileged user namespace)"
     return 0
@@ -3854,7 +3857,7 @@ sec_rollback() {
     echo "skip rollback (its runs are bubblewrap's, which is Linux's)"
     return 0
   fi
-  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap")/bin/bwrap
+  local bw && bw=$(nix build --no-link --print-out-paths "$np#bubblewrap^out")/bin/bwrap
   if ! "$bw" --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null; then
     echo "skip rollback (bubblewrap can't create an unprivileged user namespace here)"
     return 0

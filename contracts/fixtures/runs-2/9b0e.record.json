@@ -67,5 +67,9 @@
   "host-run: justfile",
   "2 denied: registry.npmjs.org:443"
  ],
- "children": []
+ "children": [],
+ "signed": [
+  "4b7a9c0d2e11f05a8c3b6d9e2f17a4c0b8d35e62",
+  "e91d2c7f3a10b4d68e2c5f9a1d07b3e6c4f28a95"
+ ]
 }

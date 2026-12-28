@@ -742,6 +742,27 @@ class Record(unittest.TestCase):
         self.assertNotIn("signed", R.record(RUN, ev, lambda s: False, self.dir))
         self.assertNotIn("signed", R.record(RUN, [self.START], lambda s: True))     # no run folder given
 
+    def test_a_run_folder_reached_through_a_link_reads_its_log(self):
+        # a state folder (or the run folder itself) that is a link: O_NOFOLLOW guards only the log's last component
+        import runs as R
+        self.log("a" * 40, "b" * 40)
+        link = os.path.join(self.dir, "linked-run")
+        os.symlink(self.dir, link)
+        self.assertEqual(R.read_signed(link), ["a" * 40, "b" * 40])
+        self.assertEqual(R.record(RUN, [self.START], lambda s: True, link)["signed"], ["a" * 40, "b" * 40])
+
+    def test_a_log_that_is_a_link_is_never_followed(self):
+        # the broker writes signed.jsonl itself (O_NOFOLLOW) and never as a link: one there is not the host's log, so
+        # pot reads nothing through it (bound, nothing credited), however valid the file it names
+        import runs as R
+        with tempfile.TemporaryDirectory() as other:
+            target = os.path.join(other, "elsewhere.jsonl")
+            with open(target, "w") as f:
+                f.write(json.dumps({"commit": "a" * 40, "time": "t"}) + "\n")
+            os.symlink(target, os.path.join(self.dir, "signed.jsonl"))
+            self.assertEqual(R.read_signed(self.dir), [])
+            self.assertEqual(R.record(RUN, [self.START], lambda s: True, self.dir)["signed"], [])
+
     def test_the_text_view_counts_them(self):
         import pot
         rec = {"id": RUN, "signed": ["a" * 40, "b" * 40]}
