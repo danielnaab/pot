@@ -164,6 +164,9 @@ print(json.dumps(rec))' "$src/core" "$f")
   done
   expect "contracts: runs/2's list.json holds those records, newest first" \
     test "$(jq -cS '.runs' "$fx/list.json")" = "$(jq -cS -s 'sort_by(.started) | reverse' "$fx"/[0-9a-f][0-9a-f][0-9a-f][0-9a-f].record.json)"
+  expect "contracts: runs/2's fixtures hold a run the host signed for (git.sign's signed, in its after event and record)" quiet \
+    jq -se 'any(.[]; .ev == "after" and (.signed | length > 0))' "$fx/9b0e.log.jsonl"
+  expect "and in its record" quiet jq -e '.signed | length > 0' "$fx/9b0e.record.json"
   out=$(jq '.state = "review" | .clone = null' "$fx/41c7.record.json")
   refuse "contracts: runs/2 refuses a review with no clone" quiet valid "$rs"
   out=$(jq '.runs[0].owner = "ada"' "$fx/list.json")
