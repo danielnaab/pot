@@ -160,3 +160,65 @@ class Agree(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Capability(unittest.TestCase):
+    """pot why NAME for a capability name: answered from the policy's items (in effect, withheld, not granted, no
+    binding), never as a host (git.sign) or a program (mcp)."""
+
+    def compose(self, context, bindings=True, grants=True):
+        import compose as C
+        from test_compose import granted, inp, root
+        r = root(kits={"cc": {"commands": {"claude": {"requests": {
+            "capabilities": [{"name": "git.sign"}, {"name": "mcp", "server": "m"}]}}}}},
+            contexts={"reviewer": {"extends": "dispatch", "access": "read", "withhold": ["git.sign", "mcp"]},
+                      "researcher": {"extends": "inspect"}},
+            bindings={"git.sign": {"*": {"key": {"file": "~/.ssh/agent_signing"}}},
+                      "mcp": {"m": {"url": "https://mcp.example.com/mcp", "env": "MK", "from": {"file": "~/.config/mk"}}}} if bindings else {})
+        g = granted(("root:cc", ["capability git.sign", "capability mcp m"])) if grants else None
+        p, rep = C.compose(inp(r=r, context=context, argv=["claude"], grants=g))
+        return p, pot.why_facts(p, rep, r)
+
+    def test_classify(self):
+        for t in ("git.sign", "mcp", "credential", "status.relay", "git.push"):
+            self.assertEqual(pot.classify(t), "capability", t)
+        self.assertEqual(pot.classify("nix"), "program")     # nix keeps its own answer (the relay, or the program)
+
+    def test_in_effect(self):
+        p, f = self.compose("work")
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         'git.sign is in this run: host signing relay (commits of this run\'s only), key '
+                         '~/.ssh/agent_signing (bindings.git.sign."*")')
+        self.assertTrue(pot.answer_why(p, "git.sign", "/home/u", f, on_host=True).startswith("git.sign is in a run here: "))
+        self.assertTrue(pot.answer_why(p, "mcp", "/home/u", f).endswith('(bindings.mcp."m")'))
+
+    def test_withheld(self):
+        p, f = self.compose("reviewer")
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         "pot (reviewer): git.sign is withheld by context reviewer (contexts.reviewer.withhold); "
+                         "cc's grant holds it in other contexts")
+        p, f = self.compose("reviewer", grants=False)
+        self.assertEqual(pot.answer_why(p, "mcp", "/home/u", f),
+                         "pot (reviewer): mcp is withheld by context reviewer (contexts.reviewer.withhold)")
+        p, f = self.compose("researcher")
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         "pot (researcher): git.sign is withheld by context researcher (the inspect view); "
+                         "cc's grant holds it in other contexts")
+
+    def test_not_granted_and_no_binding(self):
+        p, f = self.compose("work", grants=False)
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         "pot (work): git.sign is requested by cc, not granted: pot grant cc")
+        p, f = self.compose("work", bindings=False)
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         "pot (work): git.sign is granted to cc, with no binding: bindings.git.sign")
+        p, f = self.compose("work")
+        self.assertEqual(pot.answer_why(p, "git.push", "/home/u", f),
+                         "pot (work): git.push is not in this run: no kit here requests it")
+
+    def test_carried_withheld(self):
+        # a withheld MCP's variable is not carried: pot why VAR says so from the run's context
+        p, f = self.compose("work")
+        self.assertIn("MK", f["carried"])
+        p, f = self.compose("reviewer")
+        self.assertNotIn("MK", f["carried"])

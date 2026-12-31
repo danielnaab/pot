@@ -599,6 +599,8 @@ EOF
         contexts.blind = { extends = "work"; access = "none"; };
         contexts.blindclone = { extends = "dispatch"; access = "none"; };
         contexts.blindview = { extends = "inspect"; access = "none"; };
+        # withhold: a context that keeps git.sign and mcp out of its runs, though the root binds and grants them
+        contexts.reviewer = { extends = "work"; withhold = [ "git.sign" "mcp" ]; };
         inspect.home = [ ];
       };
     in {
@@ -1096,6 +1098,28 @@ FAKE
     test "$(jq -r 'select(.ev == "after") | .signed[]' "$work/sbstate/runs/$srid/log.jsonl")" = "$shead"
   expect "and counts nothing unsigned" test "$(jq -r 'select(.ev == "after") | .unsigned' "$work/sbstate/runs/$srid/log.jsonl")" = 0
   expect "the refusals are in the run's denials" grep -q "the commit's Pot-Run: is ffff" "$work/sbstate/runs/$srid/denials"
+
+  # S: withhold: in a context that withholds git.sign and mcp, nothing of either is set up, though both are granted
+  # and bound: the run's git signs nothing, no signing relay is there, and its MCP configuration is empty
+  # shellcheck disable=SC2016 # the run's shell expands them
+  ran "pot: a withholding context, git.sign" env PATH="$osh:$PATH" "$work/sbr/bin/pot" reviewer signtest -c '
+    echo "gpgsign=$(git config --file ~/.gitconfig --get commit.gpgsign)"
+    echo "program=$(git config --file ~/.gitconfig --get gpg.ssh.program || true)"
+    [ -e /run/pot/sign.sock ] && echo sign-sock || echo no-sign-sock'
+  expect "the startup line says what it withheld" holds "git.sign withheld (context reviewer)"
+  expect "its git config signs nothing" holds "gpgsign=false"
+  expect "and names no signing program" holds "program="
+  refuse "no signer shim" holds "pot-sign"
+  expect "no signing relay socket" holds "no-sign-sock"
+  # shellcheck disable=SC2016 # the run's shell expands it
+  ran "pot: a withholding context, mcp" env PATH="$fb:$PATH" "$work/sbr/bin/pot" reviewer relaytest -c \
+    'jq -c . /run/pot/mcp.json; echo "mcp=[${MCPKEY:-}]"'
+  expect "the startup line says so" holds "mcp withheld (context reviewer)"
+  expect "its MCP configuration is empty" holds "{}"
+  expect "and the MCP key is not in the run" holds "mcp=[]"
+  ran "pot: explain reviewer" sb_ explain reviewer relaytest
+  expect "explain's context row names what it withholds" holds "context    reviewer: in-place, access write, bubblewrap; includes root:daniel; withholds git.sign mcp"
+  expect "and the capability's row why" holds "withheld by context reviewer"
 
   # S: status.relay: control characters in a status text arrive cut
   # shellcheck disable=SC2016 # the run's shell expands them

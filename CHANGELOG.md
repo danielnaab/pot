@@ -5,6 +5,36 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Added
+
+- **`withhold`: a context keeps named capabilities out of its runs.** `programs.pot.contexts.reviewer = { extends =
+  "dispatch"; access = "read"; withhold = [ "git.sign" "mcp" ]; };` gives a reviewer no host-signed commits and no MCP
+  server, though its agent kit requests them and their grants hold them. Each name is a capability's, reserved ones
+  included (an unknown one is refused: `pot: context NAME: withhold: X is not a capability (…)`); a context of mode
+  `none` with a non-empty `withhold` is refused. It overrides along `extends`, as every field does (repeat the list
+  to extend it). A withheld request is not in effect (`why`: `withheld by context NAME`, ahead of `not granted` and
+  `no binding`) and is never bound, so no backend sets it up, its key file is not checked at start, siblings and hook
+  commands (composed in the run's context) do not get it, and `pot why VAR` does not call its variable carried.
+  Digests and grant status do not move. `pot explain`'s context row says `; withholds git.sign mcp`; the startup line
+  says `git.sign withheld (context reviewer)` when it removed one the run would otherwise have had; `pot why
+  git.sign` (any capability's name but `nix`) answers from the run's items: in effect with its binding, withheld and
+  where, not granted, or no binding. policy.json/1 is unchanged (a new `why` value).
+
+### Changed
+
+- **inspect withholds `git.sign` too.** inspect's view, in `inspect` and any context extending it, already had no
+  MCP; it now withholds `git.sign` as well, so an inspect run's commits are not signed by the host. Both are a
+  property of the view: `withhold` can't give them back. Its MCP item's `why` is now `withheld by context inspect`
+  (was `inspect has no MCP`).
+- **A clone context with read access is described as it is.** `pot explain` said `clone, access read` and a
+  `(read)` workspace, though the clone is writable. Its context row now says `clone (scratch)`, its workspace row
+  `scratch clone, writable; your checkout is not in the run` (with read access, also `siblings run read, and the clone
+  is discarded at the end if it left nothing`), and its limits row `access read in a scratch clone: the clone is
+  writable, nothing in it protected; siblings run read`; a flag-narrowed access on the startup line says `access read
+  (scratch clone)`.
+
 ## v0.17.0 - 2026-12-26
 
 ### Added

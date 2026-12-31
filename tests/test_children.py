@@ -141,6 +141,34 @@ class Table(unittest.TestCase):
         self.assertEqual({k["kit"]: k["digest"] for k in r2["kits"] if k["kit"] != "root:daniel"},
                          {k["kit"]: k["digest"] for k in r1["kits"] if k["kit"] != "root:daniel"})
 
+    def test_withholding_context(self):
+        # a kit command (a sibling or a hook command) is composed in the run's own context, so its withhold applies:
+        # the child's git.sign is withheld, sets nothing up, and lacks nothing; in work it needs a binding the run lacks
+        cmds = dict(CMDS, sg={"program": "/nix/store/y-sg/bin/sg", "access": "read", "hook": "pre-commit",
+                              "requests": {"capabilities": [{"name": "git.sign"}]}})
+        r = root(kits={"agent": {"commands": {"ag": {"program": "/nix/store/x-ag/bin/ag",
+                                                      "requests": {"network": ["api.x"], "env": ["TOK"]}}}}},
+                 contexts={"reviewer": {"withhold": ["git.sign"]}},
+                 bindings={"git.sign": {"*": {"key": {"file": "~/.ssh/agent_signing"}}}})
+        g = granted(("root:agent", ["env TOK", "network api.x:443"]))
+        C.write_grant(g, NK, ["capability git.sign", "env WM_TOKEN", "network wm.example:443"],
+                      {"commit": "c", "tag": "v1.0.0"}, "m1", "today", False)     # a powerful request: its source too
+        for context, how in (("work", None), ("reviewer", "sibling")):
+            i = inp(r=r, argv=["ag"], context=context, workspace=[ws(kit={}, scions=[scion(cmds)])], grants=g, probe=NEST)
+            p, rep = C.compose(i)
+            rows, pols = C.children_table(i, p, rep)
+            row = rows[f"{NK}:sg"]
+            with self.subTest(context=context):
+                self.assertEqual(row["context"], context)
+                self.assertEqual(row.get("how"), how)
+                if how is None:
+                    self.assertEqual(row["refused"], "needs git.sign")
+                else:
+                    cp = pols[row["policy"]]
+                    self.assertEqual(cp["bindings"], [])
+                    self.assertEqual([(x["effective"], x["why"]) for x in cp["items"] if x["kind"] == "capability"],
+                                     [(False, "withheld by context reviewer")])
+
 
 class Admit(unittest.TestCase):
     def policy(self, access="write", protect=(), mode="in-place", tops=("/w",), items=()):

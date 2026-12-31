@@ -250,6 +250,135 @@ class Contexts(unittest.TestCase):
         with self.assertRaises(C.KitError):
             C.validate_root(root(contexts={"why": {}}))
 
+    # withhold: a context keeps named capabilities out of its runs (a limit; grants and digests do not move)
+    def withholding(self, bindings=True, grants=True, **ctx):
+        contexts = {"reviewer": {"extends": "dispatch", "access": "read", "withhold": ["git.sign", "mcp"], **ctx}}
+        r = root(kits={"cc": {"commands": {"claude": {"requests": {
+            "network": ["api.example.com"],
+            "capabilities": [{"name": "git.sign"}, {"name": "mcp", "server": "m"}]}}}}},
+            contexts=contexts,
+            bindings={"git.sign": {"*": {"key": {"file": "~/.ssh/agent_signing"}}},
+                      "mcp": {"m": {"url": "https://mcp.example.com/mcp", "env": "MK", "from": {"file": "~/.config/mk"}}}} if bindings else {})
+        g = granted(("root:cc", ["network api.example.com:443", "capability git.sign", "capability mcp m"])) \
+            if grants else None
+        return r, g
+
+    def test_withhold_resolved(self):
+        r, _ = self.withholding()
+        self.assertEqual(C.resolve_context(r, "reviewer")["withhold"], ["git.sign", "mcp"])
+        self.assertEqual(C.resolve_context(r, "work")["withhold"], [])
+        # reserved names that no release binds yet are accepted (a context may withhold git.push before it ships)
+        r = root(contexts={"a": {"withhold": ["git.push", "ops.read", "delegate"]}})
+        self.assertEqual(C.resolve_context(r, "a")["withhold"], ["delegate", "git.push", "ops.read"])
+
+    def test_withhold_overrides_along_extends(self):
+        r = root(contexts={"a": {"withhold": ["git.sign"]}, "b": {"extends": "a", "withhold": ["mcp"]},
+                           "c": {"extends": "a"}, "d": {"extends": "a", "withhold": []}})
+        self.assertEqual(C.resolve_context(r, "b")["withhold"], ["mcp"])
+        self.assertEqual(C.resolve_context(r, "c")["withhold"], ["git.sign"])
+        self.assertEqual(C.resolve_context(r, "d")["withhold"], [])
+
+    def test_withhold_inspect_floor(self):
+        # inspect's view withholds mcp and git.sign whatever the field says: a context extending inspect, or a root
+        # changing inspect itself, can't regain them
+        r = root(contexts={"researcher": {"extends": "inspect", "withhold": []},
+                           "inspect": {"withhold": ["nix"]}})
+        self.assertEqual(C.resolve_context(r, "researcher")["withhold"], ["git.sign", "mcp"])
+        self.assertEqual(C.resolve_context(r, "inspect")["withhold"], ["git.sign", "mcp", "nix"])
+        self.assertEqual(C.resolve_context(root(), "inspect")["withhold"], ["git.sign", "mcp"])
+        rr, g = self.withholding()
+        rr["contexts"]["researcher"] = {"extends": "inspect", "withhold": []}
+        p, rep = C.compose(inp(r=rr, context="researcher", argv=["claude"], grants=g))
+        caps = {i["value"]: (i["effective"], i.get("why")) for i in p["items"] if i["kind"] == "capability"}
+        self.assertEqual(caps, {"git.sign": (False, "withheld by context researcher"),
+                                "mcp": (False, "withheld by context researcher")})
+        self.assertEqual((p["bindings"], rep["bindingFiles"]), ([], []))
+
+    def test_withhold_refusals(self):
+        with self.assertRaisesRegex(C.Refusal, r"pot: context a: withhold: git\.pull is not a capability \(status\.relay, git\.fetch"):
+            C.resolve_context(root(contexts={"a": {"withhold": ["git.pull"]}}), "a")
+        with self.assertRaisesRegex(C.Refusal, "pot: context a: withhold: a list of capability names"):
+            C.resolve_context(root(contexts={"a": {"withhold": "git.sign"}}), "a")
+        for c in ({"host": {"withhold": ["git.sign"]}}, {"h2": {"extends": "host", "withhold": ["mcp"]}}):
+            n = next(iter(c))
+            with self.subTest(c=c), self.assertRaisesRegex(
+                    C.Refusal, f"pot: context {n}: withhold: a host context runs no sandbox, so it has nothing to withhold"):
+                C.resolve_context(root(contexts=c), n)
+        with self.assertRaises(C.Refusal):
+            C.validate_root(root(contexts={"a": {"withhold": ["nope"]}}))
+        C.validate_root(root(contexts={"h2": {"extends": "host", "withhold": []}}))
+
+    def test_withhold_compose(self):
+        r, g = self.withholding()
+        p, rep = C.compose(inp(r=r, context="work", argv=["claude"], grants=g))
+        self.assertEqual(sorted(b["capability"] for b in p["bindings"]), ["git.sign", "mcp"])
+        self.assertEqual([f["capability"] for f in rep["bindingFiles"]], ["mcp"])
+        self.assertEqual(rep["withheld"], [])
+        work_grants = p["grants"]
+        p, rep = C.compose(inp(r=r, context="reviewer", argv=["claude"], grants=g))
+        caps = {i["value"]: (i["effective"], i.get("why"), i.get("binding")) for i in p["items"] if i["kind"] == "capability"}
+        self.assertEqual(caps, {"git.sign": (False, "withheld by context reviewer", None),
+                                "mcp": (False, "withheld by context reviewer", None)})
+        self.assertEqual(p["bindings"], [])
+        self.assertEqual(rep["bindingFiles"], [])      # a missing key file of a withheld binding stops nothing
+        self.assertEqual(rep["noBinding"], [])
+        self.assertEqual([(k, r.value) for k, r in rep["withheld"]], [("root:cc", "git.sign"), ("root:cc", "mcp")])
+        # grants are untouched: same digests, same status
+        self.assertEqual(p["grants"], work_grants)
+        self.assertTrue(all(x["match"] for x in p["grants"]))
+        self.assertEqual({k["kit"]: k["status"] for k in rep["kits"]}["root:cc"], "match")
+
+    def test_withhold_precedence(self):
+        # withheld comes before "not granted" and "no binding"; and only a capability the run would have had is noted
+        for bindings, grants in ((False, True), (True, False), (False, False)):
+            r, g = self.withholding(bindings=bindings, grants=grants)
+            p, rep = C.compose(inp(r=r, context="reviewer", argv=["claude"], grants=g))
+            caps = {i["value"]: (i["effective"], i.get("why")) for i in p["items"] if i["kind"] == "capability"}
+            with self.subTest(bindings=bindings, grants=grants):
+                self.assertEqual(caps, {"git.sign": (False, "withheld by context reviewer"),
+                                        "mcp": (False, "withheld by context reviewer")})
+                self.assertEqual((rep["noBinding"], rep["withheld"], rep["bindingFiles"]), ([], [], []))
+
+    def test_withhold_startup_and_explain(self):
+        import pot
+        r, g = self.withholding()
+        p, rep = C.compose(inp(r=r, context="reviewer", argv=["claude"], grants=g))
+        line = pot.startup_line(p, rep, [], r)
+        self.assertIn(" · git.sign mcp withheld (context reviewer) · ", line)
+        t = C.explain_text(p, rep, r)
+        self.assertIn("context    reviewer: clone (scratch), access read, bubblewrap; withholds git.sign mcp", t)
+        self.assertRegex(t, r"capability +git\.sign +cc: withheld by context reviewer")
+        # nothing removed that the run would have had: no note, though the context row still says it withholds
+        r, g = self.withholding(bindings=False)
+        p, rep = C.compose(inp(r=r, context="reviewer", argv=["claude"], grants=g))
+        self.assertNotIn("withheld", pot.startup_line(p, rep, [], r))
+        self.assertIn("; withholds git.sign mcp", C.explain_text(p, rep, r))
+        # inspect's floor shows on its row
+        p, rep = C.compose(inp(context="inspect"))
+        self.assertIn("context    inspect: in-place, access read, bubblewrap; withholds git.sign mcp", C.explain_text(p, rep, root()))
+        p, rep = C.compose(inp())
+        self.assertNotIn("withholds", C.explain_text(p, rep, root()))
+
+    def test_clone_read_explain(self):
+        # P1b: a clone context with read access works in a writable scratch clone; the person's checkout is not in it
+        r = root(contexts={"reviewer": {"extends": "dispatch", "access": "read"}})
+        p, rep = C.compose(inp(r=r, context="reviewer"))
+        t = C.explain_text(p, rep, r)
+        self.assertIn("context    reviewer: clone (scratch), access read, bubblewrap", t)
+        self.assertIn("workspace  repo:example.com/o/r (scratch clone, writable; your checkout is not in the run; "
+                      "siblings run read, and the clone is discarded at the end if it left nothing) /home/u/src/r", t)
+        self.assertNotIn("the workspace is read-only", t)
+        self.assertIn("limits     access read in a scratch clone: the clone is writable, nothing in it protected; siblings run read", t)
+        p, rep = C.compose(inp(context="dispatch"))
+        t = C.explain_text(p, rep, root())
+        self.assertIn("context    dispatch: clone (scratch), access write, bubblewrap", t)
+        self.assertIn("workspace  repo:example.com/o/r (scratch clone, writable; your checkout is not in the run) /home/u/src/r", t)
+        p, rep = C.compose(inp(r=root(contexts={"readonly": {"extends": "work", "access": "read"}}), context="readonly"))
+        self.assertIn("workspace  repo:example.com/o/r (read) /home/u/src/r", C.explain_text(p, rep, root()))
+        import pot
+        p, rep = C.compose(inp(context="dispatch", flags={"access": "read"}))
+        self.assertIn(" · access read (scratch clone) · ", pot.startup_line(p, rep, [], root()))
+
 
 class Compose(unittest.TestCase):
     def test_sealed(self):
