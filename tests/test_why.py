@@ -222,3 +222,45 @@ class Capability(unittest.TestCase):
         self.assertIn("MK", f["carried"])
         p, f = self.compose("reviewer")
         self.assertNotIn("MK", f["carried"])
+
+
+class Nix(unittest.TestCase):
+    """Review of c610aa5, finding 2: pot why nix gives the nix capability's answer (in effect, withheld, not granted,
+    no binding) as well as the program's, which stays where it applies."""
+
+    def compose(self, context="work", bindings=True, grants=True, request=True):
+        import compose as C
+        from test_compose import granted, inp, root
+        r = root(kits={"cc": {"commands": {"claude": {"requests": {
+            "capabilities": [{"name": "nix"}] if request else []}}}}},
+            contexts={"reader": {"withhold": ["nix"]}},
+            bindings={"nix": {"*": {"via": "daemon-untrusted", "trustDaemon": True}}} if bindings else {})
+        g = granted(("root:cc", ["capability nix"])) if grants and request else None
+        p, rep = C.compose(inp(r=r, context=context, argv=["claude"], grants=g))
+        return p, pot.why_facts(p, rep, r)
+
+    def test_in_effect(self):
+        p, f = self.compose()
+        self.assertEqual(pot.answer_why(p, "nix", "/home/u", f),
+                         "nix is in this run: the host's nix, through the nix capability's relay")
+
+    def test_withheld(self):
+        p, f = self.compose("reader")
+        lines = pot.answer_why(p, "nix", "/home/u", f).split("\n")
+        self.assertEqual(lines[0], "pot (reader): nix is withheld by context reader (contexts.reader.withhold); "
+                                   "cc's grant holds it in other contexts")
+        self.assertEqual(lines[1], "pot (reader): nix is not in this run.")     # and the program's answer, as before
+        self.assertIn("--package PKG", lines[2])
+
+    def test_not_granted_and_no_binding(self):
+        p, f = self.compose(grants=False)
+        self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[:2],
+                         ["pot (work): nix is requested by cc, not granted: pot grant cc", "pot (work): nix is not in this run."])
+        p, f = self.compose(bindings=False)
+        self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0],
+                         "pot (work): nix is granted to cc, with no binding: bindings.nix")
+
+    def test_no_request(self):
+        # nothing requests the capability and nothing withholds it: the program's answer alone, as before
+        p, f = self.compose(request=False)
+        self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0], "pot (work): nix is not in this run.")

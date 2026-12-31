@@ -20,8 +20,9 @@ v2.14.0's `sandbox` on).
   commands (composed in the run's context) do not get it, and `pot why VAR` does not call its variable carried.
   Digests and grant status do not move. `pot explain`'s context row says `; withholds git.sign mcp`; the startup line
   says `git.sign withheld (context reviewer)` when it removed one the run would otherwise have had; `pot why
-  git.sign` (any capability's name but `nix`) answers from the run's items: in effect with its binding, withheld and
-  where, not granted, or no binding. policy.json/1 is unchanged (a new `why` value).
+  git.sign` (any capability's name) answers from the run's items: in effect with its binding, withheld and where,
+  not granted, or no binding; for `nix`, that answer comes before the program's when the capability is not carried
+  out. policy.json/1 is unchanged (a new `why` value).
 
 ### Changed
 

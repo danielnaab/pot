@@ -5143,6 +5143,17 @@ def capability_answer(policy, x, pre, facts, on_host):
 
 
 def command_answer(policy, x, pre, facts, srcs, on_host):
+    """A program, and for nix the nix capability too: when it is not carried out here and a kit requests it, or the
+    context withholds it, the capability's answer first (withheld, not granted, no binding), then the program's."""
+    ans = program_answer(policy, x, pre, facts, srcs, on_host)
+    if x == "nix" and not any(b["capability"] == "nix" for b in policy.get("bindings") or []) and (
+            any(i["kind"] == "capability" and i["value"] == "nix" for i in policy["items"])
+            or "nix" in (facts.get("withheldBy") or {})):
+        return capability_answer(policy, x, pre, facts, on_host) + "\n" + ans
+    return ans
+
+
+def program_answer(policy, x, pre, facts, srcs, on_host):
     for i in policy["items"]:
         if i["kind"] == "package" and i["effective"] and os.access(os.path.join(i["value"], "bin", x), os.X_OK):
             return f"{x} is in {'a run here' if on_host else 'this run'}: {i['value']}/bin/{x} ({srcs(i)})"
