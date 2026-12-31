@@ -339,6 +339,26 @@ class Contexts(unittest.TestCase):
         self.assertTrue(all(x["match"] for x in p["grants"]))
         self.assertEqual({k["kit"]: k["status"] for k in rep["kits"]}["root:cc"], "match")
 
+    def test_withhold_before_the_binding(self):
+        # review of c610aa5, finding 4: withholding is decided before the binding lookup. A withheld request is never
+        # bound; the one lookup left asks only, for a granted request, whether the run would otherwise have had it
+        # (the startup note). An ungranted withheld request is never looked up at all.
+        from unittest import mock
+        real, seen = C.find_binding, []
+
+        def spy(bindings, r, kit_id):
+            seen.append(r.value)
+            return real(bindings, r, kit_id)
+        for grants, looked in ((False, []), (True, ["git.sign", "mcp"])):
+            r, g = self.withholding(grants=grants)
+            seen.clear()
+            with mock.patch.object(C, "find_binding", spy):
+                p, rep = C.compose(inp(r=r, context="reviewer", argv=["claude"], grants=g))
+            with self.subTest(grants=grants):
+                self.assertEqual(seen, looked)
+                self.assertEqual(p["bindings"], [])
+                self.assertNotIn("binding", str([i for i in p["items"] if i["kind"] == "capability"]))
+
     def test_withhold_precedence(self):
         # withheld comes before "not granted" and "no binding"; and only a capability the run would have had is noted
         for bindings, grants in ((False, True), (True, False), (False, False)):

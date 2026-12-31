@@ -1777,21 +1777,23 @@ def compose(inp):
                 eff, why = False, "inspect reaches only the command kit's model API"
             if r.kind == "capability":
                 extra["data"] = r.data
-                b = find_binding(bindings, r, k["id"])
-                # withhold (inspect's view: mcp and git.sign): kept out before the binding, so nothing is bound, no
-                # key file is checked, and it comes before "not granted" and "no binding"
+                # withhold (inspect's view: mcp and git.sign), decided before the binding lookup: a withheld request is
+                # never bound, so no backend sets it up and no key file of its binding is checked; it comes before
+                # "not granted" and "no binding"
                 held = applies_here and r.value in ctx["withhold"]
+                b = None if held else find_binding(bindings, r, k["id"])
                 # v2.17.1: a credential or MCP key this run's kits read from a file, granted or not yet (pot checks the
                 # file before the grant prompts and the clone's use)
                 f = ((b[1].get("from") if b and isinstance(b[1], dict) else None) or {})
-                if (applies_here and r.value in ("credential", "mcp") and isinstance(f, dict) and f.get("file")
-                        and not held):
+                if (applies_here and r.value in ("credential", "mcp") and isinstance(f, dict) and f.get("file")):
                     report["bindingFiles"].append({"capability": r.value, "selector": b[0], "kit": k["id"], "file": f["file"],
                                                    **({"refresh": b[1]["refresh"]} if b[1].get("refresh") else {})})
                 if held:
-                    # the startup note: only for what the run would otherwise have had (granted, bound, bound here)
-                    if eff and b is not None and CAPABILITIES[r.value]["phase"] == "1a" and not (
-                            r.value in BOUND_UNDER and backend_kind(root, inp) not in BOUND_UNDER[r.value][0]):
+                    # the startup note names only what the run would otherwise have had: granted, bound, and bound
+                    # under this backend. Whether it would be bound needs the lookup, made here for a granted request
+                    # alone, and its answer is used for nothing else
+                    if eff and CAPABILITIES[r.value]["phase"] == "1a" and find_binding(bindings, r, k["id"]) is not None \
+                            and not (r.value in BOUND_UNDER and backend_kind(root, inp) not in BOUND_UNDER[r.value][0]):
                         report["withheld"].append((k["id"], r))
                     eff, why = False, f"withheld by context {ctx['name']}"
                 elif eff and b is None:
