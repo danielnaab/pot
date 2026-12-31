@@ -221,6 +221,8 @@ programs.pot.contexts.reviewer = { extends = "dispatch"; access = "read"; withho
 - **Where it shows:** `pot explain`'s context row (`; withholds git.sign mcp`), each withheld capability's row, the
   [startup line](#the-startup-line) when it removed one the run would otherwise have had, and
   [`pot why git.sign`](#pot-why).
+- **On the host too.** What pot does on the host from the root's bindings for a run respects it: a run whose context
+  withholds `status.relay` does not set its pane `waiting` when it stops at a grant.
 
 ### host
 
@@ -1447,7 +1449,7 @@ requests are still compared: a kit that asks for more asks.
 |---|---|
 | Nothing new | The run proceeds. |
 | A stale kit (not granted, asks for more, changed source), at a terminal with no agent marker | The grant prompt appears inline, with the difference, and the run continues after it. The agent markers are the floor `CODEX_SANDBOX`, `CLAUDECODE` and `POT`, the root kits' `agent.markers`, and the root's `agentMarkers`. A workmux pane is not one. |
-| A stale kit, otherwise | Exit 125, with every kit's difference and the command that grants it (`cd WORKSPACE && pot grant`, or `pot grant KIT` for a kit never granted). The run's log records it as `stopped` ([pot runs](#pot-runs)). When a kit that applies to the run (its command's kit, a workspace kit or an included one; not a root kit the command does not use) requests `status.relay`, the root binds it with `workmux = true`, the caller is in tmux and `workmux` is on its `PATH`, pot also sets the launching pane's workmux status to `waiting`. No other message. |
+| A stale kit, otherwise | Exit 125, with every kit's difference and the command that grants it (`cd WORKSPACE && pot grant`, or `pot grant KIT` for a kit never granted). The run's log records it as `stopped` ([pot runs](#pot-runs)). When a kit that applies to the run (its command's kit, a workspace kit or an included one; not a root kit the command does not use) requests `status.relay`, the root binds it with `workmux = true`, the context does not [withhold](#withhold) it, the caller is in tmux and `workmux` is on its `PATH`, pot also sets the launching pane's workmux status to `waiting`. No other message. |
 | An unverified submodule kit with requests (its gitlink is not a release tag at its URL, or the URL did not answer) | The run proceeds without that kit's reach, with one startup note: `meeting-kit: gitlink is not a release tag at its URL; its kit is unverified and its grant does not apply`, or `meeting-kit: its URL did not answer, so its kit is unverified and its grant does not apply`. Its command runs with its see items. |
 | A repo kit that is stale, in `inspect` | The run proceeds: a repo kit's reach does not apply in `inspect`. The startup line notes `NAME not granted (its reach does not apply in inspect)`. |
 | The file changed since this machine last read it | One line, `pot: the grants file changed since this machine last read it: pot grant --diff`, at each start until `pot grant --diff` or a grant acknowledges it. Nothing stops. A pull and a local edit read the same. |

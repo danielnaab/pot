@@ -1121,3 +1121,23 @@ class Kit11(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WithholdHostSide(unittest.TestCase):
+    """Review of c610aa5, finding 3: what the host does from the root's bindings and a run's requests, outside the
+    policy, respects the context's withhold."""
+
+    def test_holds_pane(self):
+        import pot
+        r = root(kits={"relay": {"commands": {"rt": {"requests": {"capabilities": [{"name": "status.relay"}]}}}}},
+                 contexts={"quiet": {"withhold": ["status.relay"]}},
+                 bindings={"status.relay": {"*": {"workmux": True}}})
+        g = granted(("root:relay", ["capability status.relay"]))
+        _, rep = C.compose(inp(r=r, argv=["rt"], grants=g))
+        self.assertTrue(pot.holds_pane(r, rep))
+        # not granted (a 125's case): the pane is still held, as before
+        _, rep = C.compose(inp(r=r, argv=["rt"]))
+        self.assertTrue(pot.holds_pane(r, rep))
+        for g2 in (g, None):
+            _, rep = C.compose(inp(r=r, argv=["rt"], grants=g2, context="quiet"))
+            self.assertFalse(pot.holds_pane(r, rep))

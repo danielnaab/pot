@@ -2538,10 +2538,13 @@ def start_event(rid, ctx, policy_backend, argv, kits, report, ws, flags, clone_i
 
 
 def holds_pane(root, report):
-    """The run holds its launching pane when one of its kits requests status.relay and the root binds it to
-    workmux (§6.3): then a 125 sets that pane waiting."""
+    """The run holds its launching pane when one of its kits requests status.relay, the root binds it to workmux
+    (§6.3) and the run's context does not withhold it: then a 125 sets that pane waiting."""
     b = (root.get("bindings") or {}).get("status.relay") or {}
     if not any(isinstance(v, dict) and v.get("workmux") for v in b.values()):
+        return False
+    # a context that withholds status.relay gives its runs no relay, so none of them holds the pane
+    if "status.relay" in ((report or {}).get("context") or {}).get("withhold", []):
         return False
     # F6/R6: only a kit whose requests apply to this run (its command's kit, the workspace's, the included ones) can
     # give it the relay; a root kit that this command does not use gives the run no pane
