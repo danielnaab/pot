@@ -5,6 +5,27 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **A context with no network gets no MCP key.** `network = "none"` dropped the MCP server's host but still bound the
+  `mcp` capability, so a run that could not reach the server was given its key. The request is now not in effect
+  (`why`: `context NAME has no network`), never bound, its key file not checked at start, and its variable not
+  carried (`pot why VAR`); the startup line says `mcp: no network (context NAME)` when the run would otherwise have
+  had it (granted and bound). Withheld comes first. Digests and grant status do not move.
+- **`pot why VAR` answers from the run's context for a variable it keeps out.** A variable that a withheld capability
+  (inspect's view included, so `inspect` and a context extending it) or an MCP binding in a context with no network
+  would carry was answered as an unknown variable, `MK is not in this run.` with a `--env MK` fix that would hand
+  the run the key the context keeps out. It now says why, as `pot why CAPABILITY` does: `pot (researcher): MK would
+  be carried by cc's mcp (bindings.mcp."m"), withheld by context researcher (the inspect view)` (or `… not
+  delivered: context NAME has no network`), with no fix.
+- **The run's README describes a clone as `pot explain` does.** It said only `access read` of a read clone, which
+  reads as a read-only workspace. In clone mode its first line now says `access read (scratch clone)` (or `write`),
+  and a line says the clone is writable whatever the access, the checkout is not in the run, its commits come back
+  for review and no branch of the checkout moves until they are fetched; with read access, also that siblings run
+  read and a clone that left nothing is discarded at the end (bubblewrap's README and Seatbelt's).
+
 ## v0.18.0 - 2026-12-31
 
 ### Added

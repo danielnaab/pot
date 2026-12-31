@@ -485,9 +485,22 @@ def readme(policy, launch):
     signing = ("- Commits made here are signed by the host as you make them (git.sign), only when the committer is\n"
                "  this run's user.name and user.email and the message keeps its `Pot-Run:` trailer; tags are not.") \
         if binding(policy, "git.sign") else "- Commits made here are unsigned; the host signs them afterwards."
+    # a clone, as pot explain and the startup line say: writable whatever the access, the checkout not in the run
+    clone = policy.get("mode") == "clone" and policy["access"] != "none"
+    if not clone:
+        workspace = ""
+    elif policy["access"] == "read":
+        workspace = ("- The workspace is a scratch clone, writable: access `read` does not make it read-only, and\n"
+                     "  your checkout is not in this run. Siblings run read, and the clone is discarded at the end\n"
+                     "  if it left nothing; what it left comes back for the person to review on the host (`pot\n"
+                     "  review`), and no branch of the checkout moves until they fetch it.\n")
+    else:
+        workspace = ("- The workspace is a scratch clone, writable; your checkout is not in this run. Its commits\n"
+                     "  come back for the person to review on the host (`pot review`); no branch of the checkout\n"
+                     "  moves until they fetch them.\n")
     return f"""# pot: this run ({ctx})
 
-You are inside a pot run, context `{ctx}`, access `{policy['access']}`.
+You are inside a pot run, context `{ctx}`, access `{policy['access']}`{' (scratch clone)' if clone else ''}.
 The policy is /run/pot/policy.json; `pot why PATH|HOST|CMD|VAR` explains one item.
 
 - HOME is empty but for what the policy places there. ~/.pot-hidden lists the paths
@@ -499,7 +512,7 @@ The policy is /run/pot/policy.json; `pot why PATH|HOST|CMD|VAR` explains one ite
 - Protected files (what decides the sandbox, what the host runs, agent configuration) are
   read-only, and their folders cannot be renamed or removed. Edit them on the host.
 {signing}
-{no_workspace}{via_file}{mirrors_text(policy)}- Every denial message starts `pot ({ctx}):`.
+{workspace}{no_workspace}{via_file}{mirrors_text(policy)}- Every denial message starts `pot ({ctx}):`.
 """
 
 

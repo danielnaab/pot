@@ -340,3 +340,38 @@ class ProcessInfo(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Readme(unittest.TestCase):
+    """The run's README says what pot explain and the startup line say of its workspace: a clone is a writable scratch
+    clone whatever the access, the person's checkout is not in the run, and (read) its siblings run read and a clone
+    that left nothing is discarded (bubblewrap's README, and Seatbelt's, built on it)."""
+
+    def readmes(self, context):
+        import compose as C
+        from test_compose import inp, root
+        r = root(contexts={"reviewer": {"extends": "dispatch", "access": "read"}})
+        p, _ = C.compose(inp(r=r, context=context))
+        return S.B.readme(p, {}), S.readme(p, {}, "/rd", "/rh")
+
+    def test_clone_write(self):
+        for t in self.readmes("dispatch"):
+            self.assertIn("context `dispatch`, access `write` (scratch clone).", t)
+            self.assertIn("- The workspace is a scratch clone, writable; your checkout is not in this run. Its commits\n"
+                          "  come back for the person to review on the host (`pot review`); no branch of the checkout\n"
+                          "  moves until they fetch them.\n", t)
+            self.assertNotIn("siblings run read", t)
+
+    def test_clone_read(self):
+        for t in self.readmes("reviewer"):
+            self.assertIn("context `reviewer`, access `read` (scratch clone).", t)
+            self.assertIn("- The workspace is a scratch clone, writable: access `read` does not make it read-only, and\n"
+                          "  your checkout is not in this run. Siblings run read, and the clone is discarded at the end\n"
+                          "  if it left nothing; what it left comes back for the person to review on the host (`pot\n"
+                          "  review`), and no branch of the checkout moves until they fetch it.\n", t)
+
+    def test_in_place(self):
+        for ctx in ("work", "inspect"):
+            for t in self.readmes(ctx):
+                self.assertNotIn("clone", t.split("On macOS")[0])
+                self.assertRegex(t, rf"context `{ctx}`, access `(write|read)`\.\n")

@@ -2440,8 +2440,8 @@ def startup_line(policy, report, ws, root):
         parts.append(f"{policy['backend']['name']} lacks {' '.join(lacks)}")
     for kid, r in report["noBinding"]:
         parts.append(f"{r.canonical.replace('capability ', '')}: no binding")
-    for kid, r, why in report.get("notHere") or []:
-        parts.append(why)
+    for why in dict.fromkeys(why for _, _, why in report.get("notHere") or []):
+        parts.append(why)      # once: two MCP servers of a context with no network are one note
     # withhold: only what the run would otherwise have had (granted and bound)
     held = sorted({r.value for _, r in report.get("withheld") or []})
     if held:
@@ -4791,22 +4791,32 @@ def why_facts(policy, report, root):
     for n, k in (root.get("kits") or {}).items():
         for c in (k.get("commands") or {}):
             cmds.setdefault(c, []).append(n)
-    carried = {}
-    held = report["context"].get("withheldBy") or {}
+    carried, kept = {}, {}
+    ctx = report["context"]
+    held = ctx.get("withheldBy") or {}
     for n, k in (root.get("kits") or {}).items():
         for cname, c in (k.get("commands") or {}).items():
             for cap in (c.get("requests") or {}).get("capabilities") or []:
-                if cap.get("name") not in ("credential", "mcp") or cap["name"] in held:
-                    continue      # a withheld capability carries nothing in this context
+                if cap.get("name") not in ("credential", "mcp"):
+                    continue
                 r = C.Request("capability", cap["name"], "", "powerful", cap)
                 b = C.find_binding(root.get("bindings") or {}, r, f"root:{n}")
                 env = cap.get("env") if cap["name"] == "credential" else (b[1].get("env") if b else None)
+                # a withheld capability carries nothing in this context, nor does an MCP key in a context with no
+                # network: pot why VAR says why (kept), as pot why CAPABILITY does, never offering --env for it
+                why = (f"withheld by context {ctx['name']} ({held[cap['name']]})" if cap["name"] in held else
+                       f"not delivered: context {ctx['name']} has no network"
+                       if cap["name"] == "mcp" and ctx.get("network") == "none" else None)
                 for e in ([env] if isinstance(env, str) else env or []):
+                    if why:
+                        sel = f'bindings.{cap["name"]}."{b[0]}"' if b else "no binding yet"
+                        kept.setdefault(e, f"{e} would be carried by {n}'s {cap['name']} ({sel}), {why}")
+                        continue
                     how = C.binding_desc(cap["name"], b[1]) if b else "no binding yet"
                     carried[e] = f"{e} is carried by {n}'s {cap['name']} ({how}), in pot {cname} runs"
     return {"netFix": C.permanent_fix("--net", "", report, root), "envFix": C.permanent_fix("--env", "", report, root),
             "pkgFix": C.permanent_fix("--package", "", report, root), "readFix": C.permanent_fix("--read", "", report, root),
-            "commands": cmds, "carried": carried, "nixGate": report.get("nixGate"), "withheldBy": held,
+            "commands": cmds, "carried": carried, "kept": kept, "nixGate": report.get("nixGate"), "withheldBy": held,
             "bound": {f"{b['capability']} {b['selector']}": C.binding_desc(
                 b["capability"], ((root.get("bindings") or {}).get(b["capability"]) or {}).get(b["selector"]))
                 for b in policy.get("bindings") or []}}
@@ -5068,6 +5078,8 @@ def answer_why(policy, x, home, facts, on_host=False):
         for i in hits:
             if i["effective"]:
                 return f"{x} is {'set' if i['kind'] == 'env.set' else 'passed'} in {'a run here' if on_host else 'this run'} ({srcs(i)})"
+        if x in (facts.get("kept") or {}):
+            return f"{pre} {facts['kept'][x]}"
         for i in hits:
             return f"{pre} {x} is requested by {srcs(i)}, not in {'a run here' if on_host else 'this run'} ({i.get('why', 'not granted')})"
         return "\n".join([f"{pre} {x} is not in {'a run here' if on_host else 'this run'}."]

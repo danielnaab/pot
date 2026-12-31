@@ -1781,7 +1781,10 @@ def compose(inp):
                 # never bound, so no backend sets it up and no key file of its binding is checked; it comes before
                 # "not granted" and "no binding"
                 held = applies_here and r.value in ctx["withhold"]
-                b = None if held else find_binding(bindings, r, k["id"])
+                # an MCP key is no use to a run with no network (it can't reach the server): not bound, its key file
+                # not checked, as a withheld request; withheld comes first
+                offline = applies_here and not held and r.value == "mcp" and not network_ok
+                b = None if held or offline else find_binding(bindings, r, k["id"])
                 # v2.17.1: a credential or MCP key this run's kits read from a file, granted or not yet (pot checks the
                 # file before the grant prompts and the clone's use)
                 f = ((b[1].get("from") if b and isinstance(b[1], dict) else None) or {})
@@ -1796,6 +1799,11 @@ def compose(inp):
                             and not (r.value in BOUND_UNDER and backend_kind(root, inp) not in BOUND_UNDER[r.value][0]):
                         report["withheld"].append((k["id"], r))
                     eff, why = False, f"withheld by context {ctx['name']}"
+                elif offline:
+                    # the startup note, as for withhold: only when the run would otherwise have had it
+                    if eff and find_binding(bindings, r, k["id"]) is not None:
+                        report["notHere"].append((k["id"], r, f"mcp: no network (context {ctx['name']})"))
+                    eff, why = False, f"context {ctx['name']} has no network"
                 elif eff and b is None:
                     eff, why = False, "no binding"
                     report["noBinding"].append((k["id"], r))
