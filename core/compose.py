@@ -1335,13 +1335,16 @@ def resolve_context(root, name):
     for n in wh:
         if n not in CAPABILITIES:
             raise Refusal(f"pot: context {name}: withhold: {n} is not a capability ({', '.join(CAPABILITIES)})", 2)
-    if wh and res["mode"] == "none":
-        raise Refusal(f"pot: context {name}: withhold: a host context runs no sandbox, so it has nothing to withhold", 2)
     # where each name is withheld: the field of the nearest context along extends that sets it, or the view
     field = next((n for n, c in zip(names, chain) if "withhold" in c), name)
     res["withheldBy"] = {n: "the inspect view" if res["view"] and n in VIEW_WITHHOLDS else f"contexts.{field}.withhold"
                          for n in set(wh) | (set(VIEW_WITHHOLDS) if res["view"] else set())}
     res["withhold"] = sorted(res["withheldBy"])
+    # the final set, inspect's floor included: a root that makes inspect (or one extending it) mode none is refused
+    if res["withhold"] and res["mode"] == "none":
+        floor = [n for n in res["withhold"] if res["withheldBy"][n] == "the inspect view"]
+        raise Refusal(f"pot: context {name}: withhold: a host context runs no sandbox, so it has nothing to withhold"
+                      + (f" (inspect's view withholds {' '.join(floor)})" if floor else ""), 2)
     return res
 
 

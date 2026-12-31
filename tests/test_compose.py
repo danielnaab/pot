@@ -306,6 +306,17 @@ class Contexts(unittest.TestCase):
                 C.resolve_context(root(contexts=c), n)
         with self.assertRaises(C.Refusal):
             C.validate_root(root(contexts={"a": {"withhold": ["nope"]}}))
+        # inspect's floor is checked too: a root that makes inspect (or a context extending it) a host context is
+        # refused, whatever its own field says (review of c610aa5, finding 1)
+        for c, n in (({"inspect": {"mode": "none", "withhold": []}}, "inspect"),
+                     ({"inspect": {"mode": "none"}}, "inspect"),
+                     ({"r": {"extends": "inspect", "mode": "none"}}, "r")):
+            with self.subTest(c=c), self.assertRaisesRegex(
+                    C.Refusal, f"pot: context {n}: withhold: a host context runs no sandbox, so it has nothing to withhold "
+                               r"\(inspect's view withholds git\.sign mcp\)"):
+                C.resolve_context(root(contexts=c), n)
+            with self.subTest(c=c), self.assertRaises(C.Refusal):
+                C.validate_root(root(contexts=c))
         C.validate_root(root(contexts={"h2": {"extends": "host", "withhold": []}}))
 
     def test_withhold_compose(self):

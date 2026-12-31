@@ -13,7 +13,8 @@ v2.14.0's `sandbox` on).
   "dispatch"; access = "read"; withhold = [ "git.sign" "mcp" ]; };` gives a reviewer no host-signed commits and no MCP
   server, though its agent kit requests them and their grants hold them. Each name is a capability's, reserved ones
   included (an unknown one is refused: `pot: context NAME: withhold: X is not a capability (…)`); a context of mode
-  `none` with a non-empty `withhold` is refused. It overrides along `extends`, as every field does (repeat the list
+  `none` with a non-empty `withhold` is refused, inspect's floor included (a root can't make `inspect`, or a context
+  extending it, a host context). It overrides along `extends`, as every field does (repeat the list
   to extend it). A withheld request is not in effect (`why`: `withheld by context NAME`, ahead of `not granted` and
   `no binding`) and is never bound, so no backend sets it up, its key file is not checked at start, siblings and hook
   commands (composed in the run's context) do not get it, and `pot why VAR` does not call its variable carried.

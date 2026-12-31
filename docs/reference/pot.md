@@ -213,7 +213,9 @@ programs.pot.contexts.reviewer = { extends = "dispatch"; access = "read"; withho
   context may withhold one before a release binds it. An unknown name is refused:
   `pot: context NAME: withhold: X is not a capability (status.relay, git.fetch, …)`.
 - **`host`** runs no sandbox, so a context of mode `none` with a non-empty `withhold` is refused: `pot: context NAME:
-  withhold: a host context runs no sandbox, so it has nothing to withhold`.
+  withhold: a host context runs no sandbox, so it has nothing to withhold`. inspect's floor counts: a root that gives
+  `inspect`, or a context extending it, `mode = "none"` is refused the same way, with `(inspect's view withholds
+  git.sign mcp)` after it.
 - **[inspect](#inspect)'s view** always withholds `mcp` and `git.sign`, in `inspect` and any context that extends it,
   whatever the field says.
 - **Where it shows:** `pot explain`'s context row (`; withholds git.sign mcp`), each withheld capability's row, the
