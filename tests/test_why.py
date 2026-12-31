@@ -172,7 +172,7 @@ class Capability(unittest.TestCase):
         r = root(kits={"cc": {"commands": {"claude": {"requests": {
             "capabilities": [{"name": "git.sign"}, {"name": "mcp", "server": "m"}]}}}}},
             contexts={"reviewer": {"extends": "dispatch", "access": "read", "withhold": ["git.sign", "mcp"]},
-                      "researcher": {"extends": "inspect"}},
+                      "researcher": {"extends": "inspect"}, "offline": {"network": "none"}},
             bindings={"git.sign": {"*": {"key": {"file": "~/.ssh/agent_signing"}}},
                       "mcp": {"m": {"url": "https://mcp.example.com/mcp", "env": "MK", "from": {"file": "~/.config/mk"}}}} if bindings else {})
         g = granted(("root:cc", ["capability git.sign", "capability mcp m"])) if grants else None
@@ -222,6 +222,28 @@ class Capability(unittest.TestCase):
         self.assertIn("MK", f["carried"])
         p, f = self.compose("reviewer")
         self.assertNotIn("MK", f["carried"])
+
+    def test_var_of_a_withheld_capability(self):
+        # pot why VAR follows the run's context as pot why CAPABILITY does: a variable a withheld capability would
+        # carry is answered with why (the context, or inspect's view), never as an unknown variable with an --env fix
+        # (which would hand the run the key the context keeps out)
+        for context, want in (
+                ("researcher", 'pot (researcher): MK would be carried by cc\'s mcp (bindings.mcp."m"), withheld by '
+                               "context researcher (the inspect view)"),
+                ("inspect", 'pot (inspect): MK would be carried by cc\'s mcp (bindings.mcp."m"), withheld by '
+                            "context inspect (the inspect view)"),
+                ("reviewer", 'pot (reviewer): MK would be carried by cc\'s mcp (bindings.mcp."m"), withheld by '
+                             "context reviewer (contexts.reviewer.withhold)"),
+                ("offline", 'pot (offline): MK would be carried by cc\'s mcp (bindings.mcp."m"), not delivered: '
+                            "context offline has no network")):
+            p, f = self.compose(context)
+            with self.subTest(context=context):
+                self.assertEqual(pot.answer_why(p, "MK", "/home/u", f), want)
+                self.assertEqual(pot.answer_why(p, "MK", "/home/u", f, on_host=True), want)
+        p, f = self.compose("researcher", bindings=False)
+        self.assertEqual(pot.answer_why(p, "MK", "/home/u", f).split("\n")[0], "pot (researcher): MK is not in this run.")
+        self.assertTrue(pot.answer_why(self.compose("work")[0], "MK", "/home/u", self.compose("work")[1])
+                        .startswith("MK is carried by cc's mcp"))
 
 
 class Nix(unittest.TestCase):

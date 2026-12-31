@@ -14,6 +14,12 @@ v2.14.0's `sandbox` on).
   (`why`: `context NAME has no network`), never bound, its key file not checked at start, and its variable not
   carried (`pot why VAR`); the startup line says `mcp: no network (context NAME)` when the run would otherwise have
   had it (granted and bound). Withheld comes first. Digests and grant status do not move.
+- **`pot why VAR` answers from the run's context for a variable it keeps out.** A variable that a withheld capability
+  (inspect's view included, so `inspect` and a context extending it) or an MCP binding in a context with no network
+  would carry was answered as an unknown variable, `MK is not in this run.` with a `--env MK` fix that would hand
+  the run the key the context keeps out. It now says why, as `pot why CAPABILITY` does: `pot (researcher): MK would
+  be carried by cc's mcp (bindings.mcp."m"), withheld by context researcher (the inspect view)` (or `… not
+  delivered: context NAME has no network`), with no fix.
 
 ## v0.18.0 - 2026-12-31
 
