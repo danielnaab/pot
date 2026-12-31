@@ -5081,7 +5081,10 @@ def answer_why(policy, x, home, facts, on_host=False):
         if not x.startswith(("/", "~")) and not os.path.lexists(x):
             return no_such_path(x)
         p = os.path.realpath(C.expand(x, home)) if x.startswith("~") or x.startswith("/") else os.path.realpath(x)
-        return path_answer(policy, p, C.canon_path(p, home), pre, home, facts, srcs)[0]
+        ans = path_answer(policy, p, C.canon_path(p, home), pre, home, facts, srcs)[0]
+        # a folder nix/ here: the nix capability's answer still comes first
+        cap = nix_capability_line(policy, x, pre, facts, on_host)
+        return cap + "\n" + ans if cap else ans
     # a host
     if kind == "host":
         import fnmatch
@@ -5146,11 +5149,19 @@ def command_answer(policy, x, pre, facts, srcs, on_host):
     """A program, and for nix the nix capability too: when it is not carried out here and a kit requests it, or the
     context withholds it, the capability's answer first (withheld, not granted, no binding), then the program's."""
     ans = program_answer(policy, x, pre, facts, srcs, on_host)
+    cap = nix_capability_line(policy, x, pre, facts, on_host)
+    return cap + "\n" + ans if cap else ans
+
+
+def nix_capability_line(policy, x, pre, facts, on_host):
+    """For nix, the capability's answer (withheld, not granted, no binding) when a kit requests it or the context
+    withholds it and it is not carried out here; else None. Asked before the program's answer, and before the path's
+    when a folder nix/ is here."""
     if x == "nix" and not any(b["capability"] == "nix" for b in policy.get("bindings") or []) and (
             any(i["kind"] == "capability" and i["value"] == "nix" for i in policy["items"])
             or "nix" in (facts.get("withheldBy") or {})):
-        return capability_answer(policy, x, pre, facts, on_host) + "\n" + ans
-    return ans
+        return capability_answer(policy, x, pre, facts, on_host)
+    return None
 
 
 def program_answer(policy, x, pre, facts, srcs, on_host):

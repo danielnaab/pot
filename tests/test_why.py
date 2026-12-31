@@ -264,3 +264,34 @@ class Nix(unittest.TestCase):
         # nothing requests the capability and nothing withholds it: the program's answer alone, as before
         p, f = self.compose(request=False)
         self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0], "pot (work): nix is not in this run.")
+
+    def test_a_nix_folder_here(self):
+        # re-review of c610aa5..a43f4c7: from a folder holding nix/ (pot's own checkout), `nix` classifies as a path;
+        # the capability's answer still comes first, then the path's, unchanged
+        import os
+        import tempfile
+        d = tempfile.mkdtemp()
+        os.mkdir(os.path.join(d, "nix"))
+        cwd = os.getcwd()
+        os.chdir(d)
+        try:
+            self.assertEqual(pot.classify("nix"), "path")
+            p, f = self.compose("reader")
+            lines = pot.answer_why(p, "nix", "/home/u", f).split("\n")
+            self.assertEqual(lines[0], "pot (reader): nix is withheld by context reader (contexts.reader.withhold); "
+                                       "cc's grant holds it in other contexts")
+            path = os.path.realpath("nix")
+            self.assertEqual(lines[1:], pot.path_answer(p, path, path, "pot (reader):", "/home/u", f,
+                                                        lambda i: "pot")[0].split("\n"))
+            p, f = self.compose(grants=False)
+            self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0],
+                             "pot (work): nix is requested by cc, not granted: pot grant cc")
+            p, f = self.compose(bindings=False)
+            self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0],
+                             "pot (work): nix is granted to cc, with no binding: bindings.nix")
+            # in effect, or nothing requests it: the path's answer alone, as before
+            for p, f in (self.compose(), self.compose(request=False)):
+                self.assertNotIn("bindings.nix", pot.answer_why(p, "nix", "/home/u", f))
+                self.assertNotIn("withheld", pot.answer_why(p, "nix", "/home/u", f))
+        finally:
+            os.chdir(cwd)
