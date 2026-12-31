@@ -50,7 +50,8 @@ USAGE = """usage: pot [VERB | CONTEXT] [FLAGS] [--] [CMD [ARGS...]]
   pot inspect CMD               read the machine except secrets, change nothing
   pot host CMD                  no sandbox, said out loud
   pot explain [CONTEXT] [FLAGS] [CMD] [--json] [--backend-command]
-  pot why PATH|HOST|CMD|VAR     why one item is or is not in the run (works inside a run)
+  pot why PATH|HOST|CMD|VAR|CAPABILITY
+                                why one item is or is not in the run (works inside a run)
   pot why HOST|URL --json       whether a run here (inside: this run) reaches it; exit 0 yes, 1 no
   pot grant [KIT...] [--revoke KIT] [--diff [--verbose]] [--commit] [--workspace PATH]...
                                 with no KIT: every stale kit here; the updated ones (a changed source,
@@ -2441,8 +2442,12 @@ def startup_line(policy, report, ws, root):
         parts.append(f"{r.canonical.replace('capability ', '')}: no binding")
     for kid, r, why in report.get("notHere") or []:
         parts.append(why)
+    # withhold: only what the run would otherwise have had (granted and bound)
+    held = sorted({r.value for _, r in report.get("withheld") or []})
+    if held:
+        parts.append(f"{' '.join(held)} withheld (context {ctx['name']})")
     if policy["access"] != C.resolve_context(root, ctx["name"])["access"]:
-        parts.append(f"access {policy['access']}")
+        parts.append(f"access {policy['access']}" + (" (scratch clone)" if policy["mode"] == "clone" else ""))
     once = [f"{f} {v}" for f, v in report["oneRun"] if f != "--access"]
     if once:
         parts.append("one run: " + " ".join(once))
@@ -2533,10 +2538,13 @@ def start_event(rid, ctx, policy_backend, argv, kits, report, ws, flags, clone_i
 
 
 def holds_pane(root, report):
-    """The run holds its launching pane when one of its kits requests status.relay and the root binds it to
-    workmux (§6.3): then a 125 sets that pane waiting."""
+    """The run holds its launching pane when one of its kits requests status.relay, the root binds it to workmux
+    (§6.3) and the run's context does not withhold it: then a 125 sets that pane waiting."""
     b = (root.get("bindings") or {}).get("status.relay") or {}
     if not any(isinstance(v, dict) and v.get("workmux") for v in b.values()):
+        return False
+    # a context that withholds status.relay gives its runs no relay, so none of them holds the pane
+    if "status.relay" in ((report or {}).get("context") or {}).get("withhold", []):
         return False
     # F6/R6: only a kit whose requests apply to this run (its command's kit, the workspace's, the included ones) can
     # give it the relay; a root kit that this command does not use gives the run no pane
@@ -4784,11 +4792,12 @@ def why_facts(policy, report, root):
         for c in (k.get("commands") or {}):
             cmds.setdefault(c, []).append(n)
     carried = {}
+    held = report["context"].get("withheldBy") or {}
     for n, k in (root.get("kits") or {}).items():
         for cname, c in (k.get("commands") or {}).items():
             for cap in (c.get("requests") or {}).get("capabilities") or []:
-                if cap.get("name") not in ("credential", "mcp"):
-                    continue
+                if cap.get("name") not in ("credential", "mcp") or cap["name"] in held:
+                    continue      # a withheld capability carries nothing in this context
                 r = C.Request("capability", cap["name"], "", "powerful", cap)
                 b = C.find_binding(root.get("bindings") or {}, r, f"root:{n}")
                 env = cap.get("env") if cap["name"] == "credential" else (b[1].get("env") if b else None)
@@ -4797,7 +4806,10 @@ def why_facts(policy, report, root):
                     carried[e] = f"{e} is carried by {n}'s {cap['name']} ({how}), in pot {cname} runs"
     return {"netFix": C.permanent_fix("--net", "", report, root), "envFix": C.permanent_fix("--env", "", report, root),
             "pkgFix": C.permanent_fix("--package", "", report, root), "readFix": C.permanent_fix("--read", "", report, root),
-            "commands": cmds, "carried": carried, "nixGate": report.get("nixGate")}
+            "commands": cmds, "carried": carried, "nixGate": report.get("nixGate"), "withheldBy": held,
+            "bound": {f"{b['capability']} {b['selector']}": C.binding_desc(
+                b["capability"], ((root.get("bindings") or {}).get(b["capability"]) or {}).get(b["selector"]))
+                for b in policy.get("bindings") or []}}
 
 
 def why_args(flags, args):
@@ -4806,7 +4818,7 @@ def why_args(flags, args):
         flags["json"] = True
         args = [a for a in args if a != "--json"]
     if len(args) != 1:
-        raise Usage("pot why PATH|HOST|CMD|VAR, or pot why HOST|URL --json")
+        raise Usage("pot why PATH|HOST|CMD|VAR|CAPABILITY, or pot why HOST|URL --json")
     return args
 
 
@@ -4817,14 +4829,16 @@ SCP_RE = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^/].*")
 def classify(x, commands=()):
     """What pot why TARGET is about, decided once for its text and its --json: url (a git or web URL,
     scp-style user@host:path too), path (absolute, ~, relative with a /, or an existing name here),
-    command (a root kit's), var (an upper-case variable name), host (a name with a dot or a port), else
-    program (one on PATH, or not)."""
+    command (a root kit's), var (an upper-case variable name), capability (a capability's name, but nix), host (a
+    name with a dot or a port), else program (one on PATH, or not)."""
     if URL_RE.fullmatch(x) or SCP_RE.fullmatch(x):
         return "url"
     if x in commands:
         return "command"
     if C.ENV_RE.fullmatch(x) and x.upper() == x:
         return "var"
+    if x in C.CAPABILITIES and x != "nix":
+        return "capability"      # nix keeps its own answer: the relay, or the program
     if x.startswith(("/", "~", ".")) or "/" in x or os.path.lexists(x):
         return "path"
     if file_like(x):
@@ -5058,6 +5072,8 @@ def answer_why(policy, x, home, facts, on_host=False):
             return f"{pre} {x} is requested by {srcs(i)}, not in {'a run here' if on_host else 'this run'} ({i.get('why', 'not granted')})"
         return "\n".join([f"{pre} {x} is not in {'a run here' if on_host else 'this run'}."]
                          + C.fix_block(C.one_run(ctx, f"--env {x} …"), facts.get("envFix")))
+    if kind == "capability":
+        return capability_answer(policy, x, pre, facts, on_host)
     if kind == "file-like":
         return no_such_path(x)
     # a path (an existing bare name too: flake.nix, nix/)
@@ -5065,7 +5081,10 @@ def answer_why(policy, x, home, facts, on_host=False):
         if not x.startswith(("/", "~")) and not os.path.lexists(x):
             return no_such_path(x)
         p = os.path.realpath(C.expand(x, home)) if x.startswith("~") or x.startswith("/") else os.path.realpath(x)
-        return path_answer(policy, p, C.canon_path(p, home), pre, home, facts, srcs)[0]
+        ans = path_answer(policy, p, C.canon_path(p, home), pre, home, facts, srcs)[0]
+        # a folder nix/ here: the nix capability's answer still comes first
+        cap = nix_capability_line(policy, x, pre, facts, on_host)
+        return cap + "\n" + ans if cap else ans
     # a host
     if kind == "host":
         import fnmatch
@@ -5091,7 +5110,61 @@ def answer_why(policy, x, home, facts, on_host=False):
     return command_answer(policy, x, pre, facts, srcs, on_host)
 
 
+def capability_answer(policy, x, pre, facts, on_host):
+    """pot why CAPABILITY, from the policy's items: in effect (its binding), withheld by the context (or inspect's
+    view), not granted, or with no binding."""
+    where = "a run here" if on_host else "this run"
+    ctx = policy["context"]
+    items = [i for i in policy["items"] if i["kind"] == "capability" and i["value"] == x]
+
+    def kit(i):
+        return next((C.label(s) for s in i["sources"] if "kit" in s), "pot")
+    lines = []
+    for i in items:
+        if i["effective"]:
+            sel = i.get("binding") or "*"
+            lines.append(f"{x} is in {where}: {(facts.get('bound') or {}).get(f'{x} {sel}', 'bound')} "
+                         f"(bindings.{x}.\"{sel}\")")
+    if lines:
+        return "\n".join(dict.fromkeys(lines))
+    by = (facts.get("withheldBy") or {}).get(x)
+    if by:
+        held = [kit(i) for i in items if any("grant" in s for s in i["sources"])]
+        return (f"{pre} {x} is withheld by context {ctx} ({by})"
+                + (f"; {', '.join(dict.fromkeys(held))}'s grant holds it in other contexts" if held else ""))
+    for i in items:
+        why = i.get("why")
+        if why == "no binding":
+            lines.append(f"{pre} {x} is granted to {kit(i)}, with no binding: bindings.{x}")
+        elif why in ("not granted", "asks for more", "changed source"):
+            lines.append(f"{pre} {x} is requested by {kit(i)}, not granted: pot grant {kit(i)}")
+        else:
+            lines.append(f"{pre} {x} is requested by {kit(i)}, not in {where} ({why})")
+    if lines:
+        return "\n".join(dict.fromkeys(lines))
+    return f"{pre} {x} is not in {where}: no kit here requests it"
+
+
 def command_answer(policy, x, pre, facts, srcs, on_host):
+    """A program, and for nix the nix capability too: when it is not carried out here and a kit requests it, or the
+    context withholds it, the capability's answer first (withheld, not granted, no binding), then the program's."""
+    ans = program_answer(policy, x, pre, facts, srcs, on_host)
+    cap = nix_capability_line(policy, x, pre, facts, on_host)
+    return cap + "\n" + ans if cap else ans
+
+
+def nix_capability_line(policy, x, pre, facts, on_host):
+    """For nix, the capability's answer (withheld, not granted, no binding) when a kit requests it or the context
+    withholds it and it is not carried out here; else None. Asked before the program's answer, and before the path's
+    when a folder nix/ is here."""
+    if x == "nix" and not any(b["capability"] == "nix" for b in policy.get("bindings") or []) and (
+            any(i["kind"] == "capability" and i["value"] == "nix" for i in policy["items"])
+            or "nix" in (facts.get("withheldBy") or {})):
+        return capability_answer(policy, x, pre, facts, on_host)
+    return None
+
+
+def program_answer(policy, x, pre, facts, srcs, on_host):
     for i in policy["items"]:
         if i["kind"] == "package" and i["effective"] and os.access(os.path.join(i["value"], "bin", x), os.X_OK):
             return f"{x} is in {'a run here' if on_host else 'this run'}: {i['value']}/bin/{x} ({srcs(i)})"

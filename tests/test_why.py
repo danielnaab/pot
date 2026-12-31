@@ -160,3 +160,138 @@ class Agree(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Capability(unittest.TestCase):
+    """pot why NAME for a capability name: answered from the policy's items (in effect, withheld, not granted, no
+    binding), never as a host (git.sign) or a program (mcp)."""
+
+    def compose(self, context, bindings=True, grants=True):
+        import compose as C
+        from test_compose import granted, inp, root
+        r = root(kits={"cc": {"commands": {"claude": {"requests": {
+            "capabilities": [{"name": "git.sign"}, {"name": "mcp", "server": "m"}]}}}}},
+            contexts={"reviewer": {"extends": "dispatch", "access": "read", "withhold": ["git.sign", "mcp"]},
+                      "researcher": {"extends": "inspect"}},
+            bindings={"git.sign": {"*": {"key": {"file": "~/.ssh/agent_signing"}}},
+                      "mcp": {"m": {"url": "https://mcp.example.com/mcp", "env": "MK", "from": {"file": "~/.config/mk"}}}} if bindings else {})
+        g = granted(("root:cc", ["capability git.sign", "capability mcp m"])) if grants else None
+        p, rep = C.compose(inp(r=r, context=context, argv=["claude"], grants=g))
+        return p, pot.why_facts(p, rep, r)
+
+    def test_classify(self):
+        for t in ("git.sign", "mcp", "credential", "status.relay", "git.push"):
+            self.assertEqual(pot.classify(t), "capability", t)
+        self.assertEqual(pot.classify("nix"), "program")     # nix keeps its own answer (the relay, or the program)
+
+    def test_in_effect(self):
+        p, f = self.compose("work")
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         'git.sign is in this run: host signing relay (commits of this run\'s only), key '
+                         '~/.ssh/agent_signing (bindings.git.sign."*")')
+        self.assertTrue(pot.answer_why(p, "git.sign", "/home/u", f, on_host=True).startswith("git.sign is in a run here: "))
+        self.assertTrue(pot.answer_why(p, "mcp", "/home/u", f).endswith('(bindings.mcp."m")'))
+
+    def test_withheld(self):
+        p, f = self.compose("reviewer")
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         "pot (reviewer): git.sign is withheld by context reviewer (contexts.reviewer.withhold); "
+                         "cc's grant holds it in other contexts")
+        p, f = self.compose("reviewer", grants=False)
+        self.assertEqual(pot.answer_why(p, "mcp", "/home/u", f),
+                         "pot (reviewer): mcp is withheld by context reviewer (contexts.reviewer.withhold)")
+        p, f = self.compose("researcher")
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         "pot (researcher): git.sign is withheld by context researcher (the inspect view); "
+                         "cc's grant holds it in other contexts")
+
+    def test_not_granted_and_no_binding(self):
+        p, f = self.compose("work", grants=False)
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         "pot (work): git.sign is requested by cc, not granted: pot grant cc")
+        p, f = self.compose("work", bindings=False)
+        self.assertEqual(pot.answer_why(p, "git.sign", "/home/u", f),
+                         "pot (work): git.sign is granted to cc, with no binding: bindings.git.sign")
+        p, f = self.compose("work")
+        self.assertEqual(pot.answer_why(p, "git.push", "/home/u", f),
+                         "pot (work): git.push is not in this run: no kit here requests it")
+
+    def test_carried_withheld(self):
+        # a withheld MCP's variable is not carried: pot why VAR says so from the run's context
+        p, f = self.compose("work")
+        self.assertIn("MK", f["carried"])
+        p, f = self.compose("reviewer")
+        self.assertNotIn("MK", f["carried"])
+
+
+class Nix(unittest.TestCase):
+    """Review of c610aa5, finding 2: pot why nix gives the nix capability's answer (in effect, withheld, not granted,
+    no binding) as well as the program's, which stays where it applies."""
+
+    def compose(self, context="work", bindings=True, grants=True, request=True):
+        import compose as C
+        from test_compose import granted, inp, root
+        r = root(kits={"cc": {"commands": {"claude": {"requests": {
+            "capabilities": [{"name": "nix"}] if request else []}}}}},
+            contexts={"reader": {"withhold": ["nix"]}},
+            bindings={"nix": {"*": {"via": "daemon-untrusted", "trustDaemon": True}}} if bindings else {})
+        g = granted(("root:cc", ["capability nix"])) if grants and request else None
+        p, rep = C.compose(inp(r=r, context=context, argv=["claude"], grants=g))
+        return p, pot.why_facts(p, rep, r)
+
+    def test_in_effect(self):
+        p, f = self.compose()
+        self.assertEqual(pot.answer_why(p, "nix", "/home/u", f),
+                         "nix is in this run: the host's nix, through the nix capability's relay")
+
+    def test_withheld(self):
+        p, f = self.compose("reader")
+        lines = pot.answer_why(p, "nix", "/home/u", f).split("\n")
+        self.assertEqual(lines[0], "pot (reader): nix is withheld by context reader (contexts.reader.withhold); "
+                                   "cc's grant holds it in other contexts")
+        self.assertEqual(lines[1], "pot (reader): nix is not in this run.")     # and the program's answer, as before
+        self.assertIn("--package PKG", lines[2])
+
+    def test_not_granted_and_no_binding(self):
+        p, f = self.compose(grants=False)
+        self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[:2],
+                         ["pot (work): nix is requested by cc, not granted: pot grant cc", "pot (work): nix is not in this run."])
+        p, f = self.compose(bindings=False)
+        self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0],
+                         "pot (work): nix is granted to cc, with no binding: bindings.nix")
+
+    def test_no_request(self):
+        # nothing requests the capability and nothing withholds it: the program's answer alone, as before
+        p, f = self.compose(request=False)
+        self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0], "pot (work): nix is not in this run.")
+
+    def test_a_nix_folder_here(self):
+        # re-review of c610aa5..a43f4c7: from a folder holding nix/ (pot's own checkout), `nix` classifies as a path;
+        # the capability's answer still comes first, then the path's, unchanged
+        import os
+        import tempfile
+        d = tempfile.mkdtemp()
+        os.mkdir(os.path.join(d, "nix"))
+        cwd = os.getcwd()
+        os.chdir(d)
+        try:
+            self.assertEqual(pot.classify("nix"), "path")
+            p, f = self.compose("reader")
+            lines = pot.answer_why(p, "nix", "/home/u", f).split("\n")
+            self.assertEqual(lines[0], "pot (reader): nix is withheld by context reader (contexts.reader.withhold); "
+                                       "cc's grant holds it in other contexts")
+            path = os.path.realpath("nix")
+            self.assertEqual(lines[1:], pot.path_answer(p, path, path, "pot (reader):", "/home/u", f,
+                                                        lambda i: "pot")[0].split("\n"))
+            p, f = self.compose(grants=False)
+            self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0],
+                             "pot (work): nix is requested by cc, not granted: pot grant cc")
+            p, f = self.compose(bindings=False)
+            self.assertEqual(pot.answer_why(p, "nix", "/home/u", f).split("\n")[0],
+                             "pot (work): nix is granted to cc, with no binding: bindings.nix")
+            # in effect, or nothing requests it: the path's answer alone, as before
+            for p, f in (self.compose(), self.compose(request=False)):
+                self.assertNotIn("bindings.nix", pot.answer_why(p, "nix", "/home/u", f))
+                self.assertNotIn("withheld", pot.answer_why(p, "nix", "/home/u", f))
+        finally:
+            os.chdir(cwd)

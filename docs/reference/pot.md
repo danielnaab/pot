@@ -178,7 +178,7 @@ programs.pot.contexts.readonly = { extends = "work"; access = "read"; };
 |---|---|---|
 | `extends` | a context name | Start from that context's fields. |
 | `mode` | `in-place`, `clone`, `none` | `none` is `host`. `clone` is [dispatch](#dispatch)'s. |
-| `access` | `write`, `read`, `none` | What the run may do to its workspace. `none`: no workspace in the run, even under a folder a read request names; the command starts in the run's home, and `pot explain` says `limits     no workspace (access none): the run does not see it, and starts in its home`. A clone context with `access = "none"` is refused: `pot (NAME): access none: the run sees no workspace, so it has no clone to work in; a context with access none runs in place`. |
+| `access` | `write`, `read`, `none` | What the run may do to its workspace. `none`: no workspace in the run, even under a folder a read request names; the command starts in the run's home, and `pot explain` says `limits     no workspace (access none): the run does not see it, and starts in its home`. A clone context with `access = "none"` is refused: `pot (NAME): access none: the run sees no workspace, so it has no clone to work in; a context with access none runs in place`. In clone mode the clone is the run's own scratch copy, writable whatever the access, and your checkout is not in the run: `read` there makes its siblings run read, and a run that left nothing has its clone discarded at its end ([dispatch](#dispatch)). |
 | `backend` | a backend name, default `auto` | The backend that enforces the run: `auto` is the root's `defaultBackend` ([Which backend](#which-backend)). |
 | `requires` | guarantee names | A run for which the backend cannot prove these is refused ([Guarantees](#guarantees)). |
 | `trust` | `workspace`, `root` | Whether workspace kits are evaluated. `root` is not in 0.1.0. |
@@ -186,8 +186,43 @@ programs.pot.contexts.readonly = { extends = "work"; access = "read"; };
 | `commands` | root kit names | Root kits whose commands are rows of a run's [children table](#siblings-and-the-children-table), without their reach. |
 | `network` | `granted`, `none` | `none` drops every network item. |
 | `nest` | boolean, default `true` | Whether the run may start [siblings](#siblings-and-the-children-table) (its name is older than them). `trust = "untrusted"` sets it `false`. |
+| `withhold` | [capability](#capabilities) names, default `[ ]` | Capabilities kept out of the context's runs, though a kit requests them and its grant holds them ([below](#withhold)). |
+
+Every field overrides along `extends`: a context that sets a list replaces its parent's, so repeat the list to extend
+it (`withhold = [ "git.sign" "mcp" "nix" ];` under a parent's `[ "git.sign" "mcp" ]`).
 
 A context name may not be a verb: `explain`, `why`, `grant`, `review`, `runs`, `doctor`, `init`, `run`, `serve` or `trailer`.
+
+#### withhold
+
+`withhold` names capabilities that the context's runs do not get, whatever a kit requests and its grant holds:
+
+```nix
+programs.pot.contexts.reviewer = { extends = "dispatch"; access = "read"; withhold = [ "git.sign" "mcp" ]; };
+```
+
+- **A limit, not a grant change.** A request set is the same in every context, so digests and grant status do not
+  move, and the kit's grant still holds the capability in other contexts.
+- **Before the binding.** A withheld request's item is not in effect, with `why` `withheld by context reviewer`, ahead
+  of `not granted` and `no binding`. Nothing of it is set up in the run: no binding in policy.json, so no MCP
+  server in `mcp.json` (it is `{}` when none is left), no MCP key or credential variable, `commit.gpgsign = false`
+  and no `pot-sign` shim or `/run/pot/sign.sock`; and a key file its binding names is not checked at start (a
+  missing one stops nothing). [Siblings and hook commands](#siblings-and-the-children-table) are composed in the
+  run's own context, so they do not get it either.
+- **Names.** Each must be a capability's, the reserved ones included (`git.push`, `ops.read`, `delegate`), so a
+  context may withhold one before a release binds it. An unknown name is refused:
+  `pot: context NAME: withhold: X is not a capability (status.relay, git.fetch, …)`.
+- **`host`** runs no sandbox, so a context of mode `none` with a non-empty `withhold` is refused: `pot: context NAME:
+  withhold: a host context runs no sandbox, so it has nothing to withhold`. inspect's floor counts: a root that gives
+  `inspect`, or a context extending it, `mode = "none"` is refused the same way, with `(inspect's view withholds
+  git.sign mcp)` after it.
+- **[inspect](#inspect)'s view** always withholds `mcp` and `git.sign`, in `inspect` and any context that extends it,
+  whatever the field says.
+- **Where it shows:** `pot explain`'s context row (`; withholds git.sign mcp`), each withheld capability's row, the
+  [startup line](#the-startup-line) when it removed one the run would otherwise have had, and
+  [`pot why git.sign`](#pot-why).
+- **On the host too.** What pot does on the host from the root's bindings for a run respects it: a run whose context
+  withholds `status.relay` does not set its pane `waiting` when it stops at a grant.
 
 ### host
 
@@ -315,6 +350,8 @@ be resumed this way: read its transcript in its state folder instead.
 - **Tools:** the standard set plus `procps`, `iproute2`, `lsof` and `systemd` (Linux).
 - **The network:** the command kit's model API only, without MCP. Whoever runs that API gets whatever the run
   reads.
+- **Capabilities:** the view [withholds](#withhold) `mcp` and `git.sign` (0.17.0 carried out `git.sign` in it),
+  in `inspect` and every context that extends it; a root can't give them back with the field.
 - **Hidden even here:** the grants file and `pot`'s state. Nothing is bound or masked inside a hidden folder, so
   `inspect` starts when pot's state lies under `inspect.home` and holds sockets. Root repositories are readable, so an agent can
   diagnose a failed `home-manager switch`. It can read the hidden list, and the grants file's committed
@@ -709,7 +746,7 @@ What configures a program follows that program's command. What describes the wor
 | Repo kit | `tools` to every run; `env.set` and `files` only to its own commands | `protect` | its requests, to every run in the workspace |
 | submodule kit | none | `protect` | only when one of its commands runs |
 | Included root kit | all of it | `protect` | its requests, to every run in the context |
-| Root and context | the standard tools, `TZ`, the CA bundle | hidden paths, `access`, `network` | none, except `inspect`'s view |
+| Root and context | the standard tools, `TZ`, the CA bundle | hidden paths, `access`, `network`, `withhold` | none, except `inspect`'s view |
 | Flags, one run | `--package` | `--access read` | `--read`, `--write`, `--net`, `--env` |
 
 How `pot NAME` finds its command kit:
@@ -873,7 +910,8 @@ reserved now. 0.1.0 binds the first five, 0.17.0 `git.sign`; the others come in 
 | `delegate { … }` | later | powerful |
 
 Also reserved: the network forms `host-loopback:PORT` and `{ host; via = "forward"; }`. A field that this version
-does not know is an error.
+does not know is an error. A context may [withhold](#withhold) any capability by name: its runs do not get it,
+though its grant holds it (`mcp` withholds every server).
 
 - **`status.relay`:** a `workmux` shim, first on `PATH` (`/run/pot/bin`), forwards only
   `set-window-status` and `register-agent` to the host's `workmux`, aimed at the launching tmux pane (`pot`'s own
@@ -1411,7 +1449,7 @@ requests are still compared: a kit that asks for more asks.
 |---|---|
 | Nothing new | The run proceeds. |
 | A stale kit (not granted, asks for more, changed source), at a terminal with no agent marker | The grant prompt appears inline, with the difference, and the run continues after it. The agent markers are the floor `CODEX_SANDBOX`, `CLAUDECODE` and `POT`, the root kits' `agent.markers`, and the root's `agentMarkers`. A workmux pane is not one. |
-| A stale kit, otherwise | Exit 125, with every kit's difference and the command that grants it (`cd WORKSPACE && pot grant`, or `pot grant KIT` for a kit never granted). The run's log records it as `stopped` ([pot runs](#pot-runs)). When a kit that applies to the run (its command's kit, a workspace kit or an included one; not a root kit the command does not use) requests `status.relay`, the root binds it with `workmux = true`, the caller is in tmux and `workmux` is on its `PATH`, pot also sets the launching pane's workmux status to `waiting`. No other message. |
+| A stale kit, otherwise | Exit 125, with every kit's difference and the command that grants it (`cd WORKSPACE && pot grant`, or `pot grant KIT` for a kit never granted). The run's log records it as `stopped` ([pot runs](#pot-runs)). When a kit that applies to the run (its command's kit, a workspace kit or an included one; not a root kit the command does not use) requests `status.relay`, the root binds it with `workmux = true`, the context does not [withhold](#withhold) it, the caller is in tmux and `workmux` is on its `PATH`, pot also sets the launching pane's workmux status to `waiting`. No other message. |
 | An unverified submodule kit with requests (its gitlink is not a release tag at its URL, or the URL did not answer) | The run proceeds without that kit's reach, with one startup note: `meeting-kit: gitlink is not a release tag at its URL; its kit is unverified and its grant does not apply`, or `meeting-kit: its URL did not answer, so its kit is unverified and its grant does not apply`. Its command runs with its see items. |
 | A repo kit that is stale, in `inspect` | The run proceeds: a repo kit's reach does not apply in `inspect`. The startup line notes `NAME not granted (its reach does not apply in inspect)`. |
 | The file changed since this machine last read it | One line, `pot: the grants file changed since this machine last read it: pot grant --diff`, at each start until `pot grant --diff` or a grant acknowledges it. Nothing stops. A pull and a local edit read the same. |
@@ -1754,15 +1792,21 @@ with `host`, it prints `argv       CMD` (and `(+ the transcript of run ID, as da
 Inside a run, `pot explain` prints the same text as on the host; `--json` prints the run's policy.json.
 
 The text has six sections, with a blank line between them: the run, `see`, `limits`, `reach`, `not in run` and
-`backend`. The run section is the summary: `run` (the command and its kit), `context`, `workspace` (and its
-`scions`), `next` (`ready`, or the grant to make: `pot grant KIT (N requests)`, `(N more)` or `(changed source)`,
+`backend`. The run section is the summary: `run` (the command and its kit), `context` (its mode, `clone (scratch)`
+in clone mode, its access and backend, then `; includes root:NAME` and `; withholds git.sign mcp`, what it
+[withholds](#withhold) with inspect's view's included), `workspace` (its access; in clone mode `scratch clone,
+writable; your checkout is not in the run`, and with access read also `siblings run read, and the clone is
+discarded at the end if it left nothing`, since the clone is writable whatever the access; and its `scions`),
+`next` (`ready`, or the grant to make: `pot grant KIT (N requests)`, `(N more)` or `(changed source)`,
 or the unverified note, `KIT: gitlink is not a release tag at its URL; its kit is unverified and its grant does
 not apply`, one for each kit that applies here and is not
 granted as it is, joined with `;`), `argv` (a kit command's program and arguments) and `hooks` (the claude-code
 kit's overlay hooks on one row, which Claude's `/hooks` does not list). `see` lists the tools, then the `env.set`,
 `file` and `dir` rows grouped under their kit's short name (or `root`); under a `dir` row, `left out:` names the
 entries left out, and says `left out until KIT is granted:` when the kit is not granted. `limits` lists each
-protected path once, with every label that protects it (`.githooks (pot, repo)`), and the number of hidden paths.
+protected path once, with every label that protects it (`.githooks (pot, repo)`), and the number of hidden paths;
+with read access, `the workspace is read-only (access read)`, or in clone mode `access read in a scratch clone: the
+clone is writable, nothing in it protected; siblings run read`.
 `reach` lists each item with the kit or grant that gives it and each capability's binding; then `children`: the
 rows grouped by kit, with `how`, and each refused row on its own line
 (`children   check-kb check-obsidian check-tasks … (notebook-kit): sibling · claude: exec`,
@@ -1867,7 +1911,7 @@ host memory for the workspace, a `see` row says `host memory: N files, read-only
 ### pot why
 
 ```
-pot why PATH|HOST|CMD|VAR
+pot why PATH|HOST|CMD|VAR|CAPABILITY
 pot why HOST|HOST:PORT|URL|PATH --json
 ```
 
@@ -1885,8 +1929,9 @@ every repository, and leaves that part out when the context includes none.
 | A word that reads as a file name and names no path | `flake.nix: no such path here (pot why PATH answers paths; for a host, pot why flake.nix:443)`; for a relative path with `/`, `nix/agent-tools/flake.nix: no such path here (pot why PATH answers paths)`. Never a `--net` fix. A word reads as a file name when its last label is `.nix`, `.md`, `.json`, `.yaml`, `.yml`, `.toml`, `.txt`, `.lock`, `.sh`, `.py`, `.ts` or `.js`, with no `:`. |
 | A program not in the run | `pot (work): no-such-tool-x is not in this run.` (on the host, `… is not in a run here, nor on the host's PATH.` when the host lacks it too, then `  install it (for a repository's own tools, its package manager), then:`), then the `one run:` and `permanent:` lines ([below](#pot-why-answers)) |
 | A kit command | `claude is claude-code@personal's command: pot claude`. A name that is also a workspace path (`nix`) gets both answers, command first. |
-| A variable that a binding carries | `CLAUDE_CODE_OAUTH_TOKEN is carried by claude-code@personal's credential (env ~/.config/pot/claude-token-personal (the run holds it)), in pot claude runs`. It never suggests `--env`. |
-| `nix`, in a run with the `nix` capability | `nix is in this run: the host's nix, through the nix capability's relay`; on the host, where the daemon builds without its sandbox, `pot (work): nix is not in a run here: the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false)` ([the nix capability](#capabilities)) |
+| A variable that a binding carries | `CLAUDE_CODE_OAUTH_TOKEN is carried by claude-code@personal's credential (env ~/.config/pot/claude-token-personal (the run holds it)), in pot claude runs`. It never suggests `--env`. A variable of a capability the context [withholds](#withhold) is not carried. |
+| `nix`, in a run with the `nix` capability | `nix is in this run: the host's nix, through the nix capability's relay`; on the host, where the daemon builds without its sandbox, `pot (work): nix is not in a run here: the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false)` ([the nix capability](#capabilities)). When a kit requests the capability but it is not carried out (or the context [withholds](#withhold) it), the capability's answer comes first, as for any capability's name below (`pot (reader): nix is withheld by context reader (contexts.reader.withhold); claude-code's grant holds it in other contexts`), then the program's (`pot (reader): nix is not in this run.` and its fixes, or the package that has it). Where a folder `nix` is here (pot's own checkout), `nix` is answered as that path, and the capability's answer still comes first. |
+| A capability's name (`nix` is answered as a program too, above) | in effect: `git.sign is in this run: host signing relay (commits of this run's only), key ~/.ssh/agent_signing (bindings.git.sign."*")` (`in a run here` on the host); [withheld](#withhold): `pot (reviewer): git.sign is withheld by context reviewer (contexts.reviewer.withhold); claude-code's grant holds it in other contexts` (`(the inspect view)` for inspect's); otherwise `pot (work): git.sign is requested by claude-code, not granted: pot grant claude-code`, `pot (work): git.sign is granted to claude-code, with no binding: bindings.git.sign`, or `pot (work): git.push is not in this run: no kit here requests it`. Never a host's or a program's answer. |
 | A file `pot` generates | `/etc/passwd is readable: pot generates it for each run` |
 | A store path | `… is readable: in the store, which this run sees as its closure (another path is absent)`; in a run with `nix`, `… which this run sees whole` |
 | A path a request reads | `~/src/agent-skills is readable: read ~/src/agent-skills (claude-code@personal)` |
@@ -1903,7 +1948,7 @@ ssh config on the host) or `file` (a `file://` URL or a path, reached when the r
 granted, generated, in the store or under `/run/pot`; not when hidden, not in the run, or requested but not
 granted). pot classifies the target once, for the text answer and for `--json`, so a git URL never gets a path's
 answer. A bare word that names an existing path (`flake.nix`, a folder `nix`) is answered as a path only, in text
-and `--json`; one that does not, with a dot, is a host. A root kit's command is answered in text as the command,
+and `--json` (but for `nix`, the capability's answer before it, [above](#pot-why)); one that does not, with a dot, is a host. A root kit's command is answered in text as the command,
 then as the path when one of that name exists; `--json` refuses it (so `pot why --json nix` is a usage error where
 `nix` is a kit command). `reach` is a path as given. `--json` may come before or after the target. A path that does not exist (`nope/x.nix`, `./x`) is not reached: exit 1, with the text
 `… no such path here …`. A command or a variable is a
@@ -2398,9 +2443,12 @@ notebook-kit is `unverified` here because the bump branch pins it before its rel
 Before the command starts, `pot` prints one line on stderr: `pot: <context> · <repositories> [· notes] · pot explain`.
 The notes:
 
-- `instance NAME`, when it is not the kit's default; `access read` when a flag narrowed it; `one run: --net x.org:443 …`;
+- `instance NAME`, when it is not the kit's default; `access read` when a flag narrowed it (`access read (scratch
+  clone)` in clone mode, where the clone stays writable); `one run: --net x.org:443 …`;
 - a kit's status word: `meeting-kit asks for more: pot grant`, `… changed source`;
 - `env NAME unset`; `CAPABILITY: no binding`;
+- `git.sign mcp withheld (context reviewer)`: the capabilities the context [withholds](#withhold) that the run would
+  otherwise have had (granted and bound); one it withholds that was not granted or bound gets no note;
 - unset or expired AWS credentials: `AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY unset on the host: aws sso login (or
   your AWS credential helper), then start again` (or the binding's `refresh` command), and
   `AWS credentials expired at T: …`;
@@ -3178,7 +3226,7 @@ Seatbelt has no mounts, so links and path rules stand in for them:
 - **pi in a run has no OAuth providers and no providers on the host's loopback** ([pi](#pi)).
 - **On macOS, pi ignores a project's `.pi/settings.json`** (v2.19.1): Seatbelt cannot [seal](#protected-paths)
   `.pi`, and pi takes a lock beside the file even to read it.
-- No proxy credentials, `git.push`, `git.sign`, `ops.read`, `trust = "root"`, `delegate` (widening), or resource
+- No proxy credentials, `git.push`, `ops.read`, `trust = "root"`, `delegate` (widening), or resource
   limits for an interactive run.
 
 A note on the name: nixpkgs has an unrelated package `pot` (a translation app whose program is also `pot`). This

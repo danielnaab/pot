@@ -346,6 +346,36 @@ Costs accepted and options refused:
 
 Reopen when the container or msb backend carries the shim, or when a run must sign a commit another run made.
 
+## A context withholds a capability; a binding does not choose contexts
+
+A context may name capabilities its runs do not get, `withhold = [ "git.sign" "mcp" ]`, though a kit requests them
+and its grant holds them ([withhold](reference/pot.md#withhold)). A role such as a reviewer works in a clone without
+the host signing its commits or reaching MCP servers, while the same agent kit signs in other contexts. Decided
+2026-12-30.
+
+Why:
+
+- **A context limit, not a binding selector.** Contexts already hold limits (hidden paths, access, network), and
+  anyone may add a limit while only the root adds reach (principle 1). A binding carries out a granted capability;
+  it is not a third source of whether. A selector keyed by context would make a binding's absence a whether
+  decision, could not be written over a `"*"` binding without a "null binding", and would report `no binding`, whose
+  fix is to add one (principle 7). `withhold` reports `withheld by context NAME`, with its own source.
+- **Grants do not move.** A request set is the same in every context, so digests and grant status are untouched; a
+  grant is an upper bound, and withholding only narrows it (principle 2).
+- **Before the binding lookup.** Nothing is bound, so every backend sets nothing up for it, from the same policy, and
+  a withheld binding's key file is not checked at start. Siblings and hook commands are composed in the run's own
+  context, so they are covered without a rule of their own.
+- **Override along `extends`, as every field.** A union would be one field's special case and protects nothing: one
+  author, the root, writes both contexts, and a child can already widen access, mode or network. Repeat the list to
+  extend it.
+- **inspect's floor is a property of its view.** `inspect` and every context extending it withhold `mcp` (as
+  before) and now `git.sign`, whatever the field says; as a default in the builtin context, a root could clear it.
+- **Capability names only, the reserved ones included.** Paths, the network and sockets have their own tools; a
+  context may withhold `git.push` before it ships, so a new capability does not arrive unasked in a role that lists
+  it. A `host` context runs no sandbox, so it may not withhold.
+
+Reopen when a context needs to withhold a part of a capability (one MCP server), or a network host.
+
 ## Sources
 
 - [pot](reference/pot.md), [siblings, not nesting](reference/pot-siblings.md)

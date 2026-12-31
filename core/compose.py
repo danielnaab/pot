@@ -26,7 +26,9 @@ EXIT_GRANT = 125
 
 VERBS = ("explain", "why", "grant", "review", "init", "run", "serve", "runs", "doctor", "trailer", "exports")
 CONTEXT_FIELDS = {"extends", "mode", "access", "backend", "requires", "trust", "include", "commands",
-                  "network", "nest"}
+                  "network", "nest", "withhold"}
+# what inspect's view always withholds (a property of the view, not a default a root could clear)
+VIEW_WITHHOLDS = ("mcp", "git.sign")
 MODES = ("in-place", "clone", "none")
 ACCESS = ("write", "read", "none")
 ACCESS_RANK = {"none": 0, "read": 1, "write": 2}
@@ -1300,7 +1302,7 @@ def resolve_context(root, name):
         ctxs[n] = {**ctxs.get(n, {}), **c}
     if name not in ctxs:
         raise Refusal(f"pot: no context {name!r} in this root (contexts: {', '.join(sorted(ctxs))})", 2)
-    seen, chain, c = set(), [], ctxs[name]
+    seen, chain, names, c = set(), [], [], ctxs[name]
     out = {}
     cur = name
     while True:
@@ -1308,6 +1310,7 @@ def resolve_context(root, name):
             raise Refusal(f"pot: context {name}: extends forms a loop", 2)
         seen.add(cur)
         chain.append(ctxs[cur])
+        names.append(cur)
         nxt = ctxs[cur].get("extends")
         if not nxt:
             break
@@ -1324,6 +1327,24 @@ def resolve_context(root, name):
         raise Refusal(f"pot: context {name}: mode, access or network has an unknown value", 2)
     # inspect's view is the one context that carries reach (§5): only `inspect` itself, or one extending it
     res["view"] = "inspect" if (name == "inspect" or "inspect" in seen) else None
+    # withhold: capabilities kept out of the context's runs (a limit: grants, and so digests, do not move). It
+    # overrides along extends, as every field does; inspect's view withholds mcp and git.sign whatever it says
+    wh = res.get("withhold", [])
+    if not isinstance(wh, list) or not all(isinstance(n, str) for n in wh):
+        raise Refusal(f"pot: context {name}: withhold: a list of capability names ({', '.join(CAPABILITIES)})", 2)
+    for n in wh:
+        if n not in CAPABILITIES:
+            raise Refusal(f"pot: context {name}: withhold: {n} is not a capability ({', '.join(CAPABILITIES)})", 2)
+    # where each name is withheld: the field of the nearest context along extends that sets it, or the view
+    field = next((n for n, c in zip(names, chain) if "withhold" in c), name)
+    res["withheldBy"] = {n: "the inspect view" if res["view"] and n in VIEW_WITHHOLDS else f"contexts.{field}.withhold"
+                         for n in set(wh) | (set(VIEW_WITHHOLDS) if res["view"] else set())}
+    res["withhold"] = sorted(res["withheldBy"])
+    # the final set, inspect's floor included: a root that makes inspect (or one extending it) mode none is refused
+    if res["withhold"] and res["mode"] == "none":
+        floor = [n for n in res["withhold"] if res["withheldBy"][n] == "the inspect view"]
+        raise Refusal(f"pot: context {name}: withhold: a host context runs no sandbox, so it has nothing to withhold"
+                      + (f" (inspect's view withholds {' '.join(floor)})" if floor else ""), 2)
     return res
 
 
@@ -1435,7 +1456,8 @@ def compose(inp):
     ctx = resolve_context(root, inp["context"])
     flags = inp.get("flags") or {}
     report = {"notes": [], "stale": [], "kits": [], "refusals": [], "context": ctx, "command": None,
-              "unsetEnv": [], "oneRun": [], "noBinding": [], "notHere": [], "bindingFiles": []}
+              "unsetEnv": [], "oneRun": [], "noBinding": [], "notHere": [], "bindingFiles": [],
+              "withheld": []}
     machine = inp["machine"]
     grants = inp["grants"]
 
@@ -1753,19 +1775,28 @@ def compose(inp):
                 eff, why = False, "inspect changes nothing"
             if view and r.kind == "network" and k is not cmdkit:
                 eff, why = False, "inspect reaches only the command kit's model API"
-            if view and r.kind == "capability" and r.value == "mcp":
-                eff, why = False, "inspect has no MCP"
             if r.kind == "capability":
                 extra["data"] = r.data
-                b = find_binding(bindings, r, k["id"])
+                # withhold (inspect's view: mcp and git.sign), decided before the binding lookup: a withheld request is
+                # never bound, so no backend sets it up and no key file of its binding is checked; it comes before
+                # "not granted" and "no binding"
+                held = applies_here and r.value in ctx["withhold"]
+                b = None if held else find_binding(bindings, r, k["id"])
                 # v2.17.1: a credential or MCP key this run's kits read from a file, granted or not yet (pot checks the
                 # file before the grant prompts and the clone's use)
                 f = ((b[1].get("from") if b and isinstance(b[1], dict) else None) or {})
-                if (applies_here and r.value in ("credential", "mcp") and isinstance(f, dict) and f.get("file")
-                        and not (view and r.value == "mcp")):
+                if (applies_here and r.value in ("credential", "mcp") and isinstance(f, dict) and f.get("file")):
                     report["bindingFiles"].append({"capability": r.value, "selector": b[0], "kit": k["id"], "file": f["file"],
                                                    **({"refresh": b[1]["refresh"]} if b[1].get("refresh") else {})})
-                if eff and b is None:
+                if held:
+                    # the startup note names only what the run would otherwise have had: granted, bound, and bound
+                    # under this backend. Whether it would be bound needs the lookup, made here for a granted request
+                    # alone, and its answer is used for nothing else
+                    if eff and CAPABILITIES[r.value]["phase"] == "1a" and find_binding(bindings, r, k["id"]) is not None \
+                            and not (r.value in BOUND_UNDER and backend_kind(root, inp) not in BOUND_UNDER[r.value][0]):
+                        report["withheld"].append((k["id"], r))
+                    eff, why = False, f"withheld by context {ctx['name']}"
+                elif eff and b is None:
                     eff, why = False, "no binding"
                     report["noBinding"].append((k["id"], r))
                 elif eff and r.value in BOUND_UNDER and backend_kind(root, inp) not in BOUND_UNDER[r.value][0]:
@@ -2673,10 +2704,23 @@ def explain_text(policy, report, root, width=100):
     # ---- the run: a summary first
     out.append(f"run        {cmd.get('name') or '(shell)'}" + (f" -> {cmd['kit']}" if cmd.get("kit") else " (no kit ships it)"))
     inc = ctx.get("include") or []
-    out.append(f"context    {ctx['name']}: {policy['mode']}, access {policy['access']}, {policy['backend']['name']}"
-               + (f"; includes {', '.join('root:' + n for n in inc)}" if inc else ""))
+    clone = policy["mode"] == "clone"
+    wh = ctx.get("withhold") or []
+    out.append(f"context    {ctx['name']}: {'clone (scratch)' if clone else policy['mode']}, access {policy['access']}, "
+               f"{policy['backend']['name']}"
+               + (f"; includes {', '.join('root:' + n for n in inc)}" if inc else "")
+               + (f"; withholds {' '.join(wh)}" if wh else ""))
     for w in policy["workspace"]:
-        acc = "none: not in the run" if policy["access"] == "none" else policy["access"]
+        if policy["access"] == "none":
+            acc = "none: not in the run"
+        elif clone:
+            # the clone is the run's own, writable whatever the access; access read narrows its siblings, and a
+            # read run's clone that left nothing is discarded at its end
+            acc = "scratch clone, writable; your checkout is not in the run" + (
+                "; siblings run read, and the clone is discarded at the end if it left nothing"
+                if policy["access"] == "read" else "")
+        else:
+            acc = policy["access"]
         out.append(f"workspace  {w['id']} ({acc}) {w['path']}")
     scions = [k for k in report["kits"] if k["kind"] == "scion"]
     if scions:
@@ -2754,6 +2798,9 @@ def explain_text(policy, report, root, width=100):
             first = False
     elif policy["access"] == "none":
         out.append("limits     no workspace (access none): the run does not see it, and starts in its home")
+    elif clone:
+        out.append(f"limits     access {policy['access']} in a scratch clone: the clone is writable, nothing in it "
+                   "protected; siblings run read")
     else:
         out.append(f"limits     the workspace is read-only (access {policy['access']})")
     if proposed:
