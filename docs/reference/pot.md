@@ -184,7 +184,7 @@ programs.pot.contexts.readonly = { extends = "work"; access = "read"; };
 | `trust` | `workspace`, `root` | Whether workspace kits are evaluated. `root` is not in 0.1.0. |
 | `include` | root kit names | Root kits in every run of the context: their reach is standing reach. |
 | `commands` | root kit names | Root kits whose commands are rows of a run's [children table](#siblings-and-the-children-table), without their reach. |
-| `network` | `granted`, `none` | `none` drops every network item. |
+| `network` | `granted`, `none` | `none` drops every network item, and the `mcp` capability with them: a run that can't reach an MCP server is not given its key (not bound, its key file not checked; `why` `context NAME has no network`). |
 | `nest` | boolean, default `true` | Whether the run may start [siblings](#siblings-and-the-children-table) (its name is older than them). `trust = "untrusted"` sets it `false`. |
 | `withhold` | [capability](#capabilities) names, default `[ ]` | Capabilities kept out of the context's runs, though a kit requests them and its grant holds them ([below](#withhold)). |
 
@@ -1929,7 +1929,7 @@ every repository, and leaves that part out when the context includes none.
 | A word that reads as a file name and names no path | `flake.nix: no such path here (pot why PATH answers paths; for a host, pot why flake.nix:443)`; for a relative path with `/`, `nix/agent-tools/flake.nix: no such path here (pot why PATH answers paths)`. Never a `--net` fix. A word reads as a file name when its last label is `.nix`, `.md`, `.json`, `.yaml`, `.yml`, `.toml`, `.txt`, `.lock`, `.sh`, `.py`, `.ts` or `.js`, with no `:`. |
 | A program not in the run | `pot (work): no-such-tool-x is not in this run.` (on the host, `… is not in a run here, nor on the host's PATH.` when the host lacks it too, then `  install it (for a repository's own tools, its package manager), then:`), then the `one run:` and `permanent:` lines ([below](#pot-why-answers)) |
 | A kit command | `claude is claude-code@personal's command: pot claude`. A name that is also a workspace path (`nix`) gets both answers, command first. |
-| A variable that a binding carries | `CLAUDE_CODE_OAUTH_TOKEN is carried by claude-code@personal's credential (env ~/.config/pot/claude-token-personal (the run holds it)), in pot claude runs`. It never suggests `--env`. A variable of a capability the context [withholds](#withhold) is not carried. |
+| A variable that a binding carries | `CLAUDE_CODE_OAUTH_TOKEN is carried by claude-code@personal's credential (env ~/.config/pot/claude-token-personal (the run holds it)), in pot claude runs`. It never suggests `--env`. A variable of a capability the context [withholds](#withhold) is not carried, nor an MCP key in a context with no network. |
 | `nix`, in a run with the `nix` capability | `nix is in this run: the host's nix, through the nix capability's relay`; on the host, where the daemon builds without its sandbox, `pot (work): nix is not in a run here: the nix binding is refused (the host's nix daemon builds without its sandbox: sandbox = false)` ([the nix capability](#capabilities)). When a kit requests the capability but it is not carried out (or the context [withholds](#withhold) it), the capability's answer comes first, as for any capability's name below (`pot (reader): nix is withheld by context reader (contexts.reader.withhold); claude-code's grant holds it in other contexts`), then the program's (`pot (reader): nix is not in this run.` and its fixes, or the package that has it). Where a folder `nix` is here (pot's own checkout), `nix` is answered as that path, and the capability's answer still comes first. |
 | A capability's name (`nix` is answered as a program too, above) | in effect: `git.sign is in this run: host signing relay (commits of this run's only), key ~/.ssh/agent_signing (bindings.git.sign."*")` (`in a run here` on the host); [withheld](#withhold): `pot (reviewer): git.sign is withheld by context reviewer (contexts.reviewer.withhold); claude-code's grant holds it in other contexts` (`(the inspect view)` for inspect's); otherwise `pot (work): git.sign is requested by claude-code, not granted: pot grant claude-code`, `pot (work): git.sign is granted to claude-code, with no binding: bindings.git.sign`, or `pot (work): git.push is not in this run: no kit here requests it`. Never a host's or a program's answer. |
 | A file `pot` generates | `/etc/passwd is readable: pot generates it for each run` |
@@ -2449,6 +2449,8 @@ The notes:
 - `env NAME unset`; `CAPABILITY: no binding`;
 - `git.sign mcp withheld (context reviewer)`: the capabilities the context [withholds](#withhold) that the run would
   otherwise have had (granted and bound); one it withholds that was not granted or bound gets no note;
+- `mcp: no network (context offline)`: a context with `network = "none"` that would otherwise have had the `mcp`
+  capability (granted and bound); its key is not delivered;
 - unset or expired AWS credentials: `AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY unset on the host: aws sso login (or
   your AWS credential helper), then start again` (or the binding's `refresh` command), and
   `AWS credentials expired at T: …`;

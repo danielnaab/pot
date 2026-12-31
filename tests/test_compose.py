@@ -390,6 +390,35 @@ class Contexts(unittest.TestCase):
         p, rep = C.compose(inp())
         self.assertNotIn("withholds", C.explain_text(p, rep, root()))
 
+    def test_no_network_no_mcp(self):
+        # a context with network "none" can't reach an MCP server, so its key is not delivered: the request is not in
+        # effect (why: no network), never bound, its key file not checked; the startup line and pot explain say so
+        import pot
+        r, g = self.withholding(withhold=[])
+        r["contexts"]["offline"] = {"network": "none"}
+        p, rep = C.compose(inp(r=r, context="offline", argv=["claude"], grants=g))
+        caps = {i["value"]: (i["effective"], i.get("why")) for i in p["items"] if i["kind"] == "capability"}
+        self.assertEqual(caps["mcp"], (False, "context offline has no network"))
+        self.assertTrue(caps["git.sign"][0])      # only what needs the network is off
+        self.assertEqual([b["capability"] for b in p["bindings"]], ["git.sign"])
+        self.assertEqual(rep["bindingFiles"], [])
+        self.assertIn(" · mcp: no network (context offline) · ", pot.startup_line(p, rep, [], r))
+        rep["notHere"] = rep["notHere"] * 2      # two servers: one note
+        self.assertEqual(pot.startup_line(p, rep, [], r).count("mcp: no network"), 1)
+        self.assertRegex(C.explain_text(p, rep, r), r"capability +mcp m +cc: context offline has no network")
+        f = pot.why_facts(p, rep, r)
+        self.assertNotIn("MK", f["carried"])
+        self.assertEqual(pot.answer_why(p, "mcp", "/home/u", f),
+                         "pot (offline): mcp is requested by cc, not in this run (context offline has no network)")
+        # not granted, or no binding: nothing the run would have had, so no startup note
+        for bindings, grants in ((False, True), (True, False)):
+            r, g = self.withholding(withhold=[], bindings=bindings, grants=grants)
+            r["contexts"]["offline"] = {"network": "none"}
+            p, rep = C.compose(inp(r=r, context="offline", argv=["claude"], grants=g))
+            with self.subTest(bindings=bindings, grants=grants):
+                self.assertNotIn("mcp:", pot.startup_line(p, rep, [], r))
+                self.assertEqual(rep["bindingFiles"], [])
+
     def test_clone_read_explain(self):
         # P1b: a clone context with read access works in a writable scratch clone; the person's checkout is not in it
         r = root(contexts={"reviewer": {"extends": "dispatch", "access": "read"}})

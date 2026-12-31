@@ -5,6 +5,16 @@ and a patch never does. Until 0.1.0 pot shipped inside graft; its history up to 
 [graft's CHANGELOG](https://github.com/danielnaab/graft/blob/v2/CHANGELOG.md) (the entries that name pot, from
 v2.14.0's `sandbox` on).
 
+## Unreleased
+
+### Fixed
+
+- **A context with no network gets no MCP key.** `network = "none"` dropped the MCP server's host but still bound the
+  `mcp` capability, so a run that could not reach the server was given its key. The request is now not in effect
+  (`why`: `context NAME has no network`), never bound, its key file not checked at start, and its variable not
+  carried (`pot why VAR`); the startup line says `mcp: no network (context NAME)` when the run would otherwise have
+  had it (granted and bound). Withheld comes first. Digests and grant status do not move.
+
 ## v0.18.0 - 2026-12-31
 
 ### Added

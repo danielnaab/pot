@@ -2440,8 +2440,8 @@ def startup_line(policy, report, ws, root):
         parts.append(f"{policy['backend']['name']} lacks {' '.join(lacks)}")
     for kid, r in report["noBinding"]:
         parts.append(f"{r.canonical.replace('capability ', '')}: no binding")
-    for kid, r, why in report.get("notHere") or []:
-        parts.append(why)
+    for why in dict.fromkeys(why for _, _, why in report.get("notHere") or []):
+        parts.append(why)      # once: two MCP servers of a context with no network are one note
     # withhold: only what the run would otherwise have had (granted and bound)
     held = sorted({r.value for _, r in report.get("withheld") or []})
     if held:
@@ -4798,6 +4798,8 @@ def why_facts(policy, report, root):
             for cap in (c.get("requests") or {}).get("capabilities") or []:
                 if cap.get("name") not in ("credential", "mcp") or cap["name"] in held:
                     continue      # a withheld capability carries nothing in this context
+                if cap["name"] == "mcp" and report["context"].get("network") == "none":
+                    continue      # nor does an MCP key in a context with no network
                 r = C.Request("capability", cap["name"], "", "powerful", cap)
                 b = C.find_binding(root.get("bindings") or {}, r, f"root:{n}")
                 env = cap.get("env") if cap["name"] == "credential" else (b[1].get("env") if b else None)
