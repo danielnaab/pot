@@ -20,6 +20,11 @@ v2.14.0's `sandbox` on).
   the run the key the context keeps out. It now says why, as `pot why CAPABILITY` does: `pot (researcher): MK would
   be carried by cc's mcp (bindings.mcp."m"), withheld by context researcher (the inspect view)` (or `… not
   delivered: context NAME has no network`), with no fix.
+- **The run's README describes a clone as `pot explain` does.** It said only `access read` of a read clone, which
+  reads as a read-only workspace. In clone mode its first line now says `access read (scratch clone)` (or `write`),
+  and a line says the clone is writable whatever the access, the checkout is not in the run, its commits come back
+  for review and no branch of the checkout moves until they are fetched; with read access, also that siblings run
+  read and a clone that left nothing is discarded at the end (bubblewrap's README and Seatbelt's).
 
 ## v0.18.0 - 2026-12-31
 

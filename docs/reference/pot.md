@@ -2570,7 +2570,11 @@ run stopped at a grant too. An Axel session's `AXEL_THREAD` is kept beside it, a
   `proxy.sock` when the run has network reach. `README.md` explains the run, how to read a refusal, and, in a
   claude-code run, how memory works: `Claude's host memory for this workspace is read-only here; MEMORY.md is a
   writable copy. New memory files, and a changed MEMORY.md, are copied out for the person to review when the run
-  ends; nothing is written back to the host.` `denials` lists the run's denials ([Denials](#denials)).
+  ends; nothing is written back to the host.` In a clone it says what `pot explain` does of the workspace: its first
+  line names `access read (scratch clone)` (or `write`), and a line says the clone is writable whatever the access,
+  your checkout is not in the run, its commits come back for review and no branch of the checkout moves until they
+  are fetched; with read access, also that siblings run read and the clone is discarded at the end if it left
+  nothing. `denials` lists the run's denials ([Denials](#denials)).
 - `~/.pot-hidden` lists the hidden paths, one per line, as the root wrote them.
 - `pot` inside a run answers `pot explain` (the same text as on the host; `--json` for policy.json), `pot why`,
   `pot runs` (that run alone), and `pot run` (a [wrapper](#wrapped-commands) looking up the
